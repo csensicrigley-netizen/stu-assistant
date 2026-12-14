@@ -1,14 +1,14 @@
 {
   "channel": "product",
-  "versionName": "1.2.1",
-  "versionCode": 69,
+  "versionName": "1.2.2",
+  "versionCode": 70,
   "apk": "/download/stu-assistant.apk",
   "notes": [
-    "升级 Android 端 Capacitor 运行时至 8.6.0，同步包含底层兼容性与稳定性维护",
-    "升级网页端构建与动效依赖（Vite 8.3.5、Motion 14.13.0、Capacitor 8.6.0）及后端依赖约束（pypdf、soupsieve、opentelemetry-api、platformdirs）",
-    "延续 1.2.0 纯本地直连架构与服务端零密码落盘加固，隐私边界与核心功能保持一致"
+    "修复校园账号重登/重绑后立即同步被冷却策略跳过的问题，旧版用户升级后可直接走纯本地直连同步",
+    "优化公共充电桩接口为并发拉取 + 后台续鲜，消除 10 秒级卡顿与超时",
+    "修复网页端绑定轮询误触 429 限流并优化状态胶囊强制同步与资源传输压缩"
   ],
   "mandatory": false,
-  "releasedAt": "2026-11-27T00:30:00+08:00",
+  "releasedAt": "2026-12-14T20:10:00+08:00",
   "minSupported": "1.0.0"
 }
