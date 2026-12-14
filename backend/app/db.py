@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
   ended_at    REAL
 );
 CREATE INDEX IF NOT EXISTS idx_runs_user ON sync_runs(user_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_user_source ON sync_runs(user_id, source, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS devices (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

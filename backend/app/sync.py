@@ -30,6 +30,7 @@ SESSION_FOR = {"jw": "jw", "mystu": "mystu"}
 
 ORDER = ("jw", "mystu", "public")
 FORCE_MIN_INTERVAL = 60
+FAILED_RETRY_INTERVAL = 5
 
 _SLOTS = {
     "jw": threading.BoundedSemaphore(3),
@@ -38,25 +39,34 @@ _SLOTS = {
 }
 
 _RUNNING: dict[str, threading.Thread] = {}
+_PENDING_BYPASS: dict[str, set[str]] = {}
 _RUNNING_GUARD = threading.Lock()
 
 
-def _cooldown_ok(db: DB, uid: str, source: str) -> tuple[bool, float]:
+def _cooldown_ok(db: DB, uid: str, source: str, *, force: bool = False,
+                 bypass_cooldown: bool = False) -> tuple[bool, float]:
+    if bypass_cooldown:
+        return True, 0.0
     last = db.last_run(uid, source)
-    elapsed = time.time() - (last["started_at"] if last else 0)
+    if not last:
+        return True, 0.0
+    elapsed = time.time() - (last["started_at"] or 0)
+    if force:
+        # 上一轮失败/会话过期（如刚重新登录完）：只留极短防连点间隔，不能被 60s 冷却吞掉。
+        min_wait = FORCE_MIN_INTERVAL if last["code"] == CODE_OK else FAILED_RETRY_INTERVAL
+        return elapsed >= min_wait, max(0.0, min_wait - elapsed)
     return elapsed >= settings.sync_min_interval, max(0.0, settings.sync_min_interval - elapsed)
 
 
-def sync_user(uid: str, sources: list[str] | None = None, *, force: bool = False) -> list[dict]:
+def sync_user(uid: str, sources: list[str] | None = None, *, force: bool = False,
+              bypass_cooldown: bool = False) -> list[dict]:
     db = DB(settings.db_path)
     wanted = set(sources or ORDER)
     report: list[dict] = []
 
     for source in [s for s in ORDER if s in wanted]:
-        allowed, wait = _cooldown_ok(db, uid, source)
-        # "force" (the user tapped 立即同步) still waits one minute between
-        # runs, so a stuck button cannot hammer the school systems
-        if not allowed and (not force or wait > settings.sync_min_interval - FORCE_MIN_INTERVAL):
+        allowed, wait = _cooldown_ok(db, uid, source, force=force, bypass_cooldown=bypass_cooldown)
+        if not allowed:
             report.append({"source": source, "code": -1, "skipped": True, "retry_after": round(wait)})
             continue
 
@@ -105,20 +115,43 @@ def sync_user(uid: str, sources: list[str] | None = None, *, force: bool = False
     return report
 
 
-def start_sync(uid: str, sources: list[str] | None = None, *, force: bool = False) -> bool:
-    """Start a background sync for this user; False when one is already running."""
+def start_sync(uid: str, sources: list[str] | None = None, *, force: bool = False,
+               bypass_cooldown: bool = False) -> bool:
+    """Start a background sync for this user; False when one is already running.
+
+    When `bypass_cooldown=True` (right after a fresh login/bind/relogin) arrives
+    while an older sync thread is still finishing, queue those sources so they
+    run immediately after the current pass instead of being silently dropped.
+    """
     with _RUNNING_GUARD:
         running = _RUNNING.get(uid)
         if running and running.is_alive():
+            if bypass_cooldown:
+                _PENDING_BYPASS.setdefault(uid, set()).update(sources or ORDER)
             return False
 
         def work() -> None:
+            cur_sources = list(sources) if sources else None
+            cur_force = force
+            cur_bypass = bypass_cooldown
             try:
-                sync_user(uid, sources, force=force)
-            finally:
+                while True:
+                    sync_user(uid, cur_sources, force=cur_force, bypass_cooldown=cur_bypass)
+                    with _RUNNING_GUARD:
+                        pending = _PENDING_BYPASS.pop(uid, None)
+                        if not pending:
+                            if _RUNNING.get(uid) is threading.current_thread():
+                                _RUNNING.pop(uid, None)
+                            return
+                    cur_sources = list(pending)
+                    cur_force = True
+                    cur_bypass = True
+            except Exception:
                 with _RUNNING_GUARD:
+                    _PENDING_BYPASS.pop(uid, None)
                     if _RUNNING.get(uid) is threading.current_thread():
                         _RUNNING.pop(uid, None)
+                raise
 
         thread = threading.Thread(target=work, name=f"sync-{uid[:8]}", daemon=True)
         _RUNNING[uid] = thread

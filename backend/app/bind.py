@@ -250,7 +250,7 @@ class BindManager:
             try:
                 from .sync import start_sync
 
-                start_sync(job.user_id, list(bound), force=True)
+                start_sync(job.user_id, list(bound), force=True, bypass_cooldown=True)
             except Exception:  # noqa: BLE001
                 pass
         except Exception as exc:  # noqa: BLE001

@@ -32,8 +32,11 @@ server {
     send_timeout 30s;
 
     gzip on;
-    gzip_types text/css application/javascript application/json image/svg+xml text/plain application/xml;
-    gzip_min_length 1024;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_types text/css text/javascript application/javascript application/json image/svg+xml text/plain application/xml;
+    gzip_min_length 512;
 
     # 证书签发用
     location /.well-known/acme-challenge/ { root /var/www/stu-acme; }
@@ -42,10 +45,10 @@ server {
     location ~* ^/(\.env|\.git|\.svn|\.hg|\.aws|\.ssh|\.DS_Store|wp-(admin|login|content|includes)|phpmyadmin|xmlrpc\.php|cgi-bin) { return 444; }
     location ~* \.(sql|bak|old|conf|cnf|ini|log|sh|swp|pem|key|crt|yml|yaml)$ { return 444; }
 
-    # 注册/登录/重登等敏感入口：单独更严限流
+    # 注册/登录/重登等敏感入口：单独更严限流（仅匹配发起登录/绑定的端点，不拦截 GET /v1/bind/{job_id} 轮询）
     # 正则 location 优先于前缀 /v1/ 命中；代理配置完整复制（嵌套 location 继承 proxy_pass 不可靠）
-    location ~ ^/v1/(auth|webvpn/login|med/login|relogin|bind) {
-        limit_req zone=stu_login burst=5 nodelay;
+    location ~ ^/v1/(auth/|webvpn/login/start$|med/login$|relogin$|bind$) {
+        limit_req zone=stu_login burst=8 nodelay;
         limit_req_status 429;
         proxy_pass http://stu_api;
         proxy_http_version 1.1;

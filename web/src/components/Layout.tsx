@@ -111,7 +111,7 @@ export function ModePill() {
   const label =
     mode === "cached" ? (syncedAt ? `离线 · ${agoText(syncedAt)}` : "未连接") : syncedAt ? `${agoText(syncedAt)}更新` : "已更新";
   return (
-    <button type="button" className="pill-btn" onClick={() => void refresh("sync")} aria-label={`${label}，点按同步`}>
+    <button type="button" className="pill-btn" onClick={() => void refresh("force")} aria-label={`${label}，点按同步`}>
       <span className={`pill ${mode === "cached" ? "pill--stale" : "pill--live"}`}>
         <span className="pill__dot" aria-hidden="true" />
         {label}

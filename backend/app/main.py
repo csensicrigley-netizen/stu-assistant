@@ -106,6 +106,27 @@ async def _security_headers(request, call_next):
 # auth dependency
 # --------------------------------------------------------------------------
 
+_DB_CACHE: dict[str, DB] = {}
+_DB_CACHE_LOCK = threading.Lock()
+
+
+def _db() -> DB:
+    """Reuse one initialized DB wrapper per db_path to avoid per-request DDL locks."""
+    key = str(settings.db_path)
+    if key == ":memory:":
+        return DB(key)
+    cached = _DB_CACHE.get(key)
+    if cached is not None and settings.db_path.exists():
+        return cached
+    with _DB_CACHE_LOCK:
+        cached = _DB_CACHE.get(key)
+        if cached is not None and settings.db_path.exists():
+            return cached
+        db = DB(settings.db_path)
+        _DB_CACHE[key] = db
+        return db
+
+
 def current_user(authorization: str = Header(default="")) -> str:
     if not authorization.startswith("Bearer "):
         raise HTTPException(401, "missing_bearer")
@@ -113,7 +134,7 @@ def current_user(authorization: str = Header(default="")) -> str:
     uid = authlib.verify_token(token)
     if not uid:
         raise HTTPException(401, "invalid_token")
-    db = DB(settings.db_path)
+    db = _db()
     row = db.user_by_id(uid)
     if not row:
         raise HTTPException(401, "user_gone")
@@ -490,7 +511,7 @@ def relogin_now(body: BindIn, request: Request, uid: str = Depends(current_user)
     try:
         from .sync import start_sync
 
-        start_sync(uid, list(done), force=True)
+        start_sync(uid, list(done), force=True, bypass_cooldown=True)
     except Exception:  # noqa: BLE001 - 同步排队失败也不影响"已登录"这个结论
         pass
     return {"ok": True, "services": done, "errors": errors}
@@ -516,7 +537,7 @@ def bind_cancel(job_id: str, uid: str = Depends(current_user)) -> dict:
 
 @app.get("/v1/bind")
 def bind_status(uid: str = Depends(current_user)) -> dict:
-    db = DB(settings.db_path)
+    db = _db()
     return {"bound": db.bound_services(uid), "bindable": list(BINDABLE),
             "demo": settings.demo}
 
@@ -524,7 +545,7 @@ def bind_status(uid: str = Depends(current_user)) -> dict:
 @app.get("/v1/me")
 def me(uid: str = Depends(current_user)) -> dict:
     """Who is signed in, and which campus services are connected."""
-    db = DB(settings.db_path)
+    db = _db()
     user = db.user_by_id(uid) or {}
     return {
         "id": uid,
@@ -574,7 +595,7 @@ def feed(kinds: str = Query(default=""),
          since: float | None = Query(default=None),
          limit: int = Query(default=60, ge=1, le=200),
          uid: str = Depends(current_user)) -> dict:
-    db = DB(settings.db_path)
+    db = _db()
     if settings.demo and not db.feed(uid, limit=1):
         _seed_demo(uid)
     kind_list = [k.strip() for k in kinds.split(",") if k.strip()] or None
@@ -597,7 +618,7 @@ def _shape_item(row: dict) -> dict:
 
 @app.get("/v1/timetable")
 def timetable(semester: str = Query(default=""), uid: str = Depends(current_user)) -> dict:
-    db = DB(settings.db_path)
+    db = _db()
     if settings.demo and not db.items_of(uid, "timetable"):
         _seed_demo(uid)
     docs = db.items_of(uid, "timetable", limit=20)
@@ -638,7 +659,7 @@ def notices(limit: int = Query(default=10, ge=1, le=200),
     这里返回的就是学校官网各公开栏目抓到的那几条。
     """
     limit = min(limit, 10)
-    db = DB(settings.db_path)
+    db = _db()
     if settings.demo and not db.items_of(uid, "notice"):
         _seed_demo(uid)
     rows = db.items_of(uid, "notice", limit=limit)
@@ -647,7 +668,7 @@ def notices(limit: int = Query(default=10, ge=1, le=200),
 
 @app.get("/v1/grades")
 def grades(semester: str = Query(default=""), uid: str = Depends(current_user)) -> dict:
-    db = DB(settings.db_path)
+    db = _db()
     if settings.demo and not db.items_of(uid, "grade"):
         _seed_demo(uid)
     rows = db.items_of(uid, "grade", source="jw", limit=200)
@@ -658,7 +679,7 @@ def grades(semester: str = Query(default=""), uid: str = Depends(current_user)) 
 
 @app.get("/v1/exams")
 def exams(semester: str = Query(default=""), uid: str = Depends(current_user)) -> dict:
-    db = DB(settings.db_path)
+    db = _db()
     if settings.demo and not db.items_of(uid, "exam"):
         _seed_demo(uid)
     rows = db.items_of(uid, "exam", source="jw", limit=200)
@@ -670,7 +691,7 @@ def exams(semester: str = Query(default=""), uid: str = Depends(current_user)) -
 @app.get("/v1/status")
 def status(uid: str = Depends(current_user)) -> dict:
     """Per-source health, using the B-machine code vocabulary."""
-    db = DB(settings.db_path)
+    db = _db()
     out = []
     for source in ("public", "jw", "mystu"):
         last = db.last_run(uid, source)
@@ -857,7 +878,7 @@ def plan_list(start: str | None = Query(default=None),
               uid: str = Depends(current_user)) -> dict:
     from . import plan as planlib
 
-    db = DB(settings.db_path)
+    db = _db()
     items = db.plan_list(uid, start=start, end=end, include_done=include_done)
     # 概览要覆盖全部日期（逾期项可能在所选区间之外），所以第二次不带过滤
     return {"items": items, "summary": planlib.day_summary(db.plan_list(uid), planlib.today_local())}

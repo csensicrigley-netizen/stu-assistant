@@ -20,6 +20,7 @@ Nothing here logs in, writes, or starts a session.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import datetime as dt
 import threading
 import time
@@ -106,12 +107,24 @@ def has_client() -> bool:
 # --------------------------------------------------------------------------
 
 FRESH_SECONDS = 120     # serve from cache inside this window
-KEEP_SECONDS = 900      # after a failure, keep showing the last sample this long
-OVERVIEW_BUDGET = 45    # 一轮总览最多花多少秒向上游取数，超了用缓存顶
+KEEP_SECONDS = 900      # after a failure or while refreshing in background, keep showing the last sample
+OVERVIEW_BUDGET = 20    # 冷启动并发拉取上限（正常 ~2s），超了用缓存顶
+OVERVIEW_WORKERS = 6    # 并发度：避免串行 14 台耗时 12-13s，同时不打爆上游限流
 
 
 _CACHE: dict[str, tuple[float, dict]] = {}
-_UPSTREAM = threading.Lock()  # one upstream read at a time, site-wide
+_CACHE_GUARD = threading.Lock()
+_DEV_LOCKS: dict[str, threading.Lock] = {}
+_REFRESH_GUARD = threading.Lock()
+_REFRESHING = False
+
+
+def _dev_lock(code: str) -> threading.Lock:
+    with _CACHE_GUARD:
+        lock = _DEV_LOCKS.get(code)
+        if lock is None:
+            lock = _DEV_LOCKS[code] = threading.Lock()
+        return lock
 
 
 def _iso(ts: float) -> str:
@@ -131,7 +144,7 @@ def cached_ports(code: str, *, allow_fetch: bool = True) -> dict:
         if hit and time.time() - hit[0] < KEEP_SECONDS:
             return _view(hit[0], hit[1], True)
         raise LookupError("not_cached")
-    with _UPSTREAM:
+    with _dev_lock(code):
         hit = _CACHE.get(code)  # another request may have just refreshed it
         if hit and time.time() - hit[0] < FRESH_SECONDS:
             return _view(hit[0], hit[1], False)
@@ -146,22 +159,76 @@ def cached_ports(code: str, *, allow_fetch: bool = True) -> dict:
         return _view(now, state, False)
 
 
+def _fetch_one_entry(dev: dict[str, Any], *, allow_fetch: bool) -> dict[str, Any]:
+    try:
+        return {"device": dev, "state": cached_ports(dev["code"], allow_fetch=allow_fetch)}
+    except Exception as exc:  # noqa: BLE001 - one device must not hide the rest
+        return {"device": dev, "state": None, "error": str(getattr(exc, "code", "") or "unavailable")}
+
+
+def _refresh_all_parallel(codes: list[str] | None = None) -> None:
+    targets = [BY_CODE[c] for c in codes if c in BY_CODE] if codes else list(DEVICES)
+    if not targets:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(OVERVIEW_WORKERS, len(targets))) as pool:
+        futs = [pool.submit(_fetch_one_entry, dev, allow_fetch=True) for dev in targets]
+        concurrent.futures.wait(futs, timeout=OVERVIEW_BUDGET)
+
+
+def _trigger_background_refresh(codes: list[str]) -> None:
+    global _REFRESHING
+    if not codes:
+        return
+    with _REFRESH_GUARD:
+        if _REFRESHING:
+            return
+        _REFRESHING = True
+
+    def _work() -> None:
+        global _REFRESHING
+        try:
+            _refresh_all_parallel(codes)
+        finally:
+            with _REFRESH_GUARD:
+                _REFRESHING = False
+
+    threading.Thread(target=_work, name="charging-refresh", daemon=True).start()
+
+
 def overview() -> list[dict]:
-    """All registered devices, fresh where possible, within a time budget.
+    """All registered devices, fast via parallel cold-fill + stale-while-revalidate.
 
     上游约束（实测）：
       * 单个 ChargingClient 会话最多 18 个请求（一台设备 2 个）；
         这里每台设备都新开一个 client，所以不吃这条限制；
-      * 真正的限制是平台侧限流，以及总耗时。
-    所以策略是：**全部允许现取**，只用一个总时间预算兜底（超预算的才退回缓存），
-    这样第一次打开不会有一半设备显示"无数据"。
+      * 原串行 14 台耗时 12~13 秒，极易导致前端超时/499。
+    现在策略：
+      * 已有可用缓存（KEEP_SECONDS 内）时立即返回（<10ms），过期条目在后台并发续鲜；
+      * 首次冷启动无缓存时按 OVERVIEW_WORKERS 并发拉取（约 2 秒返回），不阻塞单线程太久。
     """
-    started = time.time()
-    out: list[dict] = []
+    now = time.time()
+    stale_codes: list[str] = []
+    cold_codes: list[str] = []
     for dev in DEVICES:
-        within = time.time() - started < OVERVIEW_BUDGET
-        try:
-            out.append({"device": dev, "state": cached_ports(dev["code"], allow_fetch=within)})
-        except Exception as exc:  # noqa: BLE001 - one device must not hide the rest
-            out.append({"device": dev, "state": None, "error": str(getattr(exc, "code", "") or "unavailable")})
-    return out
+        code = dev["code"]
+        hit = _CACHE.get(code)
+        if hit is None or now - hit[0] >= KEEP_SECONDS:
+            cold_codes.append(code)
+        elif now - hit[0] >= FRESH_SECONDS:
+            stale_codes.append(code)
+
+    # 已有大部分缓存时（热态 SWR）：秒回旧缓存，后台并发刷新过期/缺失条目
+    if cold_codes and len(cold_codes) < len(DEVICES):
+        _trigger_background_refresh(cold_codes + stale_codes)
+        return [_fetch_one_entry(dev, allow_fetch=False) for dev in DEVICES]
+
+    if stale_codes and not cold_codes:
+        _trigger_background_refresh(stale_codes)
+        return [_fetch_one_entry(dev, allow_fetch=False) for dev in DEVICES]
+
+    if not cold_codes:
+        return [_fetch_one_entry(dev, allow_fetch=False) for dev in DEVICES]
+
+    # 完全冷缓存：并发拉取一次（约 2s），再按设备顺序组装返回
+    _refresh_all_parallel(cold_codes)
+    return [_fetch_one_entry(dev, allow_fetch=False) for dev in DEVICES]
