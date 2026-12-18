@@ -47,7 +47,22 @@ def main() -> int:
     expect(params(mystu)[:2] == ["vault", "limit"], "mystu(vault, limit)")
     for name in ("public_session", "public_listing", "anonymous_oa"):
         expect(hasattr(NoticeAdapter, name), f"NoticeAdapter.{name}")
-    expect(len(PUBLIC_LISTINGS) == 4, f"PUBLIC_LISTINGS has {len(PUBLIC_LISTINGS)} listings")
+    expected_public = (
+        ("学校要闻", "https://www.stu.edu.cn/xwzx/zxyw.htm"),
+        ("综合新闻", "https://www.stu.edu.cn/xwzx/zhxw.htm"),
+        ("活动预告", "https://www.stu.edu.cn/xwzx/hdyg.htm"),
+        ("学生通知", "https://xsc.stu.edu.cn/NoticeList.aspx?NewsTypeID=3"),
+    )
+    expect(len(PUBLIC_LISTINGS) >= 4, f"PUBLIC_LISTINGS has {len(PUBLIC_LISTINGS)} listings (>= 4)")
+    expect(set(expected_public) <= set(PUBLIC_LISTINGS),
+           "PUBLIC_LISTINGS includes the 4 expected www.stu.edu.cn / xsc.stu.edu.cn listings")
+    from app.collectors import _PUBLIC_NOTICE_HOSTS, _public_notice_listings  # noqa: PLC0415
+
+    filtered_public = _public_notice_listings()
+    expect(_PUBLIC_NOTICE_HOSTS == frozenset({"www.stu.edu.cn", "xsc.stu.edu.cn"}),
+           "_PUBLIC_NOTICE_HOSTS scopes to www.stu.edu.cn and xsc.stu.edu.cn")
+    expect(filtered_public == expected_public,
+           f"collectors filters PUBLIC_LISTINGS to the 4 expected listings ({len(filtered_public)})")
     expect(hasattr(ChargingClient, "device"), "ChargingClient.device")
     expect({"code", "name", "location", "capacity"} <= set(params(Device)), "Device(code, name, location, capacity)")
     expect(set(params(Credentials)) >= {"username", "password"} or len(params(Credentials)) >= 2,
@@ -59,7 +74,7 @@ def main() -> int:
     for name in ("credentials", "captcha", "code", "show_qr"):
         expect(callable(getattr(_Interaction, name, None)), f"_Interaction.{name}")
 
-    # tenant isolation: explicit Runtime + FileKeyStore, no process-global env
+    # tenant isolation: explicit Runtime + SessionOnlyKeyStore, no process-global env
     with tempfile.TemporaryDirectory() as tmp:
         os.environ["STU_APP_HOME"] = tmp
         os.environ.pop("STU_MCP_HOME", None)
@@ -75,18 +90,36 @@ def main() -> int:
         with tenancy.tenant_scope("user-a") as a:
             va = a.vault()
             store = va.key_store()
-            expect(isinstance(store, FileKeyStore), "tenant vault uses its own FileKeyStore")
+            expect(isinstance(store, tenancy.SessionOnlyKeyStore),
+                   "tenant vault uses its own SessionOnlyKeyStore")
             expect(va.runtime.home == a.home, "tenant vault runtime home is the tenant home")
-            store.set_password("stu-mcp-check", "probe", "value-a")
+            refused = False
+            try:
+                store.set_password("stu-mcp-check", "probe", "value-a")
+            except PermissionError:
+                refused = True
+            expect(refused, "SessionOnlyKeyStore refuses set_password with PermissionError")
+            expect(store.get_password("stu-mcp-check", "probe") is None,
+                   "SessionOnlyKeyStore returns None for non-session services")
+            key_a = store.get_password("stu-mcp.session-key", "session")
+            expect(bool(key_a), "user-a resolves its own stu-mcp.session-key")
         with tenancy.tenant_scope("user-b") as b:
             vb = b.vault()
-            expect(vb.key_store().get_password("stu-mcp-check", "probe") is None,
-                   "user-b cannot read user-a's key store")
+            store_b = vb.key_store()
+            key_b = store_b.get_password("stu-mcp.session-key", "session")
+            expect(isinstance(store_b, tenancy.SessionOnlyKeyStore),
+                   "user-b vault uses SessionOnlyKeyStore")
+            expect(bool(key_b) and key_b != key_a,
+                   "user-a and user-b receive distinct stu-mcp.session-key values")
+            expect(store_b.get_password("stu-mcp-check", "probe") is None,
+                   "user-b returns None for non-session services")
         expect("STU_MCP_HOME" not in os.environ and "STU_MCP_KEY_FILE" not in os.environ,
                "no stu-mcp environment variables were set")
         with tenancy.tenant_scope("user-a") as a2:
-            expect(a2.vault().key_store().get_password("stu-mcp-check", "probe") == "value-a",
-                   "user-a reads back its own secret")
+            expect(a2.vault().key_store().get_password("stu-mcp.session-key", "session") == key_a,
+                   "user-a reads back its own stu-mcp.session-key")
+            expect(not (a2.home / "credentials.enc").exists(),
+                   "SessionOnlyKeyStore never creates credentials.enc")
 
     print(f"\n{'ALL OK' if not failures else f'{len(failures)} FAILED'}")
     return 1 if failures else 0

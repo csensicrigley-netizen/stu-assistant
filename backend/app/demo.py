@@ -1,7 +1,7 @@
 """Demo payloads (STU_APP_DEMO=1): the whole App can be exercised end to end
 without touching a school system.
 
-Shapes follow stu-mcp v0.7.3 (docs/phase0/01-data-contract.md). Timetable,
+Shapes follow stu-mcp v0.8.1 (docs/phase0/01-data-contract.md). Timetable,
 rooms, teachers, tasks, exams, grades and notices are all synthetic sample
 data aligned with web/src/lib/preview.ts.
 """

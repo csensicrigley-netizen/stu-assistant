@@ -168,26 +168,49 @@ def _pick_latest(records: list[dict], cap: int) -> list[dict]:
     return merged[:cap]
 
 
-def _notices_public_fallback(adapter, cap: int, prefix: str) -> CollectResult:
-    """公开栏目兜底：只在 OA 读不到时用，条数同样不超 cap。"""
+_PUBLIC_NOTICE_HOSTS = frozenset({"www.stu.edu.cn", "xsc.stu.edu.cn"})
+
+
+def _public_notice_listings() -> tuple[tuple[str, str], ...]:
+    """Filter upstream PUBLIC_LISTINGS to the school & student-affairs hosts.
+
+    stu-mcp v0.8.1 expanded PUBLIC_LISTINGS from 4 to 12 by adding 8 xtw.stu.edu.cn
+    listings; keep the backend strictly scoped to www.stu.edu.cn / xsc.stu.edu.cn.
+    """
     from stu_mcp.sources import PUBLIC_LISTINGS
 
+    return tuple(
+        (category, url)
+        for category, url in PUBLIC_LISTINGS
+        if urlparse(url).hostname in _PUBLIC_NOTICE_HOSTS
+    )
+
+
+def _notices_public_fallback(adapter, cap: int, prefix: str) -> CollectResult:
+    """公开栏目兜底：只在 OA 读不到时用，条数同样不超 cap。"""
     ok, why = tcp_probe("https://www.stu.edu.cn")
     if not ok:
         return CollectResult("public", CODE_MAINTENANCE, f"学校站点不可达：{why}")
 
-    records: list[dict] = []
-    failed = 0
-    for category, url in PUBLIC_LISTINGS:
-        try:
-            with adapter.public_session() as http:
-                records.extend(adapter.public_listing(http, url, category, cap))
-        except Exception:  # noqa: BLE001 - one bad listing must not kill the rest
-            failed += 1
-    if failed == len(PUBLIC_LISTINGS):
+    listings = _public_notice_listings()
+    if not listings:
         return CollectResult("public", CODE_MAINTENANCE, "公开栏目都没有读到")
 
-    detail = f"{len(PUBLIC_LISTINGS) - failed}/{len(PUBLIC_LISTINGS)} 个栏目（OA 兜底）"
+    records: list[dict] = []
+    failed = 0
+    try:
+        with adapter.public_session() as http:
+            for category, url in listings:
+                try:
+                    records.extend(adapter.public_listing(http, url, category, cap))
+                except Exception:  # noqa: BLE001 - one bad listing must not kill the rest
+                    failed += 1
+    except Exception:  # noqa: BLE001
+        return CollectResult("public", CODE_MAINTENANCE, "公开栏目都没有读到")
+    if failed == len(listings):
+        return CollectResult("public", CODE_MAINTENANCE, "公开栏目都没有读到")
+
+    detail = f"{len(listings) - failed}/{len(listings)} 个栏目（OA 兜底）"
     if prefix:
         detail = f"{prefix}；{detail}"
     # 逐栏各取 cap 条之后再 [:cap] 截断，等于只留第一个栏目的内容：
@@ -201,13 +224,11 @@ def _notices_public_fallback(adapter, cap: int, prefix: str) -> CollectResult:
 # --------------------------------------------------------------------------
 
 def _patch_jw_timetable(log=print) -> None:
-    """Use our fixed copy of stu-mcp's timetable parser.
+    """Use our fault-tolerant adaptation of stu-mcp's timetable parser.
 
-    stu-mcp 0.7.3 checks each 授课安排 block against the single 大节 row it sits
-    in. The school legitimately prints [06-07-08-09节] inside the 第三大节 cell
-    (a class that runs across two 大节), so every sync failed with
-    ``schema_changed``. `app/jw_timetable.py` is that parser with the check
-    widened to the whole page and nothing else changed.
+    `app/jw_timetable.py` keeps upstream's crossing-大节 validation and conflict
+    checks while surviving single malformed inventory rows or unrecognized week
+    expressions and reporting every skipped item in `coverage` / `pending`.
     """
     from .stucompat import install
 

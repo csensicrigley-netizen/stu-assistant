@@ -7,9 +7,9 @@
   GET https://my.stu.edu.cn/v3/services/api/courseactivity/query      每门课的动态
       ?moodleCourseId=<课程 url 里的 ?id=数字>&category=undefined&lang=zh-CN
 
-为什么要绕：stu-mcp 0.7.3 对 MySTU 清单做了很严的结构校验（课程 id 重复就整份作废），
-学校现在会把同一门课的不同学期放在同一份清单里，于是登录直接 `schema_changed`，
-作业永远读不到。这里的解析只认需要的几个字段，缺字段的条目跳过而不是整份失败。
+为什么优先直连：早期 stu-mcp 对 MySTU 清单做了很严的结构校验（已在 v0.8.1 支持
+跨学年/学期复用课程 id）；直连学校自己的列式 JSON 接口依然请求更轻、缺字段条目
+跳过而不是整份失败，直连失败时再退回 stu-mcp 解析器。
 """
 from __future__ import annotations
 

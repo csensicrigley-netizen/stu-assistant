@@ -201,6 +201,60 @@ def test_public_notices_demo_and_ratelimit(env, monkeypatch):
     assert throttled.json()["detail"] == "too_many_attempts"
 
 
+def test_public_notices_fallback_filters_to_school_hosts_and_reuses_session(monkeypatch):
+    from contextlib import contextmanager
+    import stu_mcp.sources as stu_sources
+
+    monkeypatch.setattr(collectors, "tcp_probe", lambda _url: (True, "open"))
+    monkeypatch.setattr(
+        stu_sources,
+        "PUBLIC_LISTINGS",
+        (
+            ("学校要闻", "https://www.stu.edu.cn/xwzx/zxyw.htm"),
+            ("综合新闻", "https://www.stu.edu.cn/xwzx/zhxw.htm"),
+            ("活动预告", "https://www.stu.edu.cn/xwzx/hdyg.htm"),
+            ("学生通知", "https://xsc.stu.edu.cn/NoticeList.aspx?NewsTypeID=3"),
+            ("校团委通知公告", "https://xtw.stu.edu.cn/index/tzgg.htm"),
+            ("校团委团学动态", "https://xtw.stu.edu.cn/index/txdt/xwzx.htm"),
+        ),
+    )
+
+    sessions_opened = 0
+    seen_calls: list[tuple[object, str, str, int]] = []
+
+    class _FakeAdapter:
+        @contextmanager
+        def public_session(self):
+            nonlocal sessions_opened
+            sessions_opened += 1
+            yield f"http-{sessions_opened}"
+
+        def public_listing(self, http, url, category, cap):
+            seen_calls.append((http, category, url, cap))
+            if category == "活动预告":
+                raise RuntimeError("listing failed")
+            return [
+                {
+                    "id": f"public:notice:{category}",
+                    "kind": "notice",
+                    "title": f"{category} 标题",
+                    "category": category,
+                    "url": url,
+                    "published_at": "2026-12-10",
+                }
+            ]
+
+    res = collectors._notices_public_fallback(_FakeAdapter(), cap=10, prefix="")
+    assert res.code == collectors.CODE_OK
+    assert sessions_opened == 1
+    assert len(seen_calls) == 4
+    assert all(http == "http-1" for http, _, _, _ in seen_calls)
+    assert [cat for _, cat, _, _ in seen_calls] == ["学校要闻", "综合新闻", "活动预告", "学生通知"]
+    assert all("xtw.stu.edu.cn" not in url for _, _, url, _ in seen_calls)
+    assert "3/4 个栏目" in res.detail
+    assert len(res.kind_records["notice"]) == 3
+
+
 # --------------------------------------------------------------------------
 # GET /v1/public/bus
 # --------------------------------------------------------------------------
