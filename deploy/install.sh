@@ -25,7 +25,7 @@ APP=/opt/stu-assistant
 DATA=/var/lib/stu-assistant
 ENVF=/etc/stu-assistant.env
 SVC=stu-assistant
-WHEEL="stu_mcp-0.7.3-py3-none-any.whl"
+WHEEL="stu_mcp-0.8.1-py3-none-any.whl"
 
 say() { printf '\n== %s\n' "$*"; }
 

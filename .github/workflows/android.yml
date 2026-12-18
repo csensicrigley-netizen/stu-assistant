@@ -58,7 +58,7 @@ jobs:
       - name: Install backend dependencies and pytest
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -c backend/constraints.txt -r backend/requirements.txt backend/wheels/stu_mcp-0.7.3-py3-none-any.whl pytest
+          python -m pip install -c backend/constraints.txt -r backend/requirements.txt backend/wheels/stu_mcp-0.8.1-py3-none-any.whl pytest
       - name: Bytecode-compile backend modules
         run: python -m py_compile backend/app/*.py backend/app/push/*.py
       - name: Run backend security and regression test suite
