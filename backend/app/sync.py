@@ -103,6 +103,13 @@ def sync_user(uid: str, sources: list[str] | None = None, *, force: bool = False
                 if kind in SNAPSHOT_KINDS:
                     db.replace_kind(uid, source, kind, _flatten_timetable(records))
                     continue
+                if source == "mystu" and kind in {"course", "task"}:
+                    db.reconcile_legacy_mystu(
+                        uid,
+                        kind,
+                        records,
+                        prune_unmatched=bool(getattr(result, "can_prune_legacy", False)),
+                    )
                 fresh = db.upsert_items(uid, source, kind, records)
                 fresh_total += len(fresh)
                 if fresh:

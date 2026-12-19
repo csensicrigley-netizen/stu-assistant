@@ -70,6 +70,7 @@ jobs:
             backend/tests/test_announcements.py \
             backend/tests/test_account_cleanup.py \
             backend/tests/test_med_regressions.py \
+            backend/tests/test_mystu_collector.py \
             backend/tests/test_push.py -v
 
   web-checks:

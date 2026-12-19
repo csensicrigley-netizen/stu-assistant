@@ -254,6 +254,189 @@ class DB:
 
     # ---------- items ----------
 
+    @staticmethod
+    def _clean_text(value: Any) -> str:
+        return " ".join(str(value or "").split())
+
+    @classmethod
+    def _norm_mystu_url(cls, value: Any) -> str:
+        text = cls._clean_text(value)
+        if text.startswith("http://my.stu.edu.cn:80/"):
+            return "https://my.stu.edu.cn/" + text[len("http://my.stu.edu.cn:80/"):]
+        if text.startswith("http://my.stu.edu.cn/"):
+            return "https://" + text[len("http://"):]
+        return text
+
+    @staticmethod
+    def _safe_payload(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str) or not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+
+    def reconcile_legacy_mystu(
+        self,
+        uid: str,
+        kind: str,
+        records: list[dict],
+        *,
+        prune_unmatched: bool = False,
+    ) -> int:
+        """Promote legacy mystu_api (`course-*`/`task-*`) rows to canonical `mystu:*` IDs in place.
+
+        Preserves SQLite `items.id` (which Web PWA `stu.done.v2` keys local checkmarks on) and
+        `first_seen`, prevents duplicate rows, and keeps subsequent `upsert_items` from emitting
+        spurious `_notify_new` notifications for already-known tasks.
+        """
+        if kind not in {"course", "task"}:
+            return 0
+        legacy_prefix = f"{kind}-"
+        canonical_prefix = f"mystu:{kind}:"
+        ts = now()
+        reconciled = 0
+
+        with self.conn() as c:
+            legacy_rows = c.execute(
+                "SELECT id, external_id, title, payload FROM items"
+                " WHERE user_id=? AND source='mystu' AND kind=? AND external_id LIKE ?"
+                " ORDER BY updated_at DESC, id ASC",
+                (uid, kind, f"{legacy_prefix}%"),
+            ).fetchall()
+            if not legacy_rows:
+                return 0
+
+            canonical_exts = {
+                str(r["external_id"])
+                for r in c.execute(
+                    "SELECT external_id FROM items"
+                    " WHERE user_id=? AND source='mystu' AND kind=? AND external_id NOT LIKE ?",
+                    (uid, kind, f"{legacy_prefix}%"),
+                ).fetchall()
+            }
+
+            unclaimed: set[int] = set()
+            legacy_url_by_id: dict[int, str] = {}
+            by_cid: dict[str, list[int]] = {}
+            by_url: dict[str, list[int]] = {}
+            by_course_title: dict[tuple[str, str], list[int]] = {}
+
+            for row in legacy_rows:
+                row_id = int(row["id"])
+                unclaimed.add(row_id)
+                ext = str(row["external_id"] or "")
+                data = self._safe_payload(row["payload"])
+                norm_url = self._norm_mystu_url(data.get("url"))
+                legacy_url_by_id[row_id] = norm_url
+                if norm_url:
+                    by_url.setdefault(norm_url, []).append(row_id)
+                if kind == "course":
+                    raw_cid = self._clean_text(data.get("course_id")) or ext[len(legacy_prefix):].strip()
+                    if raw_cid:
+                        by_cid.setdefault(raw_cid, []).append(row_id)
+                else:
+                    course_name = self._clean_text(data.get("course"))
+                    title_key = self._clean_text(row["title"] or data.get("title"))[:120]
+                    if title_key:
+                        by_course_title.setdefault((course_name, title_key), []).append(row_id)
+
+            def _claim(
+                candidates: list[int] | None,
+                *,
+                require_no_url_conflict_with: str = "",
+                prefer_empty_url: bool = False,
+            ) -> int | None:
+                if not candidates:
+                    return None
+                if prefer_empty_url:
+                    for rid in candidates:
+                        if rid in unclaimed and not legacy_url_by_id.get(rid, ""):
+                            unclaimed.remove(rid)
+                            return rid
+                for rid in candidates:
+                    if rid not in unclaimed:
+                        continue
+                    if require_no_url_conflict_with:
+                        old_url = legacy_url_by_id.get(rid, "")
+                        if old_url and old_url != require_no_url_conflict_with:
+                            continue
+                    unclaimed.remove(rid)
+                    return rid
+                return None
+
+            incoming: list[tuple[str, dict, str]] = []
+            seen_incoming_exts: set[str] = set()
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                new_ext = str(rec.get("external_id") or rec.get("id") or "")
+                if not new_ext or not new_ext.startswith(canonical_prefix) or new_ext in seen_incoming_exts:
+                    continue
+                seen_incoming_exts.add(new_ext)
+                incoming.append((new_ext, rec, self._norm_mystu_url(rec.get("url"))))
+
+            matched: list[tuple[str, dict, int]] = []
+            unmatched_incoming: list[tuple[str, dict, str]] = []
+
+            # Pass 1: exact primary key matches only (course_id for courses, normalized url for tasks)
+            # so fallback matching can never steal a legacy row belonging to a later exact-key record.
+            for new_ext, rec, norm_url in incoming:
+                matched_id: int | None = None
+                if kind == "course":
+                    rec_cid = self._clean_text(rec.get("course_id"))
+                    if rec_cid:
+                        matched_id = _claim(by_cid.get(rec_cid))
+                elif norm_url:
+                    matched_id = _claim(by_url.get(norm_url))
+                if matched_id is not None:
+                    matched.append((new_ext, rec, matched_id))
+                else:
+                    unmatched_incoming.append((new_ext, rec, norm_url))
+
+            # Pass 2: fallback matches for remaining records (url for courses, (course, title[:120]) for tasks).
+            for new_ext, rec, norm_url in unmatched_incoming:
+                matched_id = None
+                if kind == "course":
+                    if norm_url:
+                        matched_id = _claim(by_url.get(norm_url))
+                else:
+                    course_name = self._clean_text(rec.get("course"))
+                    title_key = self._clean_text(rec.get("title"))[:120]
+                    if title_key:
+                        matched_id = _claim(
+                            by_course_title.get((course_name, title_key)),
+                            require_no_url_conflict_with=norm_url,
+                            prefer_empty_url=(not norm_url),
+                        )
+                if matched_id is not None:
+                    matched.append((new_ext, rec, matched_id))
+
+            for new_ext, rec, matched_id in matched:
+                if new_ext in canonical_exts:
+                    c.execute("DELETE FROM items WHERE id=?", (matched_id,))
+                else:
+                    c.execute(
+                        "UPDATE items SET external_id=?, title=?, payload=?, updated_at=? WHERE id=?",
+                        (new_ext, rec.get("title"), json.dumps(rec, ensure_ascii=False), ts, matched_id),
+                    )
+                    canonical_exts.add(new_ext)
+                reconciled += 1
+
+            if prune_unmatched and unclaimed:
+                gone = sorted(unclaimed)
+                q = (
+                    "DELETE FROM items WHERE user_id=? AND source='mystu' AND kind=?"
+                    " AND id IN (%s)" % ",".join("?" * len(gone))
+                )
+                c.execute(q, [uid, kind, *gone])
+                reconciled += len(gone)
+
+        return reconciled
+
     def upsert_items(self, uid: str, source: str, kind: str, records: list[dict]) -> list[dict]:
         """Idempotent by (user, source, kind, external_id). Returns only NEW rows."""
         ts, fresh = now(), []

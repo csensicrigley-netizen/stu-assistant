@@ -34,6 +34,7 @@ class CollectResult:
     code: int
     detail: str = ""
     kind_records: dict[str, list[dict]] = field(default_factory=dict)
+    can_prune_legacy: bool = False
 
     @property
     def total(self) -> int:
@@ -62,7 +63,14 @@ def tcp_probe(url: str, port: int | None = None, timeout: float = 6.0) -> tuple[
 
 
 _NEED_INPUT = {"needs_login", "login_expired", "session_invalid", "session_changed", "needs_elc_login"}
-_MAINTENANCE = {"network_error", "request_timeout", "request_deadline", "source_unavailable", "rate_limited"}
+_MAINTENANCE = {
+    "network_error",
+    "authentication_network_error",
+    "request_timeout",
+    "request_deadline",
+    "source_unavailable",
+    "rate_limited",
+}
 
 
 def _app_error_code(exc: Exception) -> int:
@@ -332,44 +340,57 @@ def collect_jw(vault, *, semester: str | None = None) -> CollectResult:
 # mystu: courses, tasks (homework / quizzes with deadlines), personal events
 # --------------------------------------------------------------------------
 
-def collect_mystu(vault, *, limit: int = 30) -> CollectResult:
-    ok, why = tcp_probe("https://my.stu.edu.cn")
-    if not ok:
-        return CollectResult("mystu", CODE_MAINTENANCE, f"MySTU 不可达：{why}")
-
-    # 先走学校自己的 JSON 接口（汕大那台就是这么抓的，稳）；它只在会话失效时报错，
-    # 这时再退回 stu-mcp 的解析器当备用。
+def _mystu_fallback(vault, *, limit: int, primary_reason: str, primary_code: int = CODE_FAILED) -> CollectResult:
+    """直连 JSON 接口兜底：仅在 stu-mcp 结构解析/导入/意外失败时启用。"""
     from . import mystu_api
 
     try:
-        direct = mystu_api.collect(vault, limit=limit)
-    except Exception as exc:  # noqa: BLE001 - 网络抖动也当"直连没成"
+        direct = mystu_api.collect(vault, limit=max(limit, 40))
+    except Exception as exc:  # noqa: BLE001 - 网络抖动也当"兜底没成"
         direct = {"ok": False, "reason": type(exc).__name__}
 
     if direct.get("ok"):
         tasks = direct.get("tasks", [])
         courses = direct.get("courses", [])
-        notes = [f"{len(courses)} 门课程，{len(tasks)} 项作业"]
-        with_due = sum(1 for t in tasks if t.get("dueMs"))
+        notes = [f"{len(courses)} 门课程，{len(tasks)} 项作业（直连兜底）"]
+        with_due = sum(1 for t in tasks if t.get("due_at") or t.get("dueMs"))
         if with_due != len(tasks):
             notes.append(f"{len(tasks) - with_due} 项没有截止时间")
-        result = CollectResult("mystu", CODE_OK, "；".join(notes))
-        result.kind_records["course"] = courses
-        result.kind_records["task"] = tasks
-        result.kind_records["schedule"] = []
-        return result
+        return CollectResult(
+            "mystu",
+            CODE_OK,
+            "；".join(notes),
+            {"course": courses, "task": tasks, "schedule": []},
+            can_prune_legacy=False,
+        )
 
-    if direct.get("reason") in {"login_expired", "no_session"}:
+    reason = str(direct.get("reason") or "unknown")[:80]
+    if reason in {"login_expired", "no_session"}:
         return CollectResult("mystu", CODE_NEED_INPUT, "MySTU：login_expired")
 
+    detail = f"MySTU：{primary_reason}（兜底：{reason}）" if primary_reason else f"MySTU 直连失败：{reason}"
+    return CollectResult("mystu", primary_code, detail)
+
+
+def collect_mystu(vault, *, limit: int = 30) -> CollectResult:
+    ok, why = tcp_probe("https://my.stu.edu.cn")
+    if not ok:
+        return CollectResult("mystu", CODE_MAINTENANCE, f"MySTU 不可达：{why}")
+
+    # 主路径走 stu-mcp v0.8.1 原生采集器：支持跨学期复用课程 id、ELC 课程与作业详情
+    # （due_at / school_status / body）及个人日程；鉴权、密钥或维护类错误直接返回，
+    # 仅在结构解析 / 导入 / 意外失败时退回 mystu_api 直连兜底。
     try:
         from stu_mcp.features.mystu.service import mystu as mystu_collect
 
         collection = mystu_collect(vault, limit)
-    except ImportError:
-        return CollectResult("mystu", CODE_FAILED, f"MySTU 直连失败：{direct.get('reason')}")
+    except ImportError as exc:
+        return _mystu_fallback(vault, limit=limit, primary_reason=_why(exc), primary_code=CODE_FAILED)
     except Exception as exc:  # noqa: BLE001
-        return CollectResult("mystu", _app_error_code(exc), _why(exc))
+        code = _app_error_code(exc)
+        if code in {CODE_NEED_INPUT, CODE_KEYSTORE, CODE_MAINTENANCE}:
+            return CollectResult("mystu", code, f"MySTU：{_why(exc)}")
+        return _mystu_fallback(vault, limit=limit, primary_reason=_why(exc), primary_code=code)
 
     by_kind: dict[str, list[dict]] = {"course": [], "task": [], "event": []}
     for item in collection.items:
@@ -377,17 +398,51 @@ def collect_mystu(vault, *, limit: int = 30) -> CollectResult:
         if kind in by_kind:
             by_kind[kind].append(item)
 
+    errors = list(collection.errors or [])
+    act_errors = [e for e in errors if isinstance(e, dict) and e.get("stage") == "course_activities"]
+    coverage = collection.coverage if isinstance(collection.coverage, dict) else {}
+    raw_selected = coverage.get("selected_courses")
+    has_valid_selected_count = (
+        isinstance(raw_selected, int)
+        and not isinstance(raw_selected, bool)
+        and raw_selected >= 0
+    )
+    if has_valid_selected_count:
+        selected_courses = raw_selected
+        attempted_courses = min(selected_courses, limit)
+    else:
+        selected_courses = len(by_kind["course"])
+        attempted_courses = max(selected_courses, len(act_errors))
+
+    # 全部课程的活动读取均失败且一条作业未得：不能把整体 ELC 掉线/维护/结构变动吞成 CODE_OK。
+    if attempted_courses > 0 and len(act_errors) >= attempted_courses and not by_kind["task"]:
+        act_codes = {str(e.get("status") or "") for e in act_errors if e.get("status")}
+        auth_hit = act_codes & _NEED_INPUT
+        if auth_hit:
+            return CollectResult("mystu", CODE_NEED_INPUT, f"MySTU：{sorted(auth_hit)[0]}")
+        if act_codes and act_codes <= _MAINTENANCE:
+            return CollectResult("mystu", CODE_MAINTENANCE, f"MySTU：{sorted(act_codes)[0]}")
+        primary_reason = sorted(act_codes)[0] if act_codes else "course_activities_failed"
+        return _mystu_fallback(vault, limit=limit, primary_reason=primary_reason, primary_code=CODE_FAILED)
+
     notes = [f"{len(by_kind['course'])} 门课程，{len(by_kind['task'])} 项作业"]
-    if collection.errors:
-        notes.append(f"{len(collection.errors)} 处未读到")
+    if errors:
+        notes.append(f"{len(errors)} 处未读到")
     if collection.limited:
         notes.append("部分活动超出读取上限")
 
-    result = CollectResult("mystu", CODE_OK, "；".join(notes))
-    result.kind_records["course"] = by_kind["course"]
-    result.kind_records["task"] = by_kind["task"]
-    result.kind_records["schedule"] = by_kind["event"]
-    return result
+    can_prune_legacy = has_valid_selected_count and (len(act_errors) == 0) and (selected_courses <= limit)
+    return CollectResult(
+        "mystu",
+        CODE_OK,
+        "；".join(notes),
+        {
+            "course": by_kind["course"],
+            "task": by_kind["task"],
+            "schedule": by_kind["event"],
+        },
+        can_prune_legacy=can_prune_legacy,
+    )
 
 
 # The public listings are the same for every user: read them once per quarter
