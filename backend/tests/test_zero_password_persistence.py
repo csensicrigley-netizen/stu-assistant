@@ -1,7 +1,9 @@
 """Regression tests for P0 server hardening and zero school-password persistence."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
+import re
 import sqlite3
 import sys
 import threading
@@ -431,8 +433,11 @@ def test_no_verify_false_or_password_persistence_calls_in_backend_app():
 def test_deploy_configs_hardened_and_lf_only():
     backup_raw = (REPO_ROOT / "deploy" / "stu-backup.sh").read_bytes()
     service_raw = (REPO_ROOT / "deploy" / "stu-assistant.service").read_bytes()
+    install_raw = (REPO_ROOT / "deploy" / "install.sh").read_bytes()
     assert b"\r\n" not in backup_raw, "deploy/stu-backup.sh must use LF line endings"
     assert b"\r\n" not in service_raw, "deploy/stu-assistant.service must use LF line endings"
+    assert b"\r\n" not in install_raw, "deploy/install.sh must use LF line endings"
+    assert not install_raw.startswith(b"\xef\xbb\xbf"), "deploy/install.sh must not have UTF-8 BOM"
 
     backup_text = backup_raw.decode("utf-8")
     assert "tar -C /var/lib/stu-assistant" not in backup_text
@@ -442,10 +447,25 @@ def test_deploy_configs_hardened_and_lf_only():
     assert "LimitCORE=0" in service_text
 
 
-def test_latest_version_metadata_updated_to_1_2_1():
+def test_latest_version_metadata_matches_product_release():
     meta = json.loads((APP_DIR / "latest_version.json").read_text(encoding="utf-8"))
+    gradle = (REPO_ROOT / "web" / "android" / "app" / "build.gradle").read_text(encoding="utf-8-sig")
+    version_ts = (REPO_ROOT / "web" / "src" / "lib" / "version.ts").read_text(encoding="utf-8-sig")
+
+    gradle_name = re.search(r'\bversionName\s+"([\d.]+)"', gradle)
+    gradle_code = re.search(r'\bversionCode\s+(\d+)', gradle)
+    web_name = re.search(r'\bAPP_VERSION_NAME\s*=\s*"([\d.]+)"', version_ts)
+    web_code = re.search(r'\bAPP_VERSION_CODE\s*=\s*(\d+)', version_ts)
+    assert gradle_name and gradle_code
+    assert web_name and web_code
+
     assert meta["channel"] == "product"
-    assert meta["versionName"] == "1.2.1"
-    assert meta["versionCode"] == 69
-    assert meta["releasedAt"] == "2026-11-27T00:30:00+08:00"
+    assert meta["versionName"] == gradle_name.group(1) == web_name.group(1)
+    assert meta["versionCode"] == int(gradle_code.group(1)) == int(web_code.group(1))
+    assert meta["versionCode"] >= 69
+    assert meta["apk"] == "/download/stu-assistant.apk"
+    assert isinstance(meta["mandatory"], bool)
+    released_at = datetime.fromisoformat(meta["releasedAt"])
+    assert released_at.tzinfo is not None
     assert isinstance(meta["notes"], list) and len(meta["notes"]) >= 2
+    assert all(isinstance(note, str) and note.strip() for note in meta["notes"])

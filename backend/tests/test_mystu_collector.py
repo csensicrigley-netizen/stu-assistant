@@ -23,7 +23,6 @@ from app.collectors import (
     CODE_OK,
     CollectResult,
 )
-from app.config import settings
 from app.db import DB
 
 
