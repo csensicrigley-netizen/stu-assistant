@@ -30,7 +30,7 @@ def main() -> int:
 
     t = time.time()
     with tempfile.TemporaryDirectory():
-        result = collect_notices(None, limit=5, include_oa=True)
+        result = collect_notices(None, limit=5, include_oa=False)
     notices = result.kind_records.get("notice", [])
     print(f"notices: code={result.code} detail={result.detail!r} count={len(notices)} ({time.time() - t:.1f}s)")
     for n in notices[:4]:

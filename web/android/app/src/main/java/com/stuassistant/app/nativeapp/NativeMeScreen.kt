@@ -564,7 +564,7 @@ fun NativeMeScreen(
                     NText("教务处 2026–2027 学年教学校历（2026-05-20 发布）", 13, muted = true)
                     NDivider()
                     NOpenLink("学校数据读取", "https://github.com/0error0warning/stu-mcp")
-                    NText("参考开源 stu-mcp v0.7.3 协议，MIT 许可", 13, muted = true)
+                    NText("参考开源 stu-mcp v0.8.1 协议，MIT 许可", 13, muted = true)
                 }
                 NText("个人项目，与学校官方无关。学校原文和通知始终优先。", 13, muted = true)
             }

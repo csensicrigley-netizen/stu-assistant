@@ -1,7 +1,9 @@
-"""Pure parsing of the theoretical timetable — a patched copy of stu-mcp 0.7.3.
+"""Pure parsing of the theoretical timetable — fault-tolerant adaptation of stu-mcp.
 
-Classes may span multiple 大节 rows and appear more than once in the grid.
-Usable courses survive malformed inventory rows or blocks, but every skipped
+Classes may span multiple 大节 rows and appear in each intersecting row; exact
+copies across intersecting rows are deduplicated while conflicting payloads or
+same-row duplicates raise ``schema_changed`` (aligned with stu-mcp v0.8.1).
+Usable courses survive malformed inventory rows or blocks, and every skipped
 record is reported in coverage/pending. Recheck these adaptations when upgrading
 stu-mcp rather than replacing this module without its regression tests.
 """
@@ -263,19 +265,10 @@ def parse_timetable(html: str, semester: str) -> dict:
     weekdays = {"星期" + word: number for number, word in enumerate("一二三四五六日", 1)}
     if len(headings) != 8 or set(headings[1:]) != set(weekdays):
         raise changed("星期表头缺失或有歧义。")
-    seen, matched_details, grid_periods, blocks = set(), set(), set(), 0
+    seen: dict[str, tuple[dict, set[int]]] = {}
+    matched_details, grid_periods, blocks = set(), set(), 0
     skipped_time = skipped_blocks = 0
-    # Every 小节 that appears anywhere in the grid: a class may legitimately span
-    # two adjacent 大节 rows (the page writes [06-07-08-09节] inside 第三大节),
-    # so blocks are validated against the whole page, not one row.
-    all_periods: set[int] = set()
-    for row in rows[1:]:
-        probe = _cells(row)
-        if len(probe) != 8:
-            continue
-        hit = re.search(r"[（(]([0-9,，]+)小节[）)]", _text(probe[0]))
-        if hit:
-            all_periods.update(int(p) for p in re.split("[,，]", hit[1]))
+    grid_rows: list[tuple[list[Tag], set[int]]] = []
     for row in rows[1:]:
         cells = _cells(row)
         if cells and re.fullmatch(r"备注[:：]?", _text(cells[0])) and not row.select(".kbcontent"):
@@ -292,6 +285,8 @@ def parse_timetable(html: str, semester: str) -> dict:
                 or any(not 1 <= p <= 30 for p in row_periods) or grid_periods & row_periods):
             raise changed("节次网格重复或超出范围。")
         grid_periods.update(row_periods)
+        grid_rows.append((cells, row_periods))
+    for row_index, (cells, row_periods) in enumerate(grid_rows):
         for heading, cell in zip(headings[1:], cells[1:], strict=True):
             nodes = cell.select(".kbcontent")
             if not nodes:
@@ -318,7 +313,8 @@ def parse_timetable(html: str, semester: str) -> dict:
                         # 然后 sync 拿它整份替换缓存（审查报告第 08 项）。
                         skipped_time += 1
                         continue
-                    if not set(sum(runs, [])).issubset(all_periods):
+                    periods_in_block = {period for run in runs for period in run}
+                    if not periods_in_block.issubset(grid_periods) or not periods_in_block & row_periods:
                         raise changed("授课节次与网格对应不一致。")
                     matched_details.add(key)
                     building, room = block.get("教学楼", ""), block["教室"]
@@ -328,16 +324,21 @@ def parse_timetable(html: str, semester: str) -> dict:
                         # Week sets distinguish split arrangements in the same slot. Teacher/
                         # room edits retain identity; a change to recurrence defines a new one.
                         mid = item_id("jw", "meeting", cid, block["通知单编号"], weekdays[heading], periods, weeks)
-                        if mid in seen:
-                            # A class that spans two 大节 rows is printed in both
-                            # rows with the same identity; the second copy adds
-                            # nothing. Upstream aborted the whole read here.
-                            continue
-                        seen.add(mid)
-                        courses[cid]["meetings"].append({"id": mid, "weekday": weekdays[heading], "weeks": weeks,
+                        meeting = {"id": mid, "weekday": weekdays[heading], "weeks": weeks,
                             "periods": periods, "teacher": block["教师"], "location": location,
                             "building": building, "room": room, "raw_time": block["周次(节次)"],
-                            "notes": block.get("备注", ""), "online_info": block.get("online_info", "")})
+                            "notes": block.get("备注", ""), "online_info": block.get("online_info", "")}
+                        if mid in seen:
+                            previous, rendered_rows = seen[mid]
+                            # A crossing class can be printed in both big-period
+                            # rows. Only an exact copy in a different intersecting
+                            # row is redundant; conflicting data must still fail.
+                            if previous != meeting or row_index in rendered_rows:
+                                raise changed("授课安排重复或互相冲突，无法确认是否为重复展示。")
+                            rendered_rows.add(row_index)
+                            continue
+                        seen[mid] = (meeting, {row_index})
+                        courses[cid]["meetings"].append(meeting)
                     blocks += 1
     if not grid_periods and not courses:
         raise changed("缺少节次网格，不能认定为空课表。")

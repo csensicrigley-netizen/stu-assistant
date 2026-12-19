@@ -87,7 +87,7 @@ New-Item -ItemType Directory -Force "$stage\backend\wheels", "$stage\deploy" | O
 Copy-Item -Recurse "$root\backend\app" "$stage\backend\app"
 Get-ChildItem "$stage\backend\app" -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 Copy-Item "$root\backend\requirements.txt", "$root\backend\constraints.txt" "$stage\backend\"
-Copy-Item "$root\backend\wheels\stu_mcp-0.7.3-py3-none-any.whl", "$root\backend\wheels\SHA256SUMS" "$stage\backend\wheels\"
+Copy-Item "$root\backend\wheels\stu_mcp-0.8.1-py3-none-any.whl", "$root\backend\wheels\SHA256SUMS" "$stage\backend\wheels\"
 Copy-Item -Recurse "$web\dist" "$stage\web"
 Copy-Item "$root\deploy\install.sh", "$root\deploy\stu-assistant.service", "$root\deploy\README.md" "$stage\deploy\"
 Copy-Item -LiteralPath "$root\docs\首页消息配置.md" -Destination "$stage\deploy\首页消息配置.md"

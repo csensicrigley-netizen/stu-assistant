@@ -25,9 +25,49 @@ APP=/opt/stu-assistant
 DATA=/var/lib/stu-assistant
 ENVF=/etc/stu-assistant.env
 SVC=stu-assistant
-WHEEL="stu_mcp-0.7.3-py3-none-any.whl"
+WHEEL="stu_mcp-0.8.1-py3-none-any.whl"
 
 say() { printf '\n== %s\n' "$*"; }
+
+# Swap a staged directory into its live path.
+# When the target is a dedicated mountpoint (e.g. ConditionPathIsMountPoint=/opt/stu-assistant/app),
+# moving it fails with EBUSY and `chown -R root:root` would clobber its ownership/mode; sync in-place
+# while preserving the mountpoint, its owner/group/mode, and any ext4 lost+found directory.
+swap_dir() {
+  local src="$1" dst="${2%/}"
+  if mountpoint -q "$dst" 2>/dev/null; then
+    local owner mode mode_dec
+    owner="$(stat -c '%u:%g' "$dst")"
+    mode="$(stat -c '%a' "$dst")"
+    mode_dec=$((8#$mode))
+    if command -v rsync >/dev/null 2>&1; then
+      rsync -rlt --delete --omit-dir-times --exclude='/lost+found' "$src/" "$dst/"
+    else
+      find "$dst" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf -- {} +
+      find "$src" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec cp -a -t "$dst" -- {} +
+    fi
+    rm -rf "$src"
+    chown "$owner" "$dst"
+    chmod "$mode" "$dst"
+    find "$dst" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec chown -R "$owner" -- {} +
+    find "$dst" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec chmod -R a+rX -- {} +
+    if (( (mode_dec & 0020) != 0 )); then
+      find "$dst" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec chmod -R g+w -- {} +
+    fi
+    if (( (mode_dec & 02000) != 0 )); then
+      find "$dst" -mindepth 1 \( -path "$dst/lost+found" -prune \) -o -type d -exec chmod g+s -- {} +
+    fi
+  else
+    rm -rf "${dst}.old"
+    if [[ -d "$dst" ]]; then
+      mv "$dst" "${dst}.old"
+    fi
+    mv "$src" "$dst"
+    rm -rf "${dst}.old"
+    chown -R root:root "$dst"
+    chmod -R a+rX "$dst"
+  fi
+}
 
 say "检查安装包"
 for f in backend/app/main.py backend/requirements.txt backend/constraints.txt "backend/wheels/$WHEEL" web/index.html deploy/stu-assistant.service; do
@@ -63,14 +103,12 @@ say "Python 环境"
   -c "$APP/constraints.txt" -r "$APP/requirements.txt" "$APP/wheels/$WHEEL"
 
 # swap in the new code only after the environment installed cleanly
-rm -rf "$APP/app.old" "$APP/web.old"
-[[ -d "$APP/app" ]] && mv "$APP/app" "$APP/app.old"
-[[ -d "$APP/web" ]] && mv "$APP/web" "$APP/web.old"
-mv "$APP/app.new" "$APP/app"
-mv "$APP/web.new" "$APP/web"
-rm -rf "$APP/app.old" "$APP/web.old"
-chown -R root:root "$APP"
-chmod -R a+rX "$APP"
+swap_dir "$APP/app.new" "$APP/app"
+swap_dir "$APP/web.new" "$APP/web"
+chown root:root "$APP"
+chmod a+rX "$APP"
+chown -R root:root "$APP/venv" "$APP/wheels" "$APP/requirements.txt" "$APP/constraints.txt"
+chmod -R a+rX "$APP/venv" "$APP/wheels" "$APP/requirements.txt" "$APP/constraints.txt"
 
 say "配置（只在第一次生成密钥）"
 if [[ ! -f "$ENVF" ]]; then

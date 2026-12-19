@@ -1,7 +1,7 @@
 /**
  * Everything that is not the timetable: tasks, exams, grades, notices.
  *
- * Shapes follow stu-mcp v0.7.3 (docs/phase0/01-data-contract.md §2.2–2.5).
+ * Shapes follow stu-mcp v0.8.1 (docs/phase0/01-data-contract.md §2.2–2.5).
  * School text is kept verbatim; the only things derived here are the ones the
  * contract says the client must derive (overdue / due today), and each derived
  * value keeps the raw string next to it.

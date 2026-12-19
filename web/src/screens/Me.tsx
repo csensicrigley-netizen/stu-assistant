@@ -403,7 +403,7 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
             <a href="https://github.com/0error0warning/stu-mcp" target="_blank" rel="noreferrer noopener">
               <span>
                 <b>学校数据读取</b>
-                <small>开源 stu-mcp v0.7.3，MIT 许可</small>
+                <small>开源 stu-mcp v0.8.1，MIT 许可</small>
               </span>
               <Icon name="external" size={16} />
             </a>

@@ -210,7 +210,7 @@ stu-assistant/
 ├── backend/                     # FastAPI 后端、公共缓存、网页代理与 pytest 测试
 │   ├── app/                     # API 路由、公共接口、today 一次性导出、医学院适配、公告与版本元数据
 │   ├── tests/                   # pytest 单元测试与离线静态/同步检查脚本
-│   └── wheels/                  # 固定版本的 stu-mcp v0.7.3 wheel 及 SHA256SUMS
+│   └── wheels/                  # 固定版本的 stu-mcp v0.8.1 wheel 及 SHA256SUMS
 ├── web/                         # React + TypeScript + Vite 网页版
 │   ├── src/                     # 网页端页面与逻辑
 │   ├── tests/                   # Node 测试与工具脚本
@@ -248,7 +248,7 @@ cd stu-assistant
 ```powershell
 cd backend
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -c constraints.txt -r requirements.txt wheels/stu_mcp-0.7.3-py3-none-any.whl pytest
+.\.venv\Scripts\python.exe -m pip install -c constraints.txt -r requirements.txt wheels/stu_mcp-0.8.1-py3-none-any.whl pytest
 
 $env:STU_APP_DEMO = "true"
 $env:STU_APP_HOME = "./data"
@@ -261,7 +261,7 @@ $env:STU_APP_HOME = "./data"
 ```bash
 cd backend
 python3 -m venv .venv
-.venv/bin/python -m pip install -c constraints.txt -r requirements.txt wheels/stu_mcp-0.7.3-py3-none-any.whl pytest
+.venv/bin/python -m pip install -c constraints.txt -r requirements.txt wheels/stu_mcp-0.8.1-py3-none-any.whl pytest
 STU_APP_DEMO=true STU_APP_HOME=./data .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8100
 ```
 
