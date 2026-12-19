@@ -10,6 +10,7 @@ import android.os.Build
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -109,13 +110,19 @@ object CampusSyncScheduler {
  */
 class CampusSyncJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val jobLock = Any()
 
     @Volatile
     private var activeJob: Job? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
-        activeJob?.cancel()
-        activeJob = scope.launch {
+        val previous = synchronized(jobLock) {
+            activeJob.also { activeJob = null }
+        }
+        previous?.cancel()
+
+        var currentJob: Job? = null
+        currentJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 withTimeoutOrNull(CampusSyncScheduler.WALL_CLOCK_CAP_MS) {
                     NativeStore.runBackgroundCatchUp(applicationContext)
@@ -125,21 +132,40 @@ class CampusSyncJobService : JobService() {
             } catch (_: Exception) {
                 // Silent opportunistic catch-up never crashes or emits notifications.
             } finally {
-                jobFinished(params, false)
+                val stillCurrent = synchronized(jobLock) {
+                    if (activeJob === currentJob) {
+                        activeJob = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (stillCurrent) {
+                    jobFinished(params, false)
+                }
             }
         }
+        synchronized(jobLock) {
+            activeJob = currentJob
+        }
+        currentJob.start()
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        activeJob?.cancel()
-        activeJob = null
+        val toCancel = synchronized(jobLock) {
+            activeJob.also { activeJob = null }
+        }
+        toCancel?.cancel()
         // Never aggressively reschedule; next foreground visit or app backgrounding schedules if needed.
         return false
     }
 
     override fun onDestroy() {
-        activeJob?.cancel()
+        val toCancel = synchronized(jobLock) {
+            activeJob.also { activeJob = null }
+        }
+        toCancel?.cancel()
         scope.cancel()
         super.onDestroy()
     }

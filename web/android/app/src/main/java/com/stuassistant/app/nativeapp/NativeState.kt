@@ -32,7 +32,10 @@ data class CampusNetworkSnapshot(
         get() = environment == CampusEnvironment.CAMPUS_PRE_PORTAL || route.captivePortal
 
     val isProxyInterfered: Boolean
-        get() = environment == CampusEnvironment.PROXY_OR_VPN_INTERFERED || fakeIpSuspected
+        get() = environment == CampusEnvironment.PROXY_OR_VPN_INTERFERED ||
+            (fakeIpSuspected &&
+                environment != CampusEnvironment.CAMPUS_DIRECT &&
+                environment != CampusEnvironment.OFF_CAMPUS_DIRECT)
 
     val isOffline: Boolean
         get() = environment == CampusEnvironment.OFFLINE ||
@@ -178,7 +181,16 @@ internal fun formatLocalError(error: Throwable, scope: String = "general"): Stri
         is NativeApiError -> error.detail.trim()
         else -> ""
     }
-    if (code in setOf("network", "network_error", "med_unreachable", "source_unavailable")) {
+    if (code in setOf(
+            "network",
+            "network_error",
+            "med_unreachable",
+            "source_unavailable",
+            "request_timeout",
+            "timeout",
+            "request_deadline",
+        )
+    ) {
         when (failureKind) {
             CampusFailureKind.OFFLINE ->
                 return "当前设备未联网，已缓存的课表仍可离线查看。"
@@ -186,6 +198,8 @@ internal fun formatLocalError(error: Throwable, scope: String = "general"): Stri
                 return "当前校园 Wi-Fi 尚未完成上网认证，请先完成入网认证后再试。"
             CampusFailureKind.FAKE_IP_PROXY ->
                 return "检测到代理接管了学校域名解析（198.18.x.x），请为 stu.edu.cn 添加直连分流规则（DOMAIN-SUFFIX,stu.edu.cn,DIRECT）后重试。"
+            CampusFailureKind.DNS ->
+                return "无法解析学校域名，请检查网络连接、切换 Wi-Fi 或移动数据，或为 stu.edu.cn 添加直连分流规则后重试。"
             CampusFailureKind.TLS ->
                 return "学校站点安全连接校验未通过，请确认未使用异常拦截或为 stu.edu.cn 添加直连分流规则后重试。"
             else -> Unit

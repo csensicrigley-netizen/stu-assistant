@@ -137,12 +137,13 @@ class LocalMyStuClient(
         } catch (err: LocalSchoolError) {
             when {
                 err.failureKind == CampusFailureKind.LOGIN_EXPIRED -> SessionProbeStatus.EXPIRED
+                err.failureKind == CampusFailureKind.SCHEMA_CHANGED -> SessionProbeStatus.MAINTENANCE
                 err.failureKind.isTransportFailure ||
                     err.failureKind == CampusFailureKind.RATE_LIMITED ||
                     err.failureKind == CampusFailureKind.UNAVAILABLE -> SessionProbeStatus.MAINTENANCE
                 err.code in setOf("login_expired", "needs_login", "session_invalid", "access_denied") -> SessionProbeStatus.EXPIRED
-                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited") -> SessionProbeStatus.MAINTENANCE
-                else -> SessionProbeStatus.EXPIRED
+                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited", "schema_changed") -> SessionProbeStatus.MAINTENANCE
+                else -> SessionProbeStatus.MAINTENANCE
             }
         } catch (_: Exception) {
             SessionProbeStatus.MAINTENANCE

@@ -67,11 +67,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
         finally{busy=null}
     }
 
-    LaunchedEffect(s.campusNetwork.route.revision) {
-        if (shouldAutoProbeOnScreen(s.campusNetwork)) {
-            store.checkCampusConnection(force = false)
-        }
-    }
+    CampusAutoProbeEffect(store, s)
 
     LaunchedEffect(store,mode) {
         try {

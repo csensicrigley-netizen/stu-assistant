@@ -67,7 +67,7 @@ class NativeActivity:ComponentActivity() {
     }
     override fun onStart() {
         super.onStart()
-        if (::store.isInitialized && !store.state.value.preview) {
+        if (::store.isInitialized) {
             store.startRouteMonitoring()
         }
     }

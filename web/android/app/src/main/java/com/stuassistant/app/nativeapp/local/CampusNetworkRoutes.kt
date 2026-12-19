@@ -44,6 +44,7 @@ data class CampusRouteSnapshot(
     val hasHttpProxy: Boolean = false,
     val privateDnsActive: Boolean = false,
     val validated: Boolean = false,
+    val networkHandle: Long = 0L,
 ) {
     val isUsableForProbe: Boolean
         get() = transport != CampusTransport.OFFLINE && !blocked && !captivePortal
@@ -77,6 +78,7 @@ internal data class CampusRouteFingerprint(
     val hasHttpProxy: Boolean,
     val privateDnsActive: Boolean,
     val validated: Boolean,
+    val networkHandle: Long = 0L,
 )
 
 /**
@@ -132,6 +134,7 @@ internal class CampusRouteTracker(
                     hasHttpProxy = next.hasHttpProxy,
                     privateDnsActive = next.privateDnsActive,
                     validated = next.validated,
+                    networkHandle = next.networkHandle,
                 )
                 state.value = snap
             }
@@ -148,12 +151,13 @@ internal class CampusRouteTracker(
         return published
     }
 
-    /** Throws [CampusRouteChangedException] immediately if [breakStamp] or a new route occurred. */
+    /** Throws [CampusRouteChangedException] immediately if [breakStamp], [close], or a new route occurred. */
     fun guardFor(
         expectedRevision: Long,
         readRoute: () -> CampusRouteFingerprint,
     ): () -> Unit = {
-        if (stampRevision.get() != expectedRevision ||
+        if (isClosed ||
+            stampRevision.get() != expectedRevision ||
             state.value.revision != expectedRevision ||
             capture(readRoute).revision != expectedRevision
         ) {
@@ -164,6 +168,8 @@ internal class CampusRouteTracker(
     fun close(): Boolean = synchronized(lock) {
         if (closed) return@synchronized false
         closed = true
+        current = null
+        stampRevision.set(allocateRevision())
         true
     }
 
@@ -355,6 +361,7 @@ class AndroidCampusRouteObserver private constructor(
                 hasHttpProxy = link?.httpProxy != null,
                 privateDnsActive = isPrivateDnsActive(link),
                 validated = isValidated(capabilities),
+                networkHandle = networkHandleOf(network),
             )
         } catch (_: SecurityException) {
             fallbackFingerprint()
@@ -404,5 +411,8 @@ class AndroidCampusRouteObserver private constructor(
 
         private fun isPrivateDnsActive(properties: LinkProperties?): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && properties?.isPrivateDnsActive == true
+
+        private fun networkHandleOf(network: Network): Long =
+            runCatching { network.networkHandle }.getOrDefault(0L)
     }
 }

@@ -331,19 +331,23 @@ class CampusNetworkProbe(
             }
         }
 
-        val primary = executeIntranetProbe(REPAIR_PROBE_URL, route, routeGuard)
-        if (primary.reachable || primary.captivePortal) {
-            if (primary.reachable) intranetFailureCache.remove(INTRANET_CACHE_KEY)
-            else intranetFailureCache[INTRANET_CACHE_KEY] = CachedIntranetFailure(route.revision, clockMs(), primary)
-            return primary
+        val (primary, fallback) = coroutineScope {
+            val repairJob = async { executeIntranetProbe(REPAIR_PROBE_URL, route, routeGuard) }
+            val dormJob = async { executeIntranetProbe(DORM_PROBE_URL, route, routeGuard) }
+            repairJob.await() to dormJob.await()
         }
-
-        val fallback = executeIntranetProbe(DORM_PROBE_URL, route, routeGuard)
+        val reachable = primary.reachable || fallback.reachable
+        val captivePortal = !reachable && (primary.captivePortal || fallback.captivePortal)
         val combined = IntranetProbeResult(
-            reachable = fallback.reachable,
-            captivePortal = primary.captivePortal || fallback.captivePortal,
+            reachable = reachable,
+            captivePortal = captivePortal,
             fakeIpSuspected = primary.fakeIpSuspected || fallback.fakeIpSuspected,
-            failureKind = if (fallback.reachable) CampusFailureKind.NONE else fallback.failureKind,
+            failureKind = when {
+                reachable -> CampusFailureKind.NONE
+                captivePortal -> CampusFailureKind.CAPTIVE_PORTAL
+                primary.failureKind != CampusFailureKind.NONE -> primary.failureKind
+                else -> fallback.failureKind
+            },
         )
         if (combined.reachable) {
             intranetFailureCache.remove(INTRANET_CACHE_KEY)
@@ -353,7 +357,7 @@ class CampusNetworkProbe(
         return combined
     }
 
-    private fun executeIntranetProbe(
+    private suspend fun executeIntranetProbe(
         url: String,
         route: CampusRouteSnapshot,
         routeGuard: (() -> Unit)?,
@@ -368,7 +372,7 @@ class CampusNetworkProbe(
         if (routeGuard != null) {
             reqBuilder.tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
         }
-        val deadlineAt = clockMs() + PROBE_DEADLINE_MS
+        val deadlineAt = System.currentTimeMillis() + PROBE_DEADLINE_MS
         return try {
             val resp = LocalSchoolHttp.executeBounded(
                 client = probeClient,
@@ -424,7 +428,7 @@ class CampusNetworkProbe(
         }
     }
 
-    private fun executeProbe(
+    private suspend fun executeProbe(
         source: String,
         url: String,
         route: CampusRouteSnapshot,
@@ -454,7 +458,7 @@ class CampusNetworkProbe(
             reqBuilder.tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
         }
 
-        val deadlineAt = clockMs() + PROBE_DEADLINE_MS
+        val deadlineAt = System.currentTimeMillis() + PROBE_DEADLINE_MS
         return try {
             val resp = LocalSchoolHttp.executeBounded(
                 client = probeClient,
@@ -709,6 +713,17 @@ class CampusNetworkProbe(
                     SOURCE_MED_JW, SourceReachability.MAINTENANCE, CampusFailureKind.UNAVAILABLE,
                     "医学院教务暂时维护中（HTTP ${resp.statusCode}）。", fakeIp, checkedAtMs, routeRevision,
                 )
+                resp.isRedirect -> {
+                    val dest = resolvedRedirectHost(resp)
+                    if (dest != null && isPortalHost(dest)) {
+                        portalOutcome(SOURCE_MED_JW, fakeIp, checkedAtMs, routeRevision)
+                    } else {
+                        SourceProbeOutcome(
+                            SOURCE_MED_JW, SourceReachability.UNREACHABLE, CampusFailureKind.UNSAFE_ROUTE,
+                            "医学院教务返回了异常跳转。", fakeIp, checkedAtMs, routeRevision,
+                        )
+                    }
+                }
                 resp.statusCode == 200 -> {
                     val trimmed = resp.bodyText.trimStart('\uFEFF').trim()
                     val json = runCatching {
@@ -770,7 +785,7 @@ class CampusNetworkProbe(
                 it.reachability == SourceReachability.UNREACHABLE && it.failureKind.isTransportFailure
             }
 
-            if (fakeIpSuspected && (anyCoreTransportFailure || campusIntranetReachable != true || !anyCoreOnline)) {
+            if (fakeIpSuspected && (anyCoreTransportFailure || !anyCoreOnline)) {
                 return CampusEnvironment.PROXY_OR_VPN_INTERFERED
             }
             if (route.transport == CampusTransport.VPN && (anyCoreTransportFailure || !anyCoreOnline)) {

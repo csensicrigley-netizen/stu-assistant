@@ -100,13 +100,17 @@ class CampusDns(
 
     override fun lookup(hostname: String): List<InetAddress> {
         val resolved = delegate.lookup(hostname)
+        observeResolved(hostname, resolved)
+        val ipv4 = resolved.filterIsInstance<Inet4Address>()
+        val others = resolved.filterNot { it is Inet4Address }
+        return if (ipv4.isEmpty() || others.isEmpty()) resolved else ipv4 + others
+    }
+
+    internal fun observeResolved(hostname: String, resolved: List<InetAddress>) {
         val key = normalizeHost(hostname)
         if (key.isNotEmpty()) {
             fakeIpByHost[key] = resolved.any(::isFakeIp)
         }
-        val ipv4 = resolved.filterIsInstance<Inet4Address>()
-        val others = resolved.filterNot { it is Inet4Address }
-        return if (ipv4.isEmpty() || others.isEmpty()) resolved else ipv4 + others
     }
 
     fun isFakeIpSuspected(hostname: String): Boolean {
@@ -150,6 +154,7 @@ object CampusNetworkTransport {
     const val DEFAULT_CONNECT_TIMEOUT_SEC = 12L
     const val DEFAULT_READ_TIMEOUT_SEC = 18L
     const val DEFAULT_WRITE_TIMEOUT_SEC = 18L
+    const val DEFAULT_CALL_TIMEOUT_SEC = 30L
 
     val sharedConnectionPool: ConnectionPool = ConnectionPool(5, 30, TimeUnit.SECONDS)
     val sharedDns: CampusDns = CampusDns()
@@ -176,6 +181,7 @@ object CampusNetworkTransport {
         .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
         .readTimeout(DEFAULT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
         .writeTimeout(DEFAULT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .callTimeout(DEFAULT_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
 
     /** Evicts all idle sockets and clears cached fake-IP DNS observations. */
     fun evictAllConnections() {

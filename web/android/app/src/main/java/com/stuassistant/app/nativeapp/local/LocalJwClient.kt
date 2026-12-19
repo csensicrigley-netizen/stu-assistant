@@ -92,7 +92,11 @@ class LocalJwClient(
                 allowLegacyHttp = true,
                 routeGuard = routeGuard,
             )
-            val html = session.getText(JW_TIMETABLE_URL)
+            val resp = session.get(JW_TIMETABLE_URL)
+            if (LocalSchoolHttp.isJwMaintenanceResponse(resp)) {
+                return SessionProbeStatus.MAINTENANCE
+            }
+            val html = resp.bodyText
             if (html.contains("""id="timetable"""") || jwAuthenticated(html)) {
                 SessionProbeStatus.LIVE
             } else {
@@ -105,12 +109,13 @@ class LocalJwClient(
         } catch (err: LocalSchoolError) {
             when {
                 err.failureKind == CampusFailureKind.LOGIN_EXPIRED -> SessionProbeStatus.EXPIRED
+                err.failureKind == CampusFailureKind.SCHEMA_CHANGED -> SessionProbeStatus.MAINTENANCE
                 err.failureKind.isTransportFailure ||
                     err.failureKind == CampusFailureKind.RATE_LIMITED ||
                     err.failureKind == CampusFailureKind.UNAVAILABLE -> SessionProbeStatus.MAINTENANCE
                 err.code in setOf("login_expired", "needs_login", "session_invalid") -> SessionProbeStatus.EXPIRED
-                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited") -> SessionProbeStatus.MAINTENANCE
-                else -> SessionProbeStatus.EXPIRED
+                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited", "schema_changed") -> SessionProbeStatus.MAINTENANCE
+                else -> SessionProbeStatus.MAINTENANCE
             }
         } catch (_: Exception) {
             SessionProbeStatus.MAINTENANCE

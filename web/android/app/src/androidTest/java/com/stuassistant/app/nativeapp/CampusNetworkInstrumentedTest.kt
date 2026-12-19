@@ -2,6 +2,7 @@ package com.stuassistant.app.nativeapp
 
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -14,11 +15,13 @@ import com.stuassistant.app.nativeapp.local.AndroidCampusRouteObserver
 import com.stuassistant.app.nativeapp.local.CampusRouteChangedException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -72,8 +75,13 @@ class CampusNetworkInstrumentedTest {
             } catch (_: CampusRouteChangedException) {
                 // Expected
             }
-            // Prior guard also safely remains callable without crashing after close.
-            runCatching { staleGuard.invoke() }
+            // Closed observer's captured guard must fail-closed with CampusRouteChangedException.
+            try {
+                staleGuard.invoke()
+                fail("Expected CampusRouteChangedException from guard of closed observer")
+            } catch (_: CampusRouteChangedException) {
+                // Expected
+            }
         } finally {
             secondObserver.close()
             scope2.cancel()
@@ -104,6 +112,8 @@ class CampusNetworkInstrumentedTest {
         assertEquals(JobInfo.NETWORK_TYPE_ANY, pending.networkType)
         assertEquals(CampusSyncScheduler.MIN_LATENCY_MS, pending.minLatencyMillis)
         assertEquals(CampusSyncScheduler.OVERRIDE_DEADLINE_MS, pending.maxExecutionDelayMillis)
+        assertEquals(CampusSyncScheduler.INITIAL_BACKOFF_MS, pending.initialBackoffMillis)
+        assertEquals(JobInfo.BACKOFF_POLICY_EXPONENTIAL, pending.backoffPolicy)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             assertTrue("Catch-up job should require battery-not-low on API 26+", pending.isRequireBatteryNotLow)
         }
@@ -123,25 +133,75 @@ class CampusNetworkInstrumentedTest {
     fun copyDirectProxyRuleWritesExactSplitTunnelRuleToSystemClipboard() {
         val intent = Intent(context, NativeActivity::class.java).putExtra("preview", true)
         ActivityScenario.launch<NativeActivity>(intent).use { scenario ->
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
             val copiedText = AtomicReference<String?>(null)
-            val deadline = System.currentTimeMillis() + 5_000L
-            while (System.currentTimeMillis() < deadline && copiedText.get() == null) {
-                val latch = CountDownLatch(1)
-                scenario.onActivity { activity ->
-                    if (activity.hasWindowFocus()) {
-                        assertTrue("Expected clipboard copy to succeed", copyDirectProxyRuleToClipboard(activity))
-                        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = clipboard.primaryClip
-                        if (clip != null && clip.itemCount > 0) {
-                            copiedText.set(clip.getItemAt(0).text?.toString())
+            val previousClip = AtomicReference<ClipData?>(null)
+            val savedPrevious = AtomicBoolean(false)
+            try {
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (System.currentTimeMillis() < deadline && copiedText.get() == null) {
+                    instrumentation.waitForIdleSync()
+                    val latch = CountDownLatch(1)
+                    scenario.onActivity { activity ->
+                        if (activity.hasWindowFocus()) {
+                            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            if (savedPrevious.compareAndSet(false, true)) {
+                                previousClip.set(clipboard.primaryClip)
+                            }
+                            assertTrue("Expected clipboard copy to succeed", copyDirectProxyRuleToClipboard(activity))
+                            val clip = clipboard.primaryClip
+                            if (clip != null && clip.itemCount > 0) {
+                                copiedText.set(clip.getItemAt(0).text?.toString())
+                            }
                         }
+                        latch.countDown()
                     }
-                    latch.countDown()
+                    latch.await(2, TimeUnit.SECONDS)
                 }
-                latch.await(2, TimeUnit.SECONDS)
-                if (copiedText.get() == null) Thread.sleep(100)
+                assertEquals(NativeStore.DIRECT_PROXY_RULE, copiedText.get())
+            } finally {
+                val restoreLatch = CountDownLatch(1)
+                scenario.onActivity { activity ->
+                    val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val original = previousClip.get()
+                    if (original != null) {
+                        clipboard.setPrimaryClip(original)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        runCatching { clipboard.clearPrimaryClip() }
+                    }
+                    restoreLatch.countDown()
+                }
+                restoreLatch.await(2, TimeUnit.SECONDS)
             }
-            assertEquals(NativeStore.DIRECT_PROXY_RULE, copiedText.get())
+        }
+    }
+
+    @Test
+    fun storeExitPreviewAndResetAllLocalDataRestoreLiveRouteMonitoringInForeground() {
+        val store = NativeStore(context, autoStartInitRefresh = false)
+        try {
+            // Simulate launch with --ez preview true followed by Activity.onStart().
+            store.enterPreview()
+            store.startRouteMonitoring()
+            assertTrue(store.state.value.preview)
+
+            // Exiting preview while foregrounded must activate route monitoring and populate live route.
+            store.exitPreview()
+            assertFalse(store.state.value.preview)
+            assertTrue(
+                "Expected live route revision > 0 after exitPreview, got ${store.state.value.campusNetwork.route}",
+                store.state.value.campusNetwork.route.revision > 0L,
+            )
+
+            // Resetting all local data while foregrounded must restore live route instead of stranding at 0L/OTHER.
+            runBlocking { store.resetAllLocalData() }
+            assertTrue(
+                "Expected live route revision > 0 after resetAllLocalData, got ${store.state.value.campusNetwork.route}",
+                store.state.value.campusNetwork.route.revision > 0L,
+            )
+        } finally {
+            store.stopRouteMonitoring()
+            store.close()
         }
     }
 }

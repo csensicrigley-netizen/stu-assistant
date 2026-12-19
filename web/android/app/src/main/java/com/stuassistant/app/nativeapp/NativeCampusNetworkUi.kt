@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.nativeapp.local.CampusEnvironment
@@ -226,6 +227,9 @@ internal fun campusTransportLabel(transport: CampusTransport): String = when (tr
     CampusTransport.OTHER -> "系统默认网络"
 }
 
+/** Short settle debounce for screen-triggered anonymous probes to absorb Wi-Fi join bursts. */
+internal const val CAMPUS_UI_AUTO_PROBE_SETTLE_MS: Long = 350L
+
 /**
  * Returns `true` when a campus-network-aware screen (bind, medical, sources, or campus intranet
  * guidance) should initiate a silent anonymous probe for the current route.
@@ -235,6 +239,23 @@ internal fun shouldAutoProbeOnScreen(snapshot: CampusNetworkSnapshot): Boolean =
         snapshot.environment == CampusEnvironment.UNKNOWN &&
         snapshot.route.isUsableForProbe &&
         !snapshot.probing
+
+/** Debounced, preview-safe auto-probe effect shared by campus-network-aware screens. */
+@Composable
+internal fun CampusAutoProbeEffect(
+    store: NativeStore,
+    state: NativeState,
+    enabled: Boolean = true,
+) {
+    LaunchedEffect(enabled, state.preview, state.campusNetwork.route.revision) {
+        if (!enabled || state.preview || !shouldAutoProbeOnScreen(state.campusNetwork)) return@LaunchedEffect
+        delay(CAMPUS_UI_AUTO_PROBE_SETTLE_MS)
+        val latest = store.state.value
+        if (!latest.preview && shouldAutoProbeOnScreen(latest.campusNetwork)) {
+            store.checkCampusConnection(force = false)
+        }
+    }
+}
 
 /** Subtitle line for [CampusNetworkDiagCard], keeping route transport and probe freshness honest. */
 internal fun campusDiagSubtitle(
@@ -434,9 +455,9 @@ internal fun campusCalmCachedHint(
             "校园网待认证 · 完成入网认证后即可同步最新课表与作业"
         }
         snapshot.isProxyInterfered -> if (cacheSuffix != null) {
-            "代理/VPN 干扰 · 当前展示本地缓存（$cacheSuffix），可在「我的」复制直连规则"
+            "代理/VPN 干扰 · 当前展示本地缓存（$cacheSuffix），可在「我的 → 课表与账号」复制直连规则"
         } else {
-            "代理/VPN 干扰 · 可在「我的」复制 stu.edu.cn 直连分流规则"
+            "代理/VPN 干扰 · 可在「我的 → 课表与账号」复制 stu.edu.cn 直连分流规则"
         }
         else -> null
     }
@@ -507,7 +528,7 @@ fun CampusNetworkPreflightBanner(
     snapshot: CampusNetworkSnapshot,
     source: String,
     onRecheck: () -> Unit,
-    onCopyDirectRule: () -> Unit,
+    onCopyDirectRule: () -> Boolean,
     onOpenWebVpn: () -> Unit,
     modifier: Modifier = Modifier,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
@@ -560,8 +581,9 @@ fun CampusNetworkPreflightBanner(
                 NButton(
                     label = if (copied) "已复制直连规则" else "复制直连规则",
                     onClick = {
-                        onCopyDirectRule()
-                        copiedTick++
+                        if (onCopyDirectRule()) {
+                            copiedTick++
+                        }
                     },
                     primary = true,
                     haptic = NativeButtonHaptic.Submit,
@@ -593,7 +615,7 @@ fun CampusNetworkDiagCard(
     snapshot: CampusNetworkSnapshot,
     sources: List<StatusSource>,
     onRecheck: () -> Unit,
-    onCopyDirectRule: () -> Unit,
+    onCopyDirectRule: () -> Boolean,
     onOpenWebVpn: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -687,8 +709,9 @@ fun CampusNetworkDiagCard(
                 NButton(
                     label = if (copied) "已复制直连规则" else "复制直连规则",
                     onClick = {
-                        onCopyDirectRule()
-                        copiedTick++
+                        if (onCopyDirectRule()) {
+                            copiedTick++
+                        }
                     },
                     haptic = NativeButtonHaptic.Submit,
                 )
@@ -749,8 +772,8 @@ fun CampusIntranetHintLabel(
 internal fun CampusCalmCachedStrip(
     snapshot: CampusNetworkSnapshot,
     lastSuccessMs: Long?,
-    onOpenSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onOpenSettings: (() -> Unit)? = null,
 ) {
     val hint = campusCalmCachedHint(snapshot, lastSuccessMs) ?: return
     val c = LocalNativeColors.current
@@ -785,20 +808,22 @@ private fun DirectRuleSnippetBox(copied: Boolean) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
     val shape = RoundedRectangle(12.dp)
+    val borderColor = if (copied) tones.leaf.copy(alpha = 0.55f) else c.border
     Row(
         Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(c.bg.copy(alpha = 0.72f))
-            .border(0.75.dp, c.border, shape)
+            .border(0.75.dp, borderColor, shape)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BasicText(
             text = NativeStore.DIRECT_PROXY_RULE,
             modifier = Modifier.weight(1f),
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             style = nativeTextStyle(
                 color = c.ink,
                 sizeSp = 12.5f,
@@ -806,8 +831,5 @@ private fun DirectRuleSnippetBox(copied: Boolean) {
                 weight = FontWeight.Medium,
             ).copy(fontFamily = FontFamily.Monospace),
         )
-        if (copied) {
-            NText("已复制直连规则", 11, bold = true, color = tones.leaf, maxLines = 1, softWrap = false)
-        }
     }
 }

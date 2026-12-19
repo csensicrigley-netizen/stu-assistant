@@ -18,11 +18,17 @@ class CampusNetworkUiFormatTest {
 
     private val forbiddenCopySnippets = listOf(
         "关闭 Clash",
+        "关闭Clash",
         "关闭代理",
+        "暂停代理",
         "关闭 VPN",
+        "关闭VPN",
         "关闭私人 DNS",
+        "关闭私人DNS",
         "关闭加密 DNS",
+        "关闭加密DNS",
         "关闭自定义 DNS",
+        "关闭自定义DNS",
         "停用代理",
         "关掉代理",
         "Exception",
@@ -340,7 +346,24 @@ class CampusNetworkUiFormatTest {
             )
             assertNotNull("Expected calm cached hint for $env", hint)
             assertTrue("Expected last sync time in hint for $env: $hint", hint!!.contains("15 分钟前"))
+            if (env == CampusEnvironment.PROXY_OR_VPN_INTERFERED) {
+                assertTrue("Expected exact navigation path in proxy cached hint: $hint", hint.contains("我的 → 课表与账号"))
+            }
             assertCalmChineseCopy("calmCached:$env", hint)
+        }
+
+        // Direct environments with Clash fake-IP working must NEVER contradict as isProxyInterfered
+        for (directEnv in listOf(CampusEnvironment.CAMPUS_DIRECT, CampusEnvironment.OFF_CAMPUS_DIRECT)) {
+            val directFakeIp = healthySnapshot(directEnv, CampusTransport.VPN).copy(fakeIpSuspected = true)
+            assertFalse("Healthy $directEnv must not set isProxyInterfered", directFakeIp.isProxyInterfered)
+            assertFalse("Healthy $directEnv must not show preflight banner", shouldShowBindPreflightCard(directFakeIp, "campus"))
+            assertNull("Healthy $directEnv must not show calm cached strip", campusCalmCachedHint(directFakeIp, nowMs - 600_000L, nowMs))
+            val liveState = NativeState(
+                mode = "live",
+                syncedAt = nowMs - 5 * 60_000L,
+                campusNetwork = directFakeIp,
+            )
+            assertEquals("5 分钟前更新", academicCalmModeLabel(liveState, nowMs = nowMs))
         }
 
         // Academic mode label uses lastSuccessAt cleanly under offline cached mode
@@ -395,5 +418,19 @@ class CampusNetworkUiFormatTest {
         )
         assertEquals("Wi-Fi · 校园网待认证", campusDiagSubtitle(portalSnap, nowMs = nowMs))
         assertFalse(shouldAutoProbeOnScreen(portalSnap))
+
+        val blockedSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.UNKNOWN,
+            route = CampusRouteSnapshot(revision = 5L, transport = CampusTransport.WIFI, blocked = true),
+            checkedAtMs = 0L,
+        )
+        assertFalse("Blocked route must not auto-probe", shouldAutoProbeOnScreen(blockedSnap))
+
+        val fallbackOtherSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.UNKNOWN,
+            route = CampusRouteSnapshot(revision = 0L, transport = CampusTransport.OTHER),
+            checkedAtMs = 0L,
+        )
+        assertTrue("Fallback OTHER route may still auto-probe when unprobed", shouldAutoProbeOnScreen(fallbackOtherSnap))
     }
 }

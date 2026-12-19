@@ -1,20 +1,29 @@
 package com.stuassistant.app.nativeapp.local
 
+import java.io.InputStream
 import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.Proxy
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLHandshakeException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Connection
 import okhttp3.Dns
@@ -25,6 +34,8 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
+import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -131,6 +142,7 @@ class CampusNetworkEngineTest {
         assertEquals(12_000, client.connectTimeoutMillis)
         assertEquals(18_000, client.readTimeoutMillis)
         assertEquals(18_000, client.writeTimeoutMillis)
+        assertEquals(30_000, client.callTimeoutMillis)
         assertFalse(client.followRedirects)
         assertFalse(client.followSslRedirects)
         assertFalse(client.retryOnConnectionFailure)
@@ -440,15 +452,15 @@ class CampusNetworkEngineTest {
     // =========================================================================
 
     @Test
-    fun executeBounded_populatesPreciseFailureKindsWithoutBreakingLegacyCodes() {
+    fun executeBounded_populatesPreciseFailureKindsWithoutBreakingLegacyCodes() = runBlocking {
         val client = CampusNetworkTransport.newHardenedClientBuilder(
             dns = CampusDns(delegate = dnsOf { listOf(InetAddress.getByName("202.192.155.10")) }),
         ).build()
         val req = Request.Builder().url("https://jw.stu.edu.cn/jsxsd/").get().build()
 
-        fun runWith(exception: Exception, credentialPost: Boolean = false): LocalSchoolError {
+        suspend fun runWith(exception: Exception, credentialPost: Boolean = false): LocalSchoolError {
             LocalSchoolHttp.testTransport = { _, _ -> throw exception }
-            return assertThrows(LocalSchoolError::class.java) {
+            val thrown = runCatching {
                 LocalSchoolHttp.executeBounded(
                     client = client,
                     request = req,
@@ -457,7 +469,9 @@ class CampusNetworkEngineTest {
                     deadlineAtMs = System.currentTimeMillis() + 5_000L,
                     credentialPost = credentialPost,
                 )
-            }
+            }.exceptionOrNull()
+            assertTrue("Expected LocalSchoolError but got $thrown", thrown is LocalSchoolError)
+            return thrown as LocalSchoolError
         }
 
         val dnsErr = runWith(UnknownHostException("jw.stu.edu.cn"))
@@ -645,17 +659,33 @@ class CampusNetworkEngineTest {
         assertEquals(2, observed1.size)
         assertEquals(CampusTransport.CELLULAR, observed1.last().transport)
 
-        // Closing tracker1 and recreating tracker2 (onStop -> onStart) must NEVER reuse revisions
+        // Closing tracker1 immediately invalidates captured guards without emitting stale snapshots,
+        // and recreating tracker2 (onStop -> onStart) must NEVER reuse revisions.
+        val guardBeforeClose = tracker1.guardFor(snap2.revision) { active }
+        guardBeforeClose()
         assertTrue(tracker1.close())
+        assertEquals("close must not emit stale snapshots", 2, observed1.size)
+        assertEquals(snap2, tracker1.changes.value)
+        assertThrows(CampusRouteChangedException::class.java) { guardBeforeClose() }
+
         val observed2 = mutableListOf<CampusRouteSnapshot>()
         val tracker2 = CampusRouteTracker { observed2.add(it) }
-        val snap3 = tracker2.capture { wifi }
+        val homeWifi = wifi.copy(networkHandle = 1001L)
+        val campusWifi = wifi.copy(networkHandle = 2002L)
+        val snap3 = tracker2.capture { homeWifi }
         assertTrue(
             "Recreated observer revision (${snap3.revision}) must exceed previous (${snap2.revision})",
             snap3.revision > snap2.revision,
         )
         assertEquals(CampusTransport.WIFI, snap3.transport)
+        assertEquals(1001L, snap3.networkHandle)
         assertEquals(1, observed2.size)
+
+        // Switching to a different Wi-Fi network handle bumps revision even when flags match.
+        val snap4 = tracker2.capture { campusWifi }
+        assertTrue(snap4.revision > snap3.revision)
+        assertEquals(2002L, snap4.networkHandle)
+        assertEquals(2, observed2.size)
     }
 
     @Test
@@ -663,9 +693,10 @@ class CampusNetworkEngineTest {
         val fakeDns = CampusDns(delegate = dnsOf { listOf(InetAddress.getByName("198.18.0.42")) })
         fakeDns.lookup("jw.stu.edu.cn")
         fakeDns.lookup(LocalMedJwClient.MED_HOST)
+        fakeDns.lookup(LocalMedJwClient.MED_SSO_HOST)
         val fakeClient = CampusNetworkTransport.newHardenedClientBuilder(dns = fakeDns).build()
         val req = Request.Builder().url("https://jw.stu.edu.cn/jsxsd/").get().build()
-        val forbidden = listOf("暂停代理", "关闭代理", "停用代理", "关掉代理", "关闭 Clash", "关闭 VPN")
+        val forbidden = listOf("暂停代理", "关闭代理", "停用代理", "关掉代理", "关闭 Clash", "关闭 VPN", "关闭Clash", "关闭VPN")
 
         val exceptions = listOf(
             SocketTimeoutException("timeout"),
@@ -676,7 +707,7 @@ class CampusNetworkEngineTest {
         )
         for (ex in exceptions) {
             LocalSchoolHttp.testTransport = { _, _ -> throw ex }
-            val err = assertThrows(LocalSchoolError::class.java) {
+            val thrown = runCatching {
                 LocalSchoolHttp.executeBounded(
                     client = fakeClient,
                     request = req,
@@ -684,7 +715,9 @@ class CampusNetworkEngineTest {
                     maxBytes = 65_536,
                     deadlineAtMs = System.currentTimeMillis() + 5_000L,
                 )
-            }
+            }.exceptionOrNull()
+            assertTrue("Expected LocalSchoolError for $ex, got $thrown", thrown is LocalSchoolError)
+            val err = thrown as LocalSchoolError
             assertEquals(CampusFailureKind.FAKE_IP_PROXY, err.failureKind)
             assertTrue("Expected direct rule in detail: ${err.detail}", err.detail.contains("DOMAIN-SUFFIX,stu.edu.cn,DIRECT"))
             for (bad in forbidden) {
@@ -692,16 +725,312 @@ class CampusNetworkEngineTest {
             }
         }
 
-        // Also check LocalMedJwClient fake-IP detail copy
+        // Also check LocalMedJwClient fake-IP detail copy on BOTH ConnectException and SocketTimeoutException
         val med = LocalMedJwClient(fakeClient)
-        LocalSchoolHttp.testTransport = { _, _ -> throw ConnectException("blackhole") }
-        val medErr = runCatching { med.fetchTimetable("tok", "2026-2027-1") }.exceptionOrNull() as? LocalSchoolError
-        assertNotNull(medErr)
-        assertEquals(CampusFailureKind.FAKE_IP_PROXY, medErr!!.failureKind)
-        assertTrue("Expected direct rule in med detail: ${medErr.detail}", medErr.detail.contains("DOMAIN-SUFFIX,stu.edu.cn,DIRECT"))
-        for (bad in forbidden) {
-            assertFalse("Forbidden phrase '$bad' in med detail: ${medErr.detail}", medErr.detail.contains(bad, ignoreCase = true))
+        for (ex in listOf(ConnectException("blackhole"), SocketTimeoutException("fake-ip timeout"))) {
+            LocalSchoolHttp.testTransport = { _, _ -> throw ex }
+            val medErr = runCatching { med.fetchTimetable("tok", "2026-2027-1") }.exceptionOrNull() as? LocalSchoolError
+            assertNotNull("Expected LocalSchoolError for $ex", medErr)
+            assertEquals("Must preserve FAKE_IP_PROXY for $ex", CampusFailureKind.FAKE_IP_PROXY, medErr!!.failureKind)
+            assertTrue("Expected direct rule in med detail: ${medErr.detail}", medErr.detail.contains("DOMAIN-SUFFIX,stu.edu.cn,DIRECT"))
+            for (bad in forbidden) {
+                assertFalse("Forbidden phrase '$bad' in med detail: ${medErr.detail}", medErr.detail.contains(bad, ignoreCase = true))
+            }
+
+            val casErr = runCatching { med.loginCas("20240001", "secret") }.exceptionOrNull() as? LocalSchoolError
+            assertNotNull("Expected LocalSchoolError for loginCas $ex", casErr)
+            assertEquals("loginCas must preserve FAKE_IP_PROXY for $ex", CampusFailureKind.FAKE_IP_PROXY, casErr!!.failureKind)
+            assertTrue("Expected direct rule in loginCas detail: ${casErr.detail}", casErr.detail.contains("DOMAIN-SUFFIX,stu.edu.cn,DIRECT"))
         }
+    }
+
+    @Test
+    fun executeBounded_abortsBlockedSocketAndBodyReadImmediatelyOnCancellation() = runBlocking {
+        // 1. Real hung local TCP socket: coroutine timeout must cancel OkHttp call in < 2s (not 18s).
+        val accepted = CountDownLatch(1)
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val serverThread = Thread {
+            runCatching {
+                server.accept().use { sock ->
+                    accepted.countDown()
+                    Thread.sleep(10_000L)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val client = CampusNetworkTransport.newHardenedClientBuilder(
+                dns = CampusDns(delegate = Dns.SYSTEM),
+            ).build()
+            val req = Request.Builder().url("http://127.0.0.1:${server.localPort}/hang").get().build()
+            val startMs = System.currentTimeMillis()
+            val timedOut = withTimeoutOrNull(250L) {
+                LocalSchoolHttp.executeBounded(
+                    client = client,
+                    request = req,
+                    source = "jw",
+                    maxBytes = 4096,
+                    deadlineAtMs = System.currentTimeMillis() + 20_000L,
+                )
+            }
+            val elapsedMs = System.currentTimeMillis() - startMs
+            assertTrue("Expected coroutine timeout to cancel hung socket", timedOut == null)
+            assertTrue("Cancellation took too long (${elapsedMs}ms); call.cancel() did not fire", elapsedMs < 2_000L)
+        } finally {
+            runCatching { server.close() }
+            serverThread.interrupt()
+        }
+
+        // 2. Cancellation during body read loop dispatches close asynchronously off the cancelling
+        // thread (avoiding NetworkOnMainThreadException on Android) and propagates CancellationException.
+        val readStarted = CountDownLatch(1)
+        val streamClosed = AtomicBoolean(false)
+        val closeThreadName = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        LocalSchoolHttp.testTransport = { _, req ->
+            val slowStream = object : InputStream() {
+                override fun read(): Int {
+                    readStarted.countDown()
+                    while (!streamClosed.get()) {
+                        try {
+                            Thread.sleep(50L)
+                        } catch (_: InterruptedException) {
+                            throw java.io.IOException("interrupted")
+                        }
+                    }
+                    throw java.io.IOException("stream closed")
+                }
+
+                override fun close() {
+                    closeThreadName.compareAndSet(null, Thread.currentThread().name)
+                    streamClosed.set(true)
+                }
+            }
+            val buffered = slowStream.source().buffer()
+            val body = object : okhttp3.ResponseBody() {
+                override fun contentType() = "text/plain".toMediaType()
+                override fun contentLength(): Long = -1L
+                override fun source() = buffered
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(body)
+                .build()
+        }
+        val job = async(Dispatchers.IO) {
+            LocalSchoolHttp.executeBounded(
+                client = LocalSchoolHttp.defaultClient(),
+                request = Request.Builder().url("https://jw.stu.edu.cn/jsxsd/").get().build(),
+                source = "jw",
+                maxBytes = 65_536,
+                deadlineAtMs = System.currentTimeMillis() + 10_000L,
+            )
+        }
+        assertTrue(readStarted.await(2, TimeUnit.SECONDS))
+        val callerThread = Thread.currentThread().name
+        job.cancel()
+        val thrown = runCatching { job.await() }.exceptionOrNull()
+        assertTrue("Expected CancellationException on mid-body cancel, got $thrown", thrown is CancellationException)
+        assertTrue("Expected async stream close on IO dispatcher", streamClosed.get())
+        assertFalse(
+            "close() must be dispatched asynchronously off the cancelling thread ($callerThread)",
+            closeThreadName.get() == callerThread,
+        )
+    }
+
+    @Test
+    fun jwTestHtmlxAndSchemaMismatch_areMaintenanceNeverExpiredAndNeverTripBreaker() = runBlocking {
+        val jwSession = JSONObject().put(
+            "cookies",
+            JSONArray().put(
+                JSONObject().put("name", "JSESSIONID").put("value", "v").put("domain", "jw.stu.edu.cn").put("path", "/"),
+            ),
+        )
+        val jwClient = LocalJwClient()
+
+        // 1. 302 -> /jsxsd/test.htmlx -> MAINTENANCE (never EXPIRED)
+        LocalSchoolHttp.testTransport = { _, req ->
+            redirectResp(req, "https://jw.stu.edu.cn/jsxsd/test.htmlx")
+        }
+        assertEquals(SessionProbeStatus.MAINTENANCE, jwClient.probeSession(jwSession))
+
+        // 2. 200 HTML containing test.htmlx -> MAINTENANCE (never EXPIRED)
+        LocalSchoolHttp.testTransport = { _, req ->
+            htmlResp(req, 200, "<html><script>location.href='/jsxsd/test.htmlx'</script></html>")
+        }
+        assertEquals(SessionProbeStatus.MAINTENANCE, jwClient.probeSession(jwSession))
+
+        // 3. Unrecognized 200 HTML (SCHEMA_CHANGED) -> MAINTENANCE (never EXPIRED) for both JW and MySTU
+        LocalSchoolHttp.testTransport = { _, req ->
+            htmlResp(req, 200, "<html><body>系统临时维护公告</body></html>")
+        }
+        assertEquals(SessionProbeStatus.MAINTENANCE, jwClient.probeSession(jwSession))
+
+        val mystuSession = JSONObject().put(
+            "cookies",
+            JSONArray().put(
+                JSONObject().put("name", "SESSION").put("value", "v").put("domain", "my.stu.edu.cn").put("path", "/"),
+            ),
+        )
+        assertEquals(SessionProbeStatus.MAINTENANCE, LocalMyStuClient().probeSession(mystuSession))
+
+        // 4. loginCas hitting test.htmlx throws source_unavailable / UNAVAILABLE (does NOT trip breaker)
+        LocalSchoolHttp.testTransport = { _, req ->
+            redirectResp(req, "https://jw.stu.edu.cn/jsxsd/test.htmlx")
+        }
+        val loginErr = runCatching {
+            LocalSchoolHttp.loginCas("jw", "20240001", "secret")
+        }.exceptionOrNull() as? LocalSchoolError
+        assertNotNull(loginErr)
+        assertEquals("source_unavailable", loginErr!!.code)
+        assertEquals(CampusFailureKind.UNAVAILABLE, loginErr.failureKind)
+        assertFalse("JW maintenance must NOT trip relogin breaker", loginErr.failureKind.tripsAutoReloginBreaker)
+    }
+
+    @Test
+    fun probe_workingOffCampusAndCampusClashFakeIp_areNotMisclassifiedAsInterfered() = runBlocking {
+        val fakeDns = CampusDns(delegate = dnsOf { listOf(InetAddress.getByName("198.18.0.55")) })
+        for (h in listOf("sso.stu.edu.cn", "jw.stu.edu.cn", "my.stu.edu.cn", "jwgl.med.stu.edu.cn", "repair.stu.edu.cn", "dorm.stu.edu.cn")) {
+            fakeDns.lookup(h)
+        }
+        val fakeClient = CampusNetworkTransport.newHardenedClientBuilder(dns = fakeDns).build()
+
+        // Off-campus Clash with DOMAIN-SUFFIX,stu.edu.cn,DIRECT: fake-IP DNS + intranet unreachable + core reachable -> OFF_CAMPUS_DIRECT
+        LocalSchoolHttp.testTransport = { _, req ->
+            when (req.url.host) {
+                "repair.stu.edu.cn", "dorm.stu.edu.cn" -> throw UnknownHostException("NXDOMAIN")
+                "sso.stu.edu.cn" -> htmlResp(req, 200, "<html><input name='username'></html>")
+                "jw.stu.edu.cn" -> redirectResp(req, "https://sso.stu.edu.cn/login")
+                "my.stu.edu.cn" -> htmlResp(req, 200, "<html>MySTU</html>")
+                "jwgl.med.stu.edu.cn" -> jsonResp(req, 200, """{"code":401,"data":"SUMC_"}""")
+                else -> textResp(req, 404, "not found")
+            }
+        }
+        val probe = CampusNetworkProbe(baseClient = fakeClient, campusDns = fakeDns)
+        val offCampusReport = probe.probe(CampusRouteSnapshot(revision = 50L, transport = CampusTransport.VPN))
+        assertEquals(CampusEnvironment.OFF_CAMPUS_DIRECT, offCampusReport.environment)
+        assertEquals(false, offCampusReport.campusIntranetReachable)
+        assertTrue(offCampusReport.fakeIpSuspected)
+
+        // On-campus Clash with working intranet + core reachable -> CAMPUS_DIRECT
+        LocalSchoolHttp.testTransport = { _, req ->
+            when (req.url.host) {
+                "repair.stu.edu.cn", "dorm.stu.edu.cn" -> htmlResp(req, 200, "<html>报修</html>")
+                "sso.stu.edu.cn" -> htmlResp(req, 200, "<html><input name='username'></html>")
+                "jw.stu.edu.cn" -> redirectResp(req, "https://sso.stu.edu.cn/login")
+                "my.stu.edu.cn" -> htmlResp(req, 200, "<html>MySTU</html>")
+                "jwgl.med.stu.edu.cn" -> jsonResp(req, 200, """{"code":401,"data":"SUMC_"}""")
+                else -> textResp(req, 404, "not found")
+            }
+        }
+        val onCampusReport = probe.probe(CampusRouteSnapshot(revision = 51L, transport = CampusTransport.VPN), force = true)
+        assertEquals(CampusEnvironment.CAMPUS_DIRECT, onCampusReport.environment)
+        assertEquals(true, onCampusReport.campusIntranetReachable)
+    }
+
+    @Test
+    fun probe_probesRepairAndDormInParallelAndCoversEvaluatorEdgeCasesAndTransportEviction() = runBlocking {
+        // 1. Parallel intranet probing: both repair & dorm enter transport concurrently.
+        val bothEntered = CountDownLatch(2)
+        val sawParallel = AtomicBoolean(false)
+        LocalSchoolHttp.testTransport = { _, req ->
+            when (req.url.host) {
+                "repair.stu.edu.cn", "dorm.stu.edu.cn" -> {
+                    bothEntered.countDown()
+                    if (bothEntered.await(2, TimeUnit.SECONDS)) {
+                        sawParallel.set(true)
+                    }
+                    htmlResp(req, 200, "<html>ok</html>")
+                }
+                "sso.stu.edu.cn" -> htmlResp(req, 200, "<html><input name='username'></html>")
+                "jw.stu.edu.cn" -> htmlResp(req, 200, "<html>jw</html>")
+                "my.stu.edu.cn" -> htmlResp(req, 200, "<html>mystu</html>")
+                "jwgl.med.stu.edu.cn" -> jsonResp(req, 200, """{"code":401,"data":"SUMC_"}""")
+                else -> textResp(req, 404, "not found")
+            }
+        }
+        val probe = CampusNetworkProbe()
+        val parallelReport = probe.probe(CampusRouteSnapshot(revision = 60L, transport = CampusTransport.WIFI), force = true)
+        assertEquals(CampusEnvironment.CAMPUS_DIRECT, parallelReport.environment)
+        assertTrue("repair.stu.edu.cn and dorm.stu.edu.cn must be probed in parallel", sawParallel.get())
+
+        // 2. Evaluator edge cases: 429, 5xx, non-STU redirects, portal redirect, schema mismatch
+        val dummyReq = Request.Builder().url("https://sso.stu.edu.cn/login").get().build()
+        assertEquals(
+            CampusFailureKind.RATE_LIMITED,
+            CampusNetworkProbe.evaluateSsoResponse(LocalHttpResponse(429, dummyReq.url.toString(), emptyMap(), ByteArray(0)), false, 1L, 1L).failureKind,
+        )
+        assertEquals(
+            SourceReachability.MAINTENANCE,
+            CampusNetworkProbe.evaluateSsoResponse(LocalHttpResponse(503, dummyReq.url.toString(), emptyMap(), ByteArray(0)), false, 1L, 1L).reachability,
+        )
+        assertEquals(
+            CampusFailureKind.UNSAFE_ROUTE,
+            CampusNetworkProbe.evaluateSsoResponse(
+                LocalHttpResponse(302, dummyReq.url.toString(), mapOf("Location" to "https://evil.example.com/phish"), ByteArray(0)),
+                false, 1L, 1L,
+            ).failureKind,
+        )
+        assertEquals(
+            CampusFailureKind.SCHEMA_CHANGED,
+            CampusNetworkProbe.evaluateSsoResponse(
+                LocalHttpResponse(200, dummyReq.url.toString(), emptyMap(), "<html>unrelated</html>".toByteArray()),
+                false, 1L, 1L,
+            ).failureKind,
+        )
+
+        assertEquals(
+            CampusFailureKind.RATE_LIMITED,
+            CampusNetworkProbe.evaluateJwResponse(LocalHttpResponse(429, "https://jw.stu.edu.cn/jsxsd/", emptyMap(), ByteArray(0)), false, 1L, 1L).failureKind,
+        )
+        assertEquals(
+            SourceReachability.MAINTENANCE,
+            CampusNetworkProbe.evaluateMyStuResponse(LocalHttpResponse(502, "https://my.stu.edu.cn/", emptyMap(), ByteArray(0)), false, 1L, 1L).reachability,
+        )
+        assertEquals(
+            CampusFailureKind.UNSAFE_ROUTE,
+            CampusNetworkProbe.evaluateMedJwResponse(
+                LocalHttpResponse(302, "${LocalMedJwClient.API}/getIstoken", mapOf("Location" to "https://evil.example.com/"), ByteArray(0)),
+                false, 1L, 1L,
+            ).failureKind,
+        )
+        assertEquals(
+            CampusFailureKind.CAPTIVE_PORTAL,
+            CampusNetworkProbe.evaluateMedJwResponse(
+                LocalHttpResponse(302, "${LocalMedJwClient.API}/getIstoken", mapOf("Location" to "http://a.stu.edu.cn/eportal"), ByteArray(0)),
+                false, 1L, 1L,
+            ).failureKind,
+        )
+        assertEquals(
+            CampusFailureKind.SCHEMA_CHANGED,
+            CampusNetworkProbe.evaluateMedJwResponse(
+                LocalHttpResponse(200, "${LocalMedJwClient.API}/getIstoken", emptyMap(), """{"code":200,"data":"OTHER"}""".toByteArray()),
+                false, 1L, 1L,
+            ).failureKind,
+        )
+
+        // 3. Mid-probe route change aborts cleanly with CampusRouteChangedException
+        val routes = FakeRouteObserver(CampusRouteSnapshot(revision = 70L, transport = CampusTransport.WIFI))
+        LocalSchoolHttp.testTransport = { _, req ->
+            routes.advance(CampusTransport.CELLULAR)
+            htmlResp(req, 200, "<html>ok</html>")
+        }
+        val midProbeErr = runCatching { probe.probe(routes, force = true) }.exceptionOrNull()
+        assertTrue("Expected CampusRouteChangedException on mid-probe route change, got $midProbeErr", midProbeErr is CampusRouteChangedException)
+
+        // 4. CampusNetworkTransport.onRouteRevisionChanged evicts sharedDns observations on new revision only
+        CampusNetworkTransport.onRouteRevisionChanged(9001L)
+        CampusNetworkTransport.sharedDns.observeResolved(
+            "jw.stu.edu.cn",
+            listOf(InetAddress.getByName("198.18.0.10")),
+        )
+        assertTrue(CampusNetworkTransport.isFakeIpSuspected("jw.stu.edu.cn"))
+        CampusNetworkTransport.onRouteRevisionChanged(9001L) // same revision: must NOT evict
+        assertTrue("Same route revision must retain observation", CampusNetworkTransport.isFakeIpSuspected("jw.stu.edu.cn"))
+        CampusNetworkTransport.onRouteRevisionChanged(9002L) // new revision: must evict cleanly
+        assertFalse("New route revision must evict sharedDns observation", CampusNetworkTransport.isFakeIpSuspected("jw.stu.edu.cn"))
     }
 
     // =========================================================================

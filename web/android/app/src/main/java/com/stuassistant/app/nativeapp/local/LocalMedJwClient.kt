@@ -255,8 +255,13 @@ class LocalMedJwClient(
                     routeGuard = routeGuard,
                 )
             } catch (err: LocalSchoolError) {
+                val mappedCode = when {
+                    err.failureKind == CampusFailureKind.FAKE_IP_PROXY -> "med_unreachable"
+                    err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout" -> "timeout"
+                    else -> "med_unreachable"
+                }
                 throw LocalSchoolError(
-                    if (err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout") "timeout" else "med_unreachable",
+                    mappedCode,
                     medTransportDetail(err, defaultDetail = "连不上学校统一认证，换个网络再试。"),
                     SOURCE,
                     cause = err,
@@ -302,16 +307,16 @@ class LocalMedJwClient(
                     routeGuard = routeGuard,
                 )
             } catch (err: LocalSchoolError) {
-                throw LocalSchoolError(
-                    if (err.failureKind == CampusFailureKind.TIMEOUT ||
+                val mappedCode = when {
+                    err.failureKind == CampusFailureKind.FAKE_IP_PROXY -> "med_unreachable"
+                    err.failureKind == CampusFailureKind.TIMEOUT ||
                         err.failureKind == CampusFailureKind.AUTH_OUTCOME_UNKNOWN ||
                         err.code == "request_timeout" ||
-                        err.code == "authentication_outcome_unknown"
-                    ) {
-                        "timeout"
-                    } else {
-                        "med_unreachable"
-                    },
+                        err.code == "authentication_outcome_unknown" -> "timeout"
+                    else -> "med_unreachable"
+                }
+                throw LocalSchoolError(
+                    mappedCode,
                     medTransportDetail(err, defaultDetail = "统一认证没有响应，稍后再试。"),
                     SOURCE,
                     cause = err,
@@ -564,7 +569,9 @@ class LocalMedJwClient(
                 routeGuard = routeGuard,
             )
         } catch (err: LocalSchoolError) {
-            if (err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout") {
+            if (err.failureKind != CampusFailureKind.FAKE_IP_PROXY &&
+                (err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout")
+            ) {
                 throw LocalSchoolError(
                     "timeout",
                     "医学院教务系统响应太慢，稍后再试一次",

@@ -2,6 +2,7 @@ package com.stuassistant.app.nativeapp.local
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -12,12 +13,23 @@ import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLException
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
@@ -646,6 +658,15 @@ class SchoolHttpSession(
             if (resp.isRedirect) {
                 val loc = resp.header("Location")?.takeIf { it.isNotBlank() }
                     ?: throw LocalSchoolError("network_error", "学校系统返回了无效跳转。", service, status)
+                if (service == "jw" && loc.contains("test.htmlx", ignoreCase = true)) {
+                    throw LocalSchoolError(
+                        "source_unavailable",
+                        "教务系统当前关闭或正在维护中，请稍后再试。",
+                        "jw",
+                        status,
+                        failureKind = CampusFailureKind.UNAVAILABLE,
+                    )
+                }
                 val nextUrl = LocalSchoolHttp.resolveUrl(current, loc)
                 val dest = nextUrl.toHttpUrlOrNull()
                     ?: throw LocalSchoolError("unsafe_url", "跳转地址无效。", service, status)
@@ -666,6 +687,15 @@ class SchoolHttpSession(
             }
             if (status >= 400) {
                 throw LocalSchoolError("source_rejected", "学校系统未接受此请求（HTTP $status）。", service, status)
+            }
+            if (service == "jw" && LocalSchoolHttp.isJwMaintenanceResponse(resp)) {
+                throw LocalSchoolError(
+                    "source_unavailable",
+                    "教务系统当前关闭或正在维护中，请稍后再试。",
+                    "jw",
+                    status,
+                    failureKind = CampusFailureKind.UNAVAILABLE,
+                )
             }
             val text = resp.bodyText
             if (text.trimStart().startsWith("<")) {
@@ -854,6 +884,13 @@ object LocalSchoolHttp {
 
     fun resolveUrl(baseUrl: String, relativeOrAbsolute: String): String =
         URI(baseUrl).resolve(relativeOrAbsolute).toString()
+
+    internal fun isJwMaintenanceResponse(response: LocalHttpResponse): Boolean {
+        val location = response.header("Location").orEmpty()
+        return response.url.contains("test.htmlx", ignoreCase = true) ||
+            location.contains("test.htmlx", ignoreCase = true) ||
+            response.bodyText.contains("test.htmlx", ignoreCase = true)
+    }
 
     fun isLoginHtml(html: String): Boolean {
         if (LOGIN_TITLE_RE.containsMatchIn(html)) return true
@@ -1228,6 +1265,14 @@ object LocalSchoolHttp {
                     }
                     rawGet(current, useSso = true)
                 } else {
+                    if (service == "jw" && parsed.encodedPath.contains("test.htmlx", ignoreCase = true)) {
+                        throw LocalSchoolError(
+                            "source_unavailable",
+                            "教务系统当前关闭或正在维护中，请稍后再试。",
+                            "jw",
+                            failureKind = CampusFailureKind.UNAVAILABLE,
+                        )
+                    }
                     val allowedPaths = when {
                         moodle != null -> MOODLE_PATHS.getValue(moodle)
                         service == "jw" -> JW_ALLOWED_CALLBACK_PATHS
@@ -1237,7 +1282,17 @@ object LocalSchoolHttp {
                         throw casSchemaChanged(service)
                     }
                     validateCallbackQuery(service, parsed)
-                    rawGet(current, useSso = false)
+                    rawGet(current, useSso = false).also { resp ->
+                        if (service == "jw" && isJwMaintenanceResponse(resp)) {
+                            throw LocalSchoolError(
+                                "source_unavailable",
+                                "教务系统当前关闭或正在维护中，请稍后再试。",
+                                "jw",
+                                resp.statusCode,
+                                failureKind = CampusFailureKind.UNAVAILABLE,
+                            )
+                        }
+                    }
                 }
                 if (isSso) {
                     bridgeServiceToken(ssoJar, schoolJar, service)
@@ -1256,6 +1311,15 @@ object LocalSchoolHttp {
             // Step 1: Prime business cookie and fetch the CAS login form.
             val loginPage: LocalHttpResponse = if (service == "jw") {
                 val initial = rawGet(JW_LOGIN_URL, useSso = false)
+                if (isJwMaintenanceResponse(initial)) {
+                    throw LocalSchoolError(
+                        "source_unavailable",
+                        "教务系统当前关闭或正在维护中，请稍后再试。",
+                        "jw",
+                        initial.statusCode,
+                        failureKind = CampusFailureKind.UNAVAILABLE,
+                    )
+                }
                 if (initial.isRedirect && !initial.header("Location").isNullOrBlank()) {
                     val redirected = resolveUrl(initial.url, initial.header("Location")!!)
                     val redParsed = redirected.toHttpUrlOrNull()
@@ -1322,6 +1386,15 @@ object LocalSchoolHttp {
             // Step 4: Verify live authenticated business session before persisting.
             if (service == "jw") {
                 val home = follow(JW_HOME, allowCas = false, maxHops = 5)
+                if (isJwMaintenanceResponse(home)) {
+                    throw LocalSchoolError(
+                        "source_unavailable",
+                        "教务系统当前关闭或正在维护中，请稍后再试。",
+                        "jw",
+                        home.statusCode,
+                        failureKind = CampusFailureKind.UNAVAILABLE,
+                    )
+                }
                 if (home.statusCode != 200 || !LocalJwClient.jwAuthenticated(home.bodyText)) {
                     throw LocalSchoolError("authentication_unconfirmed", "教务没有返回可验证的学生主页。", "jw", home.statusCode)
                 }
@@ -1639,7 +1712,7 @@ object LocalSchoolHttp {
     @Volatile
     internal var testTransport: ((OkHttpClient, Request) -> Response)? = null
 
-    internal fun executeBounded(
+    internal suspend fun executeBounded(
         client: OkHttpClient,
         request: Request,
         source: String,
@@ -1648,6 +1721,7 @@ object LocalSchoolHttp {
         credentialPost: Boolean = false,
         routeGuard: (() -> Unit)? = null,
     ): LocalHttpResponse {
+        currentCoroutineContext().ensureActive()
         val taggedGuard = request.tag(RouteCheckTag::class.java)?.check
         val effectiveGuard = routeGuard ?: taggedGuard
         val guardedRequest = if (effectiveGuard != null && taggedGuard == null) {
@@ -1659,16 +1733,33 @@ object LocalSchoolHttp {
 
         val host = guardedRequest.url.host
         val dns = (client.dns as? CampusDns) ?: CampusNetworkTransport.sharedDns
+        val mock = testTransport
+        var activeCall: Call? = null
         val response: Response = try {
-            val mock = testTransport
             if (mock != null) {
+                currentCoroutineContext().ensureActive()
                 mock(client, guardedRequest)
             } else {
-                client.newCall(guardedRequest).execute()
+                val remainingMs = deadlineAtMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    throw SocketTimeoutException("Request deadline exceeded")
+                }
+                val call = client.newCall(guardedRequest)
+                activeCall = call
+                val clientCallTimeoutMs = client.callTimeoutMillis.toLong()
+                val effectiveCallTimeoutMs = when {
+                    clientCallTimeoutMs > 0L -> minOf(clientCallTimeoutMs, remainingMs)
+                    else -> remainingMs
+                }.coerceAtLeast(1L)
+                call.timeout().timeout(effectiveCallTimeoutMs, TimeUnit.MILLISECONDS)
+                awaitCallResponse(call)
             }
+        } catch (err: CancellationException) {
+            throw err
         } catch (err: CampusRouteChangedException) {
             throw err
-        } catch (err: SocketTimeoutException) {
+        } catch (err: InterruptedIOException) {
+            currentCoroutineContext().ensureActive()
             val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
                 code = if (credentialPost) "authentication_outcome_unknown" else "request_timeout",
@@ -1686,6 +1777,7 @@ object LocalSchoolHttp {
                 },
             )
         } catch (err: ConnectException) {
+            currentCoroutineContext().ensureActive()
             val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
                 code = if (source == "jw" && !credentialPost) "source_unavailable" else "network_error",
@@ -1699,6 +1791,7 @@ object LocalSchoolHttp {
                 failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.CONNECTION,
             )
         } catch (err: NoRouteToHostException) {
+            currentCoroutineContext().ensureActive()
             val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
                 code = if (source == "jw" && !credentialPost) "source_unavailable" else "network_error",
@@ -1712,6 +1805,7 @@ object LocalSchoolHttp {
                 failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.CONNECTION,
             )
         } catch (err: UnknownHostException) {
+            currentCoroutineContext().ensureActive()
             throw LocalSchoolError(
                 code = "network_error",
                 detail = "无法解析学校域名，请检查网络连接。",
@@ -1720,6 +1814,7 @@ object LocalSchoolHttp {
                 failureKind = CampusFailureKind.DNS,
             )
         } catch (err: SSLException) {
+            currentCoroutineContext().ensureActive()
             val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
                 code = "network_error",
@@ -1733,6 +1828,7 @@ object LocalSchoolHttp {
                 failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.TLS,
             )
         } catch (err: IOException) {
+            currentCoroutineContext().ensureActive()
             val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
                 code = if (credentialPost) "authentication_outcome_unknown" else "network_error",
@@ -1761,55 +1857,86 @@ object LocalSchoolHttp {
             if (bodyStream != null) {
                 val buf = ByteArray(8192)
                 var total = 0
-                try {
-                    while (true) {
-                        if (System.currentTimeMillis() > deadlineAtMs) {
-                            throw LocalSchoolError(
-                                "request_timeout",
-                                "读取学校响应超时，已停止读取。",
-                                source,
-                                res.code,
-                                failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.TIMEOUT,
-                            )
+                val activeJob = currentCoroutineContext()[Job]
+                withImmediateCancelHook(
+                    onCancel = {
+                        cancelAndCloseAsync(activeCall, res)
+                    },
+                ) {
+                    try {
+                        while (true) {
+                            activeJob?.ensureActive()
+                            if (System.currentTimeMillis() > deadlineAtMs) {
+                                val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
+                                throw LocalSchoolError(
+                                    "request_timeout",
+                                    if (fakeIp) {
+                                        "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                                    } else {
+                                        "读取学校响应超时，已停止读取。"
+                                    },
+                                    source,
+                                    res.code,
+                                    failureKind = when {
+                                        credentialPost -> CampusFailureKind.AUTH_OUTCOME_UNKNOWN
+                                        fakeIp -> CampusFailureKind.FAKE_IP_PROXY
+                                        else -> CampusFailureKind.TIMEOUT
+                                    },
+                                )
+                            }
+                            val n = bodyStream.read(buf)
+                            if (n == -1) break
+                            total += n
+                            if (total > maxBytes) {
+                                throw LocalSchoolError(
+                                    if (credentialPost) "authentication_response_limit" else "response_too_large",
+                                    "学校响应超出大小上限，已停止读取。",
+                                    source,
+                                    res.code,
+                                    failureKind = CampusFailureKind.SCHEMA_CHANGED,
+                                )
+                            }
+                            out.write(buf, 0, n)
                         }
-                        val n = bodyStream.read(buf)
-                        if (n == -1) break
-                        total += n
-                        if (total > maxBytes) {
-                            throw LocalSchoolError(
-                                if (credentialPost) "authentication_response_limit" else "response_too_large",
-                                "学校响应超出大小上限，已停止读取。",
-                                source,
-                                res.code,
-                                failureKind = CampusFailureKind.SCHEMA_CHANGED,
-                            )
-                        }
-                        out.write(buf, 0, n)
+                    } catch (err: CancellationException) {
+                        throw err
+                    } catch (err: CampusRouteChangedException) {
+                        throw err
+                    } catch (err: LocalSchoolError) {
+                        throw err
+                    } catch (err: InterruptedIOException) {
+                        activeJob?.ensureActive()
+                        val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
+                        throw LocalSchoolError(
+                            "request_timeout",
+                            if (fakeIp) {
+                                "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                            } else {
+                                "读取学校响应超时，请稍后再试。"
+                            },
+                            source,
+                            res.code,
+                            err,
+                            failureKind = when {
+                                credentialPost -> CampusFailureKind.AUTH_OUTCOME_UNKNOWN
+                                fakeIp -> CampusFailureKind.FAKE_IP_PROXY
+                                else -> CampusFailureKind.TIMEOUT
+                            },
+                        )
+                    } catch (err: IOException) {
+                        activeJob?.ensureActive()
+                        throw LocalSchoolError(
+                            "network_error",
+                            "读取学校响应中断，请检查网络后重试。",
+                            source,
+                            res.code,
+                            err,
+                            failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.CONNECTION,
+                        )
                     }
-                } catch (err: CampusRouteChangedException) {
-                    throw err
-                } catch (err: LocalSchoolError) {
-                    throw err
-                } catch (err: SocketTimeoutException) {
-                    throw LocalSchoolError(
-                        "request_timeout",
-                        "读取学校响应超时，请稍后再试。",
-                        source,
-                        res.code,
-                        err,
-                        failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.TIMEOUT,
-                    )
-                } catch (err: IOException) {
-                    throw LocalSchoolError(
-                        "network_error",
-                        "读取学校响应中断，请检查网络后重试。",
-                        source,
-                        res.code,
-                        err,
-                        failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.CONNECTION,
-                    )
                 }
             }
+            currentCoroutineContext().ensureActive()
             effectiveGuard?.invoke()
             return LocalHttpResponse(
                 statusCode = res.code,
@@ -1817,6 +1944,79 @@ object LocalSchoolHttp {
                 headers = headers,
                 bodyBytes = out.toByteArray(),
             )
+        }
+    }
+
+    private suspend inline fun <T> withImmediateCancelHook(
+        crossinline onCancel: () -> Unit,
+        crossinline block: () -> T,
+    ): T {
+        val completed = AtomicBoolean(false)
+        return coroutineScope {
+            val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    cont.invokeOnCancellation {
+                        if (!completed.get()) {
+                            onCancel()
+                        }
+                    }
+                }
+            }
+            try {
+                block().also {
+                    completed.set(true)
+                    watcher.cancel()
+                }
+            } catch (t: Throwable) {
+                completed.set(true)
+                watcher.cancel()
+                throw t
+            }
+        }
+    }
+
+    private fun cancelAndCloseAsync(call: Call?, response: Response?) {
+        if (call == null && response == null) return
+        Dispatchers.IO.dispatch(
+            EmptyCoroutineContext,
+            Runnable {
+                runCatching { call?.cancel() }
+                runCatching { response?.close() }
+            },
+        )
+    }
+
+    private suspend fun awaitCallResponse(call: Call): Response {
+        val responseRef = AtomicReference<Response?>(null)
+        return try {
+            suspendCancellableCoroutine<Response> { cont ->
+                cont.invokeOnCancellation {
+                    cancelAndCloseAsync(call, responseRef.getAndSet(null))
+                }
+                call.enqueue(
+                    object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(e)
+                            }
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            responseRef.set(response)
+                            if (cont.isActive) {
+                                cont.resumeWith(Result.success(response))
+                            } else {
+                                runCatching { responseRef.getAndSet(null)?.close() }
+                            }
+                        }
+                    },
+                )
+            }.also {
+                responseRef.set(null)
+            }
+        } catch (cancelled: CancellationException) {
+            cancelAndCloseAsync(call, responseRef.getAndSet(null))
+            throw cancelled
         }
     }
 

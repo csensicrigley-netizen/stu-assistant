@@ -132,6 +132,7 @@ internal class CampusAutoReloginBreaker(
         source: String,
         route: CampusRouteSnapshot,
         fakeIpSuspected: Boolean = false,
+        coreReachableOnRoute: Boolean = false,
     ): Decision = synchronized(lock) {
         val key = normalizeSource(source)
         val current = circuits[key] ?: SourceCircuitState()
@@ -164,7 +165,7 @@ internal class CampusAutoReloginBreaker(
                 detail = "当前网络需先完成校园网认证，已暂停自动重连。",
             )
         }
-        if (fakeIpSuspected) {
+        if (fakeIpSuspected && !coreReachableOnRoute) {
             return@synchronized Decision(
                 allowed = false,
                 blockReason = BlockReason.FAKE_IP_SUSPECTED,

@@ -157,11 +157,7 @@ private fun NativeCampusBind(
     val colors = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
 
-    LaunchedEffect(s.campusNetwork.route.revision) {
-        if (shouldAutoProbeOnScreen(s.campusNetwork)) {
-            store.checkCampusConnection(force = false)
-        }
-    }
+    CampusAutoProbeEffect(store, s)
 
     var account by remember { mutableStateOf(s.schoolId) }
     var password by remember { mutableStateOf("") }

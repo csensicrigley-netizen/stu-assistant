@@ -217,13 +217,16 @@ class CampusSyncCoordinatorTest {
         assertTrue("Foreground must observe background breaker trip", fgBreaker.isOpen("jw"))
         assertTrue("Foreground must observe background deferred clearing", fgDeferred.read().isEmpty())
 
-        // Verify route property comparison catches network switches that occurred while backgrounded,
-        // and resolveRouteTransition treats forceRealChange as a real change even when prevRevision == -1L.
+        // Verify route property comparison catches network switches (incl. Wi-Fi <-> Wi-Fi via networkHandle)
+        // that occurred while backgrounded, and resolveRouteTransition treats forceRealChange as a real change.
         val beforeBg = CampusRouteSnapshot(revision = 1L, transport = CampusTransport.OFFLINE)
         val sameAfterBg = CampusRouteSnapshot(revision = 2L, transport = CampusTransport.OFFLINE)
-        val switchedAfterBg = CampusRouteSnapshot(revision = 2L, transport = CampusTransport.WIFI, validated = true)
+        val switchedAfterBg = CampusRouteSnapshot(revision = 2L, transport = CampusTransport.WIFI, validated = true, networkHandle = 1001L)
+        val switchedWifiAfterBg = CampusRouteSnapshot(revision = 3L, transport = CampusTransport.WIFI, validated = true, networkHandle = 2002L)
         assertTrue(NativeStore.sameRouteProperties(beforeBg, sameAfterBg))
         assertFalse(NativeStore.sameRouteProperties(beforeBg, switchedAfterBg))
+        assertFalse("Distinct Wi-Fi networkHandles must be detected as a background switch", NativeStore.sameRouteProperties(switchedAfterBg, switchedWifiAfterBg))
+        assertTrue(NativeStore.sameRouteProperties(switchedAfterBg, switchedAfterBg.copy(revision = 9L)))
 
         val changedWhileBg = !NativeStore.sameRouteProperties(beforeBg, switchedAfterBg)
         val bgResume = NativeStore.resolveRouteTransition(
@@ -301,11 +304,12 @@ class CampusSyncCoordinatorTest {
     @Test
     fun executeBreakerGuardedSourceSync_shortCircuitsMaintenanceWithoutDoubleHitOrRelogin() = runBlocking {
         val breaker = CampusAutoReloginBreaker(InMemoryJsonPersistence())
+
+        // 1. Known MAINTENANCE on the same route revision short-circuits immediately (0 probeSession / 0 login / 0 sync).
         var probeCalls = 0
         var loginCalls = 0
         var syncCalls = 0
-
-        val outcome = executeBreakerGuardedSourceSync(
+        val knownMaintOutcome = executeBreakerGuardedSourceSync(
             source = "jw",
             host = LocalSchoolHttp.JW_HOST,
             route = wifiRoute(revision = 5L),
@@ -319,6 +323,46 @@ class CampusSyncCoordinatorTest {
                 detail = "教务系统夜间维护中。",
                 routeRevision = 5L,
             ),
+            initialSession = JSONObject().put("cookies", JSONArray().put(JSONObject().put("name", "JSESSIONID"))),
+            savedCredentials = "20240001" to "secret",
+            probeSession = { _, _ ->
+                probeCalls++
+                SessionProbeStatus.EXPIRED
+            },
+            login = { _, _, _ ->
+                loginCalls++
+                JSONObject()
+            },
+            sync = { _, _ ->
+                syncCalls++
+                JSONObject() to "unexpected"
+            },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { false },
+        )
+
+        assertFalse(knownMaintOutcome.synced)
+        assertTrue(knownMaintOutcome.deferred)
+        assertFalse(knownMaintOutcome.routeChanged)
+        assertEquals("maintenance", knownMaintOutcome.recordedState)
+        assertEquals(2, knownMaintOutcome.recordedCode)
+        assertEquals(CampusFailureKind.UNAVAILABLE, knownMaintOutcome.failureKind)
+        assertEquals(SourceReachability.MAINTENANCE, knownMaintOutcome.reachability)
+        assertEquals("Known MAINTENANCE on same revision must skip probeSession", 0, probeCalls)
+        assertEquals("Auto-relogin must NOT run on known MAINTENANCE", 0, loginCalls)
+        assertEquals("Full sync must NOT run on known MAINTENANCE", 0, syncCalls)
+        assertFalse("MAINTENANCE must NOT trip breaker open", breaker.isOpen("jw"))
+
+        // 2. Without prior known MAINTENANCE, probeSession returning MAINTENANCE still short-circuits (1 probe, 0 login, 0 sync).
+        val probedMaintOutcome = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 6L),
+            routeGuard = {},
+            breaker = breaker,
+            fakeIpSuspected = false,
+            knownProbeOutcome = null,
             initialSession = JSONObject().put("cookies", JSONArray().put(JSONObject().put("name", "JSESSIONID"))),
             savedCredentials = "20240001" to "secret",
             probeSession = { _, _ ->
@@ -337,18 +381,223 @@ class CampusSyncCoordinatorTest {
             onSynced = {},
             isExpiredError = { false },
         )
+        assertFalse(probedMaintOutcome.synced)
+        assertTrue(probedMaintOutcome.deferred)
+        assertEquals("maintenance", probedMaintOutcome.recordedState)
+        assertEquals(1, probeCalls)
+        assertEquals(0, loginCalls)
+        assertEquals(0, syncCalls)
+        assertFalse(breaker.isOpen("jw"))
+    }
 
-        assertFalse(outcome.synced)
-        assertTrue(outcome.deferred)
-        assertFalse(outcome.routeChanged)
-        assertEquals("maintenance", outcome.recordedState)
-        assertEquals(2, outcome.recordedCode)
-        assertEquals(CampusFailureKind.UNAVAILABLE, outcome.failureKind)
-        assertEquals(SourceReachability.MAINTENANCE, outcome.reachability)
-        assertEquals("probeSession must run once", 1, probeCalls)
-        assertEquals("Auto-relogin must NOT run on MAINTENANCE", 0, loginCalls)
-        assertEquals("Full sync must NOT run on MAINTENANCE", 0, syncCalls)
-        assertFalse("MAINTENANCE must NOT trip breaker open", breaker.isOpen("jw"))
+    @Test
+    fun executeBreakerGuardedSourceSync_coversReloginMidSyncRetryBreakerTripMissingCredsAndClashDirect() = runBlocking {
+        val dummySession = JSONObject().put("cookies", JSONArray().put(JSONObject().put("name", "JSESSIONID")))
+
+        // 1. EXPIRED -> auto-relogin -> sync -> recordSuccess (including working Clash route with fakeIpSuspected=true & coreReachableOnRoute=true)
+        val clashBreaker = CampusAutoReloginBreaker(InMemoryJsonPersistence())
+        assertFalse(clashBreaker.canAttempt("jw", wifiRoute(20L), fakeIpSuspected = true, coreReachableOnRoute = false).allowed)
+        assertTrue(clashBreaker.canAttempt("jw", wifiRoute(20L), fakeIpSuspected = true, coreReachableOnRoute = true).allowed)
+
+        var loginCount = 0
+        var syncCount = 0
+        var syncedPayload: String? = null
+        val reloginOk = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 20L),
+            routeGuard = {},
+            breaker = clashBreaker,
+            fakeIpSuspected = true,
+            coreReachableOnRoute = true,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = "20240001" to "secret",
+            probeSession = { _, _ -> SessionProbeStatus.EXPIRED },
+            login = { _, _, _ -> loginCount++; JSONObject().put("fresh", true) },
+            sync = { s, _ -> syncCount++; s to "ok-payload" },
+            persistSession = {},
+            onSynced = { syncedPayload = it },
+            isExpiredError = { it.code == "login_expired" },
+        )
+        assertTrue(reloginOk.synced)
+        assertEquals(1, loginCount)
+        assertEquals(1, syncCount)
+        assertEquals("ok-payload", syncedPayload)
+        assertFalse(clashBreaker.isOpen("jw"))
+
+        // 2. Mid-sync expiry single retry (LIVE -> sync throws login_expired -> relogin once -> sync succeeds)
+        val retryBreaker = CampusAutoReloginBreaker(InMemoryJsonPersistence())
+        var attempt = 0
+        var midLogin = 0
+        val midSyncOk = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 21L),
+            routeGuard = {},
+            breaker = retryBreaker,
+            fakeIpSuspected = false,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = "20240001" to "secret",
+            probeSession = { _, _ -> SessionProbeStatus.LIVE },
+            login = { _, _, _ -> midLogin++; dummySession },
+            sync = { s, _ ->
+                attempt++
+                if (attempt == 1) throw LocalSchoolError("login_expired", "expired", "jw")
+                s to "retried-ok"
+            },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { it.code == "login_expired" },
+        )
+        assertTrue(midSyncOk.synced)
+        assertEquals(1, midLogin)
+        assertEquals(2, attempt)
+
+        // 3. Relogin failure with LOGIN_REJECTED trips breaker OPEN, then subsequent call hits blockedReloginOutcome(CIRCUIT_OPEN)
+        val tripBreaker = CampusAutoReloginBreaker(InMemoryJsonPersistence())
+        val tripped = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 22L),
+            routeGuard = {},
+            breaker = tripBreaker,
+            fakeIpSuspected = false,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = "20240001" to "wrong",
+            probeSession = { _, _ -> SessionProbeStatus.EXPIRED },
+            login = { _, _, _ -> throw LocalSchoolError("invalid_credentials", "bad pw", "jw") },
+            sync = { s, _ -> s to Unit },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { false },
+        )
+        assertFalse(tripped.synced)
+        assertFalse(tripped.deferred)
+        assertEquals("need_login", tripped.recordedState)
+        assertTrue(tripBreaker.isOpen("jw"))
+
+        val blockedOpen = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 23L),
+            routeGuard = {},
+            breaker = tripBreaker,
+            fakeIpSuspected = false,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = "20240001" to "wrong",
+            probeSession = { _, _ -> SessionProbeStatus.EXPIRED },
+            login = { _, _, _ -> error("must not login while breaker is open") },
+            sync = { s, _ -> s to Unit },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { false },
+        )
+        assertEquals("need_login", blockedOpen.recordedState)
+        assertEquals("circuit_open", (blockedOpen.error as? LocalSchoolError)?.code)
+
+        // 4. savedCredentials == null returns need_login without calling login
+        val noCreds = executeBreakerGuardedSourceSync(
+            source = "mystu",
+            host = LocalSchoolHttp.MYSTU_HOST,
+            route = wifiRoute(revision = 24L),
+            routeGuard = {},
+            breaker = CampusAutoReloginBreaker(InMemoryJsonPersistence()),
+            fakeIpSuspected = false,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = null,
+            probeSession = { _, _ -> SessionProbeStatus.EXPIRED },
+            login = { _, _, _ -> error("must not login without saved credentials") },
+            sync = { s, _ -> s to Unit },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { false },
+        )
+        assertEquals("need_login", noCreds.recordedState)
+        assertFalse(noCreds.deferred)
+
+        // 5. Blocked by fakeIpSuspected when coreReachableOnRoute == false
+        val blockedFakeIp = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = wifiRoute(revision = 25L),
+            routeGuard = {},
+            breaker = CampusAutoReloginBreaker(InMemoryJsonPersistence()),
+            fakeIpSuspected = true,
+            coreReachableOnRoute = false,
+            knownProbeOutcome = null,
+            initialSession = dummySession,
+            savedCredentials = "20240001" to "secret",
+            probeSession = { _, _ -> SessionProbeStatus.EXPIRED },
+            login = { _, _, _ -> error("must not login when fake-IP is unverified") },
+            sync = { s, _ -> s to Unit },
+            persistSession = {},
+            onSynced = {},
+            isExpiredError = { false },
+        )
+        assertEquals("maintenance", blockedFakeIp.recordedState)
+        assertTrue(blockedFakeIp.deferred)
+        assertEquals(CampusFailureKind.FAKE_IP_PROXY, blockedFakeIp.failureKind)
+    }
+
+    @Test
+    fun applyProbeReportToSnapshot_ignoresStaleRevisionsAndPreservesNewerActiveProbe() {
+        val currentRev2 = CampusNetworkSnapshot(
+            environment = CampusEnvironment.UNKNOWN,
+            route = wifiRoute(revision = 2L),
+            checkedAtMs = 0L,
+            probing = true,
+        )
+        val staleRev1Report = CampusProbeReport(
+            environment = CampusEnvironment.OFF_CAMPUS_DIRECT,
+            route = wifiRoute(revision = 1L),
+            fakeIpSuspected = false,
+            campusIntranetReachable = false,
+            sources = emptyMap(),
+            checkedAtMs = 1_760_000_000_000L,
+        )
+        val afterStale = applyProbeReportToSnapshot(
+            current = currentRev2,
+            report = staleRev1Report,
+            lastObservedRouteRevision = 2L,
+            newerProbeActive = true,
+            deferredSources = emptySet(),
+            breakerOpenReasons = emptyMap(),
+        )
+        assertEquals("Stale revision 1 report must be discarded", currentRev2, afterStale)
+        assertEquals(2L, afterStale.route.revision)
+        assertEquals(0L, afterStale.checkedAtMs)
+        assertTrue(afterStale.probing)
+
+        val freshRev2Report = staleRev1Report.copy(
+            environment = CampusEnvironment.CAMPUS_DIRECT,
+            route = wifiRoute(revision = 2L),
+            campusIntranetReachable = true,
+        )
+        val whileNewerRunning = applyProbeReportToSnapshot(
+            current = currentRev2,
+            report = freshRev2Report,
+            lastObservedRouteRevision = 2L,
+            newerProbeActive = true,
+            deferredSources = setOf("jw"),
+            breakerOpenReasons = emptyMap(),
+        )
+        assertEquals(CampusEnvironment.CAMPUS_DIRECT, whileNewerRunning.environment)
+        assertTrue("probing must stay true while a newer probeJob is active", whileNewerRunning.probing)
+
+        val whenFinished = applyProbeReportToSnapshot(
+            current = currentRev2,
+            report = freshRev2Report,
+            lastObservedRouteRevision = 2L,
+            newerProbeActive = false,
+            deferredSources = setOf("jw"),
+            breakerOpenReasons = emptyMap(),
+        )
+        assertFalse(whenFinished.probing)
     }
 
     @Test
@@ -549,13 +798,32 @@ class CampusSyncCoordinatorTest {
         )
         assertTrue(formatLocalError(wrappedTls).contains("安全连接"))
 
+        // Fake-IP timeouts & DNS failures must keep direct-rule / DNS guidance instead of falling through.
+        for (timeoutCode in listOf("request_timeout", "timeout", "request_deadline")) {
+            val fakeIpTimeoutMsg = formatLocalError(
+                LocalSchoolError(timeoutCode, "raw", failureKind = CampusFailureKind.FAKE_IP_PROXY),
+            )
+            assertTrue(
+                "Expected direct-rule guidance for $timeoutCode + FAKE_IP_PROXY: $fakeIpTimeoutMsg",
+                fakeIpTimeoutMsg.contains("DOMAIN-SUFFIX,stu.edu.cn,DIRECT"),
+            )
+        }
+        for (dnsCode in listOf("network_error", "med_unreachable")) {
+            val dnsMsg = formatLocalError(
+                LocalSchoolError(dnsCode, "raw", failureKind = CampusFailureKind.DNS),
+            )
+            assertTrue("Expected DNS guidance for $dnsCode + DNS: $dnsMsg", dnsMsg.contains("无法解析学校域名"))
+        }
+
         // Verify formatLocalError never tells users to disable proxy / VPN / custom DNS.
-        val forbidden = listOf("关闭代理", "关闭 Clash", "关闭 VPN", "关闭自定义 DNS", "关闭私人 DNS", "暂停代理")
+        val forbidden = listOf("关闭代理", "关闭 Clash", "关闭 VPN", "关闭Clash", "关闭VPN", "关闭自定义 DNS", "关闭私人 DNS", "关闭私人DNS", "暂停代理")
         val allFormatted = listOf(
             formatLocalError(LocalSchoolError("fake_ip_proxy", "raw")),
             formatLocalError(LocalSchoolError("dns_error", "raw")),
             formatLocalError(LocalSchoolError("tls_error", "raw")),
             formatLocalError(LocalSchoolError("network_error", "raw", failureKind = CampusFailureKind.FAKE_IP_PROXY)),
+            formatLocalError(LocalSchoolError("request_timeout", "raw", failureKind = CampusFailureKind.FAKE_IP_PROXY)),
+            formatLocalError(LocalSchoolError("network_error", "raw", failureKind = CampusFailureKind.DNS)),
             formatLocalError(wrappedFakeIp),
             formatLocalError(wrappedTls),
         )

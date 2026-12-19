@@ -110,11 +110,7 @@ fun NativeMeScreen(
         }
     }
 
-    LaunchedEffect(panel, s.preview, s.campusNetwork.route.revision) {
-        if (panel == "sources" && !s.preview && shouldAutoProbeOnScreen(s.campusNetwork)) {
-            store.checkCampusConnection(force = false)
-        }
-    }
+    CampusAutoProbeEffect(store, s, enabled = panel == "sources")
 
     BackHandler(enabled = panel != "main") {
         panel = "main"
