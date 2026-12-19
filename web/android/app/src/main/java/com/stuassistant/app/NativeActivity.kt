@@ -65,11 +65,21 @@ class NativeActivity:ComponentActivity() {
         if(store.state.value.preview)return
         work.launch {try{store.refresh(how)}catch(e:CancellationException){throw e}catch(_:Exception){}}
     }
+    override fun onStart() {
+        super.onStart()
+        if (::store.isInitialized && !store.state.value.preview) {
+            store.startRouteMonitoring()
+        }
+    }
     override fun onResume() {super.onResume();resumeEpoch++;if(ready)refresh("auto")}
     override fun onPause() {feedback.cancel();super.onPause()}
     override fun onStop() {
-        if(!isChangingConfigurations&&::store.isInitialized) {
-            LauncherThemeSync.syncLauncherAliasOnStop(applicationContext,store.state.value.theme)
+        if(::store.isInitialized) {
+            store.stopRouteMonitoring()
+            if(!isChangingConfigurations) {
+                store.onAppBackgrounded()
+                LauncherThemeSync.syncLauncherAliasOnStop(applicationContext,store.state.value.theme)
+            }
         }
         super.onStop()
     }
