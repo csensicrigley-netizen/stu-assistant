@@ -3,6 +3,7 @@ package com.stuassistant.app.nativeapp.local
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.URLDecoder
@@ -41,6 +42,7 @@ class LocalSchoolError(
     val source: String = "",
     val httpStatus: Int = 0,
     cause: Throwable? = null,
+    val failureKind: CampusFailureKind = CampusNetworkTransport.inferFailureKind(code, httpStatus, cause),
 ) : Exception(detail, cause)
 
 /** Interactive challenge encountered during CAS login (CAPTCHA / TOTP). */
@@ -487,6 +489,7 @@ class SchoolHttpSession(
     baseClient: OkHttpClient = LocalSchoolHttp.defaultClient(),
     val allowLegacyHttp: Boolean = service == "jw" && sessionJson.optBoolean("jw_http_compat", true),
     private val deadlineMs: Long = 45_000L,
+    val routeGuard: (() -> Unit)? = null,
 ) {
     val host: String = when (service) {
         "jw" -> LocalSchoolHttp.JW_HOST
@@ -511,9 +514,15 @@ class SchoolHttpSession(
             .cookieJar(cookieJar)
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
-            .writeTimeout(18, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(CampusNetworkTransport.DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(CampusNetworkTransport.DEFAULT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(CampusNetworkTransport.DEFAULT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .apply {
+                if (networkInterceptors().none { it is CampusRouteGuard }) {
+                    addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+                }
+            }
             .build()
     }
 
@@ -560,6 +569,7 @@ class SchoolHttpSession(
 
         repeat(5) {
             currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
             LocalSchoolHttp.validateBusinessUrl(
                 service = service,
                 url = current,
@@ -605,12 +615,16 @@ class SchoolHttpSession(
                 reqBuilder.get()
             }
 
+            if (routeGuard != null) {
+                reqBuilder.tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+            }
             val resp = LocalSchoolHttp.executeBounded(
                 client = client,
                 request = reqBuilder.build(),
                 source = service,
                 maxBytes = maxBytes,
                 deadlineAtMs = deadlineAt,
+                routeGuard = routeGuard,
             )
 
             val status = resp.statusCode
@@ -802,16 +816,17 @@ object LocalSchoolHttp {
      * NEVER overrides SSLSocketFactory, X509TrustManager, or HostnameVerifier.
      */
     fun defaultClient(): OkHttpClient = sharedClient ?: synchronized(this) {
-        sharedClient ?: OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
-            .writeTimeout(18, TimeUnit.SECONDS)
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .retryOnConnectionFailure(false)
+        sharedClient ?: CampusNetworkTransport.newHardenedClientBuilder()
             .build()
             .also { sharedClient = it }
     }
+
+    /** Evicts pooled school HTTP connections and stale fake-IP observations. */
+    fun evictAllConnections() = CampusNetworkTransport.evictAllConnections()
+
+    /** Evicts pooled connections whenever the OS default network route revision changes. */
+    fun onRouteRevisionChanged(routeRevision: Long) =
+        CampusNetworkTransport.onRouteRevisionChanged(routeRevision)
 
     fun normalizeAccount(raw: String): String =
         raw.trim().lowercase(Locale.ROOT).removeSuffix("@stu.edu.cn")
@@ -1056,6 +1071,7 @@ object LocalSchoolHttp {
         challengeHandler: SchoolChallengeHandler? = null,
         baseClient: OkHttpClient = defaultClient(),
         timeoutMs: Long = 60_000L,
+        routeGuard: (() -> Unit)? = null,
     ): CasLoginResult = withContext(Dispatchers.IO) {
         if (service !in setOf("jw", "mystu")) {
             throw LocalSchoolError("unknown_service", "请选择教务（jw）或 MySTU（mystu）。", service)
@@ -1080,15 +1096,29 @@ object LocalSchoolHttp {
             .cookieJar(ssoJar)
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(CampusNetworkTransport.DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(CampusNetworkTransport.DEFAULT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(CampusNetworkTransport.DEFAULT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .apply {
+                if (networkInterceptors().none { it is CampusRouteGuard }) {
+                    addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+                }
+            }
             .build()
         val schoolClient = baseClient.newBuilder()
             .cookieJar(schoolJar)
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(CampusNetworkTransport.DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(CampusNetworkTransport.DEFAULT_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(CampusNetworkTransport.DEFAULT_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .apply {
+                if (networkInterceptors().none { it is CampusRouteGuard }) {
+                    addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+                }
+            }
             .build()
 
         val deadlineAt = System.currentTimeMillis() + timeoutMs
@@ -1106,6 +1136,7 @@ object LocalSchoolHttp {
             extraHeaders: Map<String, String> = emptyMap(),
         ): LocalHttpResponse {
             currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
             guardBudget()
             val parsed = targetUrl.toHttpUrlOrNull()
                 ?: throw LocalSchoolError("insecure_authentication_route", "认证跳转地址无效。", service)
@@ -1127,7 +1158,10 @@ object LocalSchoolHttp {
             val req = Request.Builder()
                 .url(parsed)
                 .header("User-Agent", AUTH_USER_AGENT)
-                .apply { extraHeaders.forEach { (k, v) -> header(k, v) } }
+                .apply {
+                    extraHeaders.forEach { (k, v) -> header(k, v) }
+                    if (routeGuard != null) tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+                }
                 .get()
                 .build()
             return executeBounded(
@@ -1137,11 +1171,13 @@ object LocalSchoolHttp {
                 maxBytes = MAX_AUTH_BYTES,
                 deadlineAtMs = deadlineAt,
                 credentialPost = false,
+                routeGuard = routeGuard,
             )
         }
 
         suspend fun postSsoForm(actionUrl: String, fields: Map<String, String>): LocalHttpResponse {
             currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
             guardBudget()
             val parsed = actionUrl.toHttpUrlOrNull()
                 ?: throw LocalSchoolError("insecure_authentication_route", "统一认证提交地址无效。", service)
@@ -1157,6 +1193,9 @@ object LocalSchoolHttp {
             val req = Request.Builder()
                 .url(parsed)
                 .header("User-Agent", AUTH_USER_AGENT)
+                .apply {
+                    if (routeGuard != null) tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+                }
                 .post(formBuilder.build())
                 .build()
             return executeBounded(
@@ -1166,6 +1205,7 @@ object LocalSchoolHttp {
                 maxBytes = MAX_AUTH_BYTES,
                 deadlineAtMs = deadlineAt,
                 credentialPost = true,
+                routeGuard = routeGuard,
             )
         }
 
@@ -1344,6 +1384,8 @@ object LocalSchoolHttp {
                             doc.selectFirst("""input[type="password"]""") == null &&
                             doc.selectFirst("""a[href*="/login/logout.php"]""") != null
                     } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: CampusRouteChangedException) {
                         throw e
                     } catch (_: Exception) {
                         false
@@ -1604,38 +1646,108 @@ object LocalSchoolHttp {
         maxBytes: Int,
         deadlineAtMs: Long,
         credentialPost: Boolean = false,
+        routeGuard: (() -> Unit)? = null,
     ): LocalHttpResponse {
+        val taggedGuard = request.tag(RouteCheckTag::class.java)?.check
+        val effectiveGuard = routeGuard ?: taggedGuard
+        val guardedRequest = if (effectiveGuard != null && taggedGuard == null) {
+            request.newBuilder().tag(RouteCheckTag::class.java, RouteCheckTag(effectiveGuard)).build()
+        } else {
+            request
+        }
+        effectiveGuard?.invoke()
+
+        val host = guardedRequest.url.host
+        val dns = (client.dns as? CampusDns) ?: CampusNetworkTransport.sharedDns
         val response: Response = try {
             val mock = testTransport
             if (mock != null) {
-                mock(client, request)
+                mock(client, guardedRequest)
             } else {
-                client.newCall(request).execute()
+                client.newCall(guardedRequest).execute()
             }
+        } catch (err: CampusRouteChangedException) {
+            throw err
         } catch (err: SocketTimeoutException) {
+            val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
-                if (credentialPost) "authentication_outcome_unknown" else "request_timeout",
-                if (credentialPost) "认证请求超时，无法确认登录结果，请稍后重试。" else "学校系统响应太慢，请稍后再试。",
-                source,
+                code = if (credentialPost) "authentication_outcome_unknown" else "request_timeout",
+                detail = when {
+                    credentialPost -> "认证请求超时，无法确认登录结果，请稍后重试。"
+                    fakeIp -> "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                    else -> "学校系统响应太慢，请稍后再试。"
+                },
+                source = source,
                 cause = err,
+                failureKind = when {
+                    credentialPost -> CampusFailureKind.AUTH_OUTCOME_UNKNOWN
+                    fakeIp -> CampusFailureKind.FAKE_IP_PROXY
+                    else -> CampusFailureKind.TIMEOUT
+                },
             )
         } catch (err: ConnectException) {
+            val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
             throw LocalSchoolError(
-                if (source == "jw" && !credentialPost) "source_unavailable" else "network_error",
-                if (source == "jw" && !credentialPost) "学校教务系统暂时无法连接（可能正在夜间维护），请稍后再试。" else "连不上学校系统，请检查网络后再试。",
-                source,
+                code = if (source == "jw" && !credentialPost) "source_unavailable" else "network_error",
+                detail = when {
+                    fakeIp -> "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                    source == "jw" && !credentialPost -> "学校教务系统暂时无法连接（可能正在夜间维护），请稍后再试。"
+                    else -> "连不上学校系统，请检查网络后再试。"
+                },
+                source = source,
                 cause = err,
+                failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.CONNECTION,
+            )
+        } catch (err: NoRouteToHostException) {
+            val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
+            throw LocalSchoolError(
+                code = if (source == "jw" && !credentialPost) "source_unavailable" else "network_error",
+                detail = if (fakeIp) {
+                    "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                } else {
+                    "当前网络无法连通学校服务，请检查网络后再试。"
+                },
+                source = source,
+                cause = err,
+                failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.CONNECTION,
             )
         } catch (err: UnknownHostException) {
-            throw LocalSchoolError("network_error", "无法解析学校域名，请检查网络连接。", source, cause = err)
-        } catch (err: SSLException) {
-            throw LocalSchoolError("network_error", "学校站点 TLS 安全连接校验失败，请检查当前网络环境。", source, cause = err)
-        } catch (err: IOException) {
             throw LocalSchoolError(
-                if (credentialPost) "authentication_outcome_unknown" else "network_error",
-                if (credentialPost) "认证请求结果无法确认；没有重发密码，请稍后重试。" else "连不上学校系统，请检查网络后再试。",
-                source,
+                code = "network_error",
+                detail = "无法解析学校域名，请检查网络连接。",
+                source = source,
                 cause = err,
+                failureKind = CampusFailureKind.DNS,
+            )
+        } catch (err: SSLException) {
+            val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
+            throw LocalSchoolError(
+                code = "network_error",
+                detail = if (fakeIp) {
+                    "检测到代理虚拟 IP（198.18.x.x）且安全连接校验失败，建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                } else {
+                    "学校站点 TLS 安全连接校验失败，请检查当前网络环境。"
+                },
+                source = source,
+                cause = err,
+                failureKind = if (fakeIp) CampusFailureKind.FAKE_IP_PROXY else CampusFailureKind.TLS,
+            )
+        } catch (err: IOException) {
+            val fakeIp = !credentialPost && dns.isFakeIpSuspected(host)
+            throw LocalSchoolError(
+                code = if (credentialPost) "authentication_outcome_unknown" else "network_error",
+                detail = when {
+                    credentialPost -> "认证请求结果无法确认；没有重发密码，请稍后重试。"
+                    fakeIp -> "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试。"
+                    else -> "连不上学校系统，请检查网络后再试。"
+                },
+                source = source,
+                cause = err,
+                failureKind = when {
+                    credentialPost -> CampusFailureKind.AUTH_OUTCOME_UNKNOWN
+                    fakeIp -> CampusFailureKind.FAKE_IP_PROXY
+                    else -> CampusFailureKind.CONNECTION
+                },
             )
         }
 
@@ -1652,7 +1764,13 @@ object LocalSchoolHttp {
                 try {
                     while (true) {
                         if (System.currentTimeMillis() > deadlineAtMs) {
-                            throw LocalSchoolError("request_timeout", "读取学校响应超时，已停止读取。", source, res.code)
+                            throw LocalSchoolError(
+                                "request_timeout",
+                                "读取学校响应超时，已停止读取。",
+                                source,
+                                res.code,
+                                failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.TIMEOUT,
+                            )
                         }
                         val n = bodyStream.read(buf)
                         if (n == -1) break
@@ -1663,18 +1781,36 @@ object LocalSchoolHttp {
                                 "学校响应超出大小上限，已停止读取。",
                                 source,
                                 res.code,
+                                failureKind = CampusFailureKind.SCHEMA_CHANGED,
                             )
                         }
                         out.write(buf, 0, n)
                     }
+                } catch (err: CampusRouteChangedException) {
+                    throw err
                 } catch (err: LocalSchoolError) {
                     throw err
                 } catch (err: SocketTimeoutException) {
-                    throw LocalSchoolError("request_timeout", "读取学校响应超时，请稍后再试。", source, res.code, err)
+                    throw LocalSchoolError(
+                        "request_timeout",
+                        "读取学校响应超时，请稍后再试。",
+                        source,
+                        res.code,
+                        err,
+                        failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.TIMEOUT,
+                    )
                 } catch (err: IOException) {
-                    throw LocalSchoolError("network_error", "读取学校响应中断，请检查网络后重试。", source, res.code, err)
+                    throw LocalSchoolError(
+                        "network_error",
+                        "读取学校响应中断，请检查网络后重试。",
+                        source,
+                        res.code,
+                        err,
+                        failureKind = if (credentialPost) CampusFailureKind.AUTH_OUTCOME_UNKNOWN else CampusFailureKind.CONNECTION,
+                    )
                 }
             }
+            effectiveGuard?.invoke()
             return LocalHttpResponse(
                 statusCode = res.code,
                 url = res.request.url.toString(),

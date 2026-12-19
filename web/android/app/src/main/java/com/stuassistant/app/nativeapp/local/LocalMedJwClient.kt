@@ -5,6 +5,7 @@ import java.security.SecureRandom
 import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -81,22 +82,113 @@ class LocalMedJwClient(
     private val apiClient: OkHttpClient = httpClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .connectTimeout(CampusNetworkTransport.DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .apply {
+            if (networkInterceptors().none { it is CampusRouteGuard }) {
+                addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+            }
+        }
         .build()
 
+    /**
+     * Anonymous HTTPS reachability probe via `GET /dev-api/appapi/getIstoken` (no token/cookies).
+     * Expects HTTP 200 JSON `{ code: 401, data: "SUMC_" }` (or `code: 200` with `SUMC_`).
+     */
+    suspend fun probeService(
+        routeRevision: Long = 0L,
+        routeGuard: (() -> Unit)? = null,
+    ): SourceProbeOutcome = withContext(Dispatchers.IO) {
+        val dns = (apiClient.dns as? CampusDns) ?: CampusNetworkTransport.sharedDns
+        try {
+            val resp = rawRequest(
+                method = "GET",
+                path = "/appapi/getIstoken",
+                timeoutMs = PROBE_TIMEOUT_MS,
+                routeGuard = routeGuard,
+            )
+            val fakeIp = dns.isFakeIpSuspected(MED_HOST)
+            CampusNetworkProbe.evaluateMedJwResponse(
+                resp = resp,
+                fakeIp = fakeIp,
+                checkedAtMs = System.currentTimeMillis(),
+                routeRevision = routeRevision,
+            )
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
+            throw err
+        } catch (err: LocalSchoolError) {
+            val fakeIp = err.failureKind == CampusFailureKind.FAKE_IP_PROXY || dns.isFakeIpSuspected(MED_HOST)
+            val kind = if (fakeIp && err.failureKind.isTransportFailure) CampusFailureKind.FAKE_IP_PROXY else err.failureKind
+            SourceProbeOutcome(
+                source = CampusProbeReport.SOURCE_MED_JW,
+                reachability = if (kind == CampusFailureKind.UNAVAILABLE) SourceReachability.MAINTENANCE else SourceReachability.UNREACHABLE,
+                failureKind = kind,
+                detail = err.detail,
+                fakeIpSuspected = fakeIp,
+                checkedAtMs = System.currentTimeMillis(),
+                routeRevision = routeRevision,
+            )
+        }
+    }
+
+    /** Probes whether a stored MedJW API [token] is still accepted via `GET /appapi/getIstoken`. */
+    suspend fun probeSession(
+        token: String,
+        routeGuard: (() -> Unit)? = null,
+    ): SessionProbeStatus = withContext(Dispatchers.IO) {
+        if (token.isBlank()) return@withContext SessionProbeStatus.EXPIRED
+        try {
+            val resp = rawRequest(
+                method = "GET",
+                path = "/appapi/getIstoken",
+                token = token,
+                timeoutMs = PROBE_TIMEOUT_MS,
+                routeGuard = routeGuard,
+            )
+            val payload = decodeJsonResponse(resp.statusCode, resp.bodyBytes)
+            val codeNum = codeNumber(payload.opt("code"))
+            when {
+                codeNum == 200 -> SessionProbeStatus.LIVE
+                codeNum in setOf(401, 501) -> SessionProbeStatus.EXPIRED
+                resp.statusCode >= 500 -> SessionProbeStatus.MAINTENANCE
+                else -> SessionProbeStatus.MAINTENANCE
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
+            throw err
+        } catch (err: LocalSchoolError) {
+            when {
+                err.failureKind == CampusFailureKind.LOGIN_EXPIRED -> SessionProbeStatus.EXPIRED
+                err.failureKind.isTransportFailure ||
+                    err.failureKind == CampusFailureKind.RATE_LIMITED ||
+                    err.failureKind == CampusFailureKind.UNAVAILABLE -> SessionProbeStatus.MAINTENANCE
+                else -> SessionProbeStatus.MAINTENANCE
+            }
+        } catch (_: Exception) {
+            SessionProbeStatus.MAINTENANCE
+        }
+    }
+
     /** Fetches a new JPEG captcha image bound to [yzmCode] (millisecond timestamp). */
-    suspend fun fetchCaptcha(yzmCode: String = newYzmCode()): MedCaptcha = withContext(Dispatchers.IO) {
+    suspend fun fetchCaptcha(
+        yzmCode: String = newYzmCode(),
+        routeGuard: (() -> Unit)? = null,
+    ): MedCaptcha = withContext(Dispatchers.IO) {
         val code = yzmCode.trim().ifEmpty { newYzmCode() }
         val path = "/appapi/captcha/getCaptchaCode?yzmcode=${LocalSchoolHttp.urlEncode(code)}"
-        val resp = rawRequest("GET", path, timeoutMs = CAPTCHA_TIMEOUT_MS)
+        val resp = rawRequest("GET", path, timeoutMs = CAPTCHA_TIMEOUT_MS, routeGuard = routeGuard)
         if (resp.statusCode >= 400) {
             throw LocalSchoolError(
                 "med_unreachable",
                 "教务这次没给图片（错误码 ${resp.statusCode}），稍后再试一次",
                 SOURCE,
                 resp.statusCode,
+                failureKind = if (resp.statusCode >= 500) CampusFailureKind.UNAVAILABLE else CampusFailureKind.UNKNOWN,
             )
         }
         MedCaptcha(
@@ -116,6 +208,7 @@ class LocalMedJwClient(
         username: String,
         password: String,
         service: String = CAS_SERVICE,
+        routeGuard: (() -> Unit)? = null,
     ): MedLoginResult = withContext(Dispatchers.IO) {
         val cleanUser = norm(username)
         if (cleanUser.isEmpty() || password.isEmpty()) {
@@ -127,8 +220,14 @@ class LocalMedJwClient(
             .cookieJar(casJar)
             .followRedirects(false)
             .followSslRedirects(false)
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(CampusNetworkTransport.DEFAULT_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
+            .apply {
+                if (networkInterceptors().none { it is CampusRouteGuard }) {
+                    addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+                }
+            }
             .build()
 
         val casUrl = "$CAS_LOGIN_URL?service=${LocalSchoolHttp.urlEncode(service)}"
@@ -136,28 +235,46 @@ class LocalMedJwClient(
 
         try {
             currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
             val getReq = Request.Builder()
                 .url(casUrl)
                 .header("User-Agent", "Mozilla/5.0")
                 .header("Accept", "text/html,application/xhtml+xml")
+                .apply {
+                    if (routeGuard != null) tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+                }
                 .get()
                 .build()
             val getResp = try {
-                LocalSchoolHttp.executeBounded(casClient, getReq, SOURCE, LocalSchoolHttp.MAX_AUTH_BYTES, deadlineAt)
+                LocalSchoolHttp.executeBounded(
+                    casClient,
+                    getReq,
+                    SOURCE,
+                    LocalSchoolHttp.MAX_AUTH_BYTES,
+                    deadlineAt,
+                    routeGuard = routeGuard,
+                )
             } catch (err: LocalSchoolError) {
                 throw LocalSchoolError(
-                    if (err.code == "request_timeout") "timeout" else "med_unreachable",
-                    "连不上学校统一认证，换个网络再试。",
+                    if (err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout") "timeout" else "med_unreachable",
+                    medTransportDetail(err, defaultDetail = "连不上学校统一认证，换个网络再试。"),
                     SOURCE,
                     cause = err,
+                    failureKind = err.failureKind,
                 )
             }
 
             val html = getResp.bodyText
             val execution = extractCasExecution(html)
-                ?: throw LocalSchoolError("med_failed", "统一认证的登录页变了，暂时连不上，先用手动导入。", SOURCE)
+                ?: throw LocalSchoolError(
+                    "med_failed",
+                    "统一认证的登录页变了，暂时连不上，先用手动导入。",
+                    SOURCE,
+                    failureKind = CampusFailureKind.SCHEMA_CHANGED,
+                )
 
             currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
             val formBody = FormBody.Builder(Charsets.UTF_8)
                 .add("username", cleanUser)
                 .add("password", password)
@@ -169,18 +286,36 @@ class LocalMedJwClient(
                 .url(casUrl)
                 .header("User-Agent", "Mozilla/5.0")
                 .header("Accept", "text/html,application/xhtml+xml")
+                .apply {
+                    if (routeGuard != null) tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+                }
                 .post(formBody)
                 .build()
             var reply = try {
                 LocalSchoolHttp.executeBounded(
-                    casClient, postReq, SOURCE, LocalSchoolHttp.MAX_AUTH_BYTES, deadlineAt, credentialPost = true,
+                    casClient,
+                    postReq,
+                    SOURCE,
+                    LocalSchoolHttp.MAX_AUTH_BYTES,
+                    deadlineAt,
+                    credentialPost = true,
+                    routeGuard = routeGuard,
                 )
             } catch (err: LocalSchoolError) {
                 throw LocalSchoolError(
-                    if (err.code == "request_timeout" || err.code == "authentication_outcome_unknown") "timeout" else "med_unreachable",
-                    "统一认证没有响应，稍后再试。",
+                    if (err.failureKind == CampusFailureKind.TIMEOUT ||
+                        err.failureKind == CampusFailureKind.AUTH_OUTCOME_UNKNOWN ||
+                        err.code == "request_timeout" ||
+                        err.code == "authentication_outcome_unknown"
+                    ) {
+                        "timeout"
+                    } else {
+                        "med_unreachable"
+                    },
+                    medTransportDetail(err, defaultDetail = "统一认证没有响应，稍后再试。"),
                     SOURCE,
                     cause = err,
+                    failureKind = err.failureKind,
                 )
             }
 
@@ -206,9 +341,19 @@ class LocalMedJwClient(
                         .url(parsedNext)
                         .header("User-Agent", "Mozilla/5.0")
                         .header("Accept", "text/html,application/xhtml+xml")
+                        .apply {
+                            if (routeGuard != null) tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+                        }
                         .get()
                         .build()
-                    reply = LocalSchoolHttp.executeBounded(casClient, hopReq, SOURCE, LocalSchoolHttp.MAX_AUTH_BYTES, deadlineAt)
+                    reply = LocalSchoolHttp.executeBounded(
+                        casClient,
+                        hopReq,
+                        SOURCE,
+                        LocalSchoolHttp.MAX_AUTH_BYTES,
+                        deadlineAt,
+                        routeGuard = routeGuard,
+                    )
                     lastBody = reply.bodyText
                 } else {
                     ticket = TICKET_RE.find(reply.url)?.groupValues?.getOrNull(1)
@@ -237,7 +382,7 @@ class LocalMedJwClient(
                 .put("service", service)
                 .put("wxCode", JSONObject.NULL)
                 .put("appId", JSONObject.NULL)
-            val payload = postApi("/appapi/ssologin", body = ssoBody)
+            val payload = postApi("/appapi/ssologin", body = ssoBody, routeGuard = routeGuard)
             val parsed = parseLoginPayload(payload)
             if (!parsed.ok) {
                 throw LocalSchoolError(parsed.errorCode, parsed.error, SOURCE)
@@ -256,13 +401,14 @@ class LocalMedJwClient(
         password: String,
         verifyCode: String,
         yzmCode: String,
+        routeGuard: (() -> Unit)? = null,
     ): MedLoginResult = withContext(Dispatchers.IO) {
         val cleanUser = norm(username)
         if (cleanUser.isEmpty() || password.isEmpty()) {
             throw LocalSchoolError("bad_credentials", "账号和密码都要填。", SOURCE)
         }
         val body = loginBody(cleanUser, password, verifyCode, yzmCode)
-        val payload = postApi("/appapi/applogin", body = body)
+        val payload = postApi("/appapi/applogin", body = body, routeGuard = routeGuard)
         val parsed = parseLoginPayload(payload)
         if (!parsed.ok) {
             throw LocalSchoolError(parsed.errorCode, parsed.error, SOURCE)
@@ -278,11 +424,13 @@ class LocalMedJwClient(
         token: String,
         semester: String,
         zc: String = "all",
+        routeGuard: (() -> Unit)? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val payload = postApi(
             "/appapi/Studentkb/index",
             token = token,
             body = timetableBody(zc = zc),
+            routeGuard = routeGuard,
         )
         val codeStr = payload.opt("code")?.takeUnless { it === JSONObject.NULL }?.toString()?.trim()
         if (codeStr != null && codeStr != "200") {
@@ -299,11 +447,15 @@ class LocalMedJwClient(
     }
 
     /** Fetches grades for [semesterCode] (or server default semester when blank). */
-    suspend fun fetchGrades(token: String, semesterCode: String = ""): JSONObject = withContext(Dispatchers.IO) {
-        val first = postApi("/appapi/Studentcj/index", token = token)
+    suspend fun fetchGrades(
+        token: String,
+        semesterCode: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val first = postApi("/appapi/Studentcj/index", token = token, routeGuard = routeGuard)
         checkTokenAlive(first)
         val code = norm(semesterCode).ifEmpty { norm(first.opt("xnxqdm")) }
-        val payload = postApi("/appapi/Studentcj/data", token = token, body = gradesBody(code))
+        val payload = postApi("/appapi/Studentcj/data", token = token, body = gradesBody(code), routeGuard = routeGuard)
         checkTokenAlive(payload)
         val merged = JSONObject(payload.toString())
         if (!merged.has("xnxqdm") || norm(merged.opt("xnxqdm")).isEmpty()) merged.put("xnxqdm", code)
@@ -316,11 +468,15 @@ class LocalMedJwClient(
     }
 
     /** Fetches exams for [semesterCode] (or server default semester when blank). */
-    suspend fun fetchExams(token: String, semesterCode: String = ""): JSONObject = withContext(Dispatchers.IO) {
-        val first = postApi("/appapi/xsksxx/index", token = token)
+    suspend fun fetchExams(
+        token: String,
+        semesterCode: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val first = postApi("/appapi/xsksxx/index", token = token, routeGuard = routeGuard)
         checkTokenAlive(first)
         val code = norm(semesterCode).ifEmpty { norm(first.opt("xnxqdm")) }
-        val payload = postApi("/appapi/xsksxx/datas", token = token, body = examsBody(code))
+        val payload = postApi("/appapi/xsksxx/datas", token = token, body = examsBody(code), routeGuard = routeGuard)
         checkTokenAlive(payload)
         val merged = JSONObject(payload.toString())
         if (!merged.has("xnxqdm") || norm(merged.opt("xnxqdm")).isEmpty()) merged.put("xnxqdm", code)
@@ -332,8 +488,11 @@ class LocalMedJwClient(
     }
 
     /** Fetches student profile card (excluding national ID `sfzh`). */
-    suspend fun fetchProfile(token: String): JSONObject = withContext(Dispatchers.IO) {
-        val payload = postApi("/appapi/Studentxjkp/index", token = token, body = profileBody())
+    suspend fun fetchProfile(
+        token: String,
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val payload = postApi("/appapi/Studentxjkp/index", token = token, body = profileBody(), routeGuard = routeGuard)
         checkTokenAlive(payload)
         parseProfilePayload(payload)
     }
@@ -345,8 +504,13 @@ class LocalMedJwClient(
         }
     }
 
-    private suspend fun postApi(path: String, token: String = "", body: JSONObject? = null): JSONObject {
-        val resp = rawRequest("POST", path, token = token, body = body, timeoutMs = TIMEOUT_MS)
+    private suspend fun postApi(
+        path: String,
+        token: String = "",
+        body: JSONObject? = null,
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject {
+        val resp = rawRequest("POST", path, token = token, body = body, timeoutMs = TIMEOUT_MS, routeGuard = routeGuard)
         return decodeJsonResponse(resp.statusCode, resp.bodyBytes)
     }
 
@@ -356,11 +520,13 @@ class LocalMedJwClient(
         token: String = "",
         body: JSONObject? = null,
         timeoutMs: Long = TIMEOUT_MS,
+        routeGuard: (() -> Unit)? = null,
     ): LocalHttpResponse {
         if (!isReadPath(path)) {
             throw LocalSchoolError("blocked_write_path", "这个接口不在只读名单里，已经拦下，没有任何请求发出去", SOURCE)
         }
         currentCoroutineContext().ensureActive()
+        routeGuard?.invoke()
         val fullUrl = urlOf(path)
         val parsed = fullUrl.toHttpUrlOrNull()
             ?: throw LocalSchoolError("unsafe_url", "医学院接口地址无效。", SOURCE)
@@ -377,6 +543,9 @@ class LocalMedJwClient(
         if (token.isNotBlank()) {
             reqBuilder.header(TOKEN_HEADER, token.trim())
         }
+        if (routeGuard != null) {
+            reqBuilder.tag(RouteCheckTag::class.java, RouteCheckTag(routeGuard))
+        }
         if (method.equals("POST", ignoreCase = true)) {
             val bytes = (body ?: JSONObject()).toString().toByteArray(Charsets.UTF_8)
             reqBuilder.post(bytes.toRequestBody(JSON_MEDIA))
@@ -392,13 +561,40 @@ class LocalMedJwClient(
                 source = SOURCE,
                 maxBytes = LocalSchoolHttp.MAX_RESPONSE_BYTES,
                 deadlineAtMs = deadlineAt,
+                routeGuard = routeGuard,
             )
         } catch (err: LocalSchoolError) {
-            if (err.code == "request_timeout") {
-                throw LocalSchoolError("timeout", "医学院教务系统响应太慢，稍后再试一次", SOURCE, cause = err)
+            if (err.failureKind == CampusFailureKind.TIMEOUT || err.code == "request_timeout") {
+                throw LocalSchoolError(
+                    "timeout",
+                    "医学院教务系统响应太慢，稍后再试一次",
+                    SOURCE,
+                    cause = err,
+                    failureKind = CampusFailureKind.TIMEOUT,
+                )
             }
-            throw LocalSchoolError("med_unreachable", "连不上医学院教务系统，检查一下网络再试一次", SOURCE, cause = err)
+            throw LocalSchoolError(
+                "med_unreachable",
+                medTransportDetail(err, defaultDetail = "连不上医学院教务系统，检查一下网络再试一次"),
+                SOURCE,
+                cause = err,
+                failureKind = err.failureKind,
+            )
         }
+    }
+
+    private fun medTransportDetail(err: LocalSchoolError, defaultDetail: String): String = when (err.failureKind) {
+        CampusFailureKind.FAKE_IP_PROXY ->
+            "检测到代理虚拟 IP（198.18.x.x），建议在代理分流规则中添加 DOMAIN-SUFFIX,stu.edu.cn,DIRECT 放行校园域名直连后重试"
+        CampusFailureKind.DNS ->
+            "无法解析医学院教务域名，请检查网络连接后再试"
+        CampusFailureKind.TLS ->
+            "医学院教务安全连接校验失败，请检查当前网络环境"
+        CampusFailureKind.TIMEOUT ->
+            "医学院教务系统响应太慢，稍后再试一次"
+        CampusFailureKind.AUTH_OUTCOME_UNKNOWN ->
+            "统一认证请求中断，无法确认登录结果，请稍后再试"
+        else -> defaultDetail
     }
 
     companion object {
@@ -423,6 +619,7 @@ class LocalMedJwClient(
 
         private const val TIMEOUT_MS = 20_000L
         private const val CAPTCHA_TIMEOUT_MS = 15_000L
+        private const val PROBE_TIMEOUT_MS = 8_000L
         private const val MAX_WEEK = 30
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val SECURE_RANDOM = SecureRandom()

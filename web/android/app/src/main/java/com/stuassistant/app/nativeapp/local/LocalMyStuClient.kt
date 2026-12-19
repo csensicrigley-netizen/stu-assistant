@@ -79,6 +79,13 @@ class LocalMyStuClient(
         studentId: String,
         password: String,
         challengeHandler: SchoolChallengeHandler? = null,
+    ): LocalMyStuLoginResult = login(studentId, password, routeGuard = null, challengeHandler = challengeHandler)
+
+    suspend fun login(
+        studentId: String,
+        password: String,
+        routeGuard: (() -> Unit)?,
+        challengeHandler: SchoolChallengeHandler? = null,
     ): LocalMyStuLoginResult {
         val result = LocalSchoolHttp.loginCas(
             service = "mystu",
@@ -86,6 +93,7 @@ class LocalMyStuClient(
             password = password,
             challengeHandler = challengeHandler,
             baseClient = httpClient,
+            routeGuard = routeGuard,
         )
         val bootstrap = linkedMapOf<String, Boolean>()
         val bsObj = result.proof.optJSONObject("moodle_bootstrap")
@@ -103,11 +111,20 @@ class LocalMyStuClient(
     }
 
     /** Probes whether a saved MySTU session is live via `/user/validate?ver=1.1`. */
-    suspend fun probeSession(sessionJson: JSONObject): SessionProbeStatus {
+    suspend fun probeSession(
+        sessionJson: JSONObject,
+        routeGuard: (() -> Unit)? = null,
+    ): SessionProbeStatus {
         val cookies = sessionJson.optJSONArray("cookies")
         if (cookies == null || cookies.length() == 0) return SessionProbeStatus.EXPIRED
         return try {
-            val session = SchoolHttpSession("mystu", sessionJson, baseClient = httpClient, allowLegacyHttp = false)
+            val session = SchoolHttpSession(
+                "mystu",
+                sessionJson,
+                baseClient = httpClient,
+                allowLegacyHttp = false,
+                routeGuard = routeGuard,
+            )
             val payload = session.getJson(VALIDATE_URL)
             val hasIdentity = payload.optString("username").isNotBlank() ||
                 payload.optString("displayName").isNotBlank() ||
@@ -115,10 +132,16 @@ class LocalMyStuClient(
             if (hasIdentity) SessionProbeStatus.LIVE else SessionProbeStatus.EXPIRED
         } catch (err: CancellationException) {
             throw err
+        } catch (err: CampusRouteChangedException) {
+            throw err
         } catch (err: LocalSchoolError) {
-            when (err.code) {
-                "login_expired", "needs_login", "session_invalid", "access_denied" -> SessionProbeStatus.EXPIRED
-                "source_unavailable", "network_error", "request_timeout", "rate_limited" -> SessionProbeStatus.MAINTENANCE
+            when {
+                err.failureKind == CampusFailureKind.LOGIN_EXPIRED -> SessionProbeStatus.EXPIRED
+                err.failureKind.isTransportFailure ||
+                    err.failureKind == CampusFailureKind.RATE_LIMITED ||
+                    err.failureKind == CampusFailureKind.UNAVAILABLE -> SessionProbeStatus.MAINTENANCE
+                err.code in setOf("login_expired", "needs_login", "session_invalid", "access_denied") -> SessionProbeStatus.EXPIRED
+                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited") -> SessionProbeStatus.MAINTENANCE
                 else -> SessionProbeStatus.EXPIRED
             }
         } catch (_: Exception) {
@@ -126,8 +149,10 @@ class LocalMyStuClient(
         }
     }
 
-    suspend fun checkSession(sessionJson: JSONObject): Boolean =
-        probeSession(sessionJson) == SessionProbeStatus.LIVE
+    suspend fun checkSession(
+        sessionJson: JSONObject,
+        routeGuard: (() -> Unit)? = null,
+    ): Boolean = probeSession(sessionJson, routeGuard = routeGuard) == SessionProbeStatus.LIVE
 
     /**
      * Fetches MySTU courses and flattened assignment/quiz tasks (including Moodle detail page
@@ -139,13 +164,20 @@ class LocalMyStuClient(
         courseLimit: Int = 12,
         detailLimit: Int = 12,
         fetchDetails: Boolean = true,
+        routeGuard: (() -> Unit)? = null,
     ): LocalMyStuSyncResult {
         val cookies = sessionJson.optJSONArray("cookies")
         if (cookies == null || cookies.length() == 0) {
             throw LocalSchoolError("login_expired", "MySTU 会话为空，请先连接校园账号。", "mystu")
         }
 
-        val session = SchoolHttpSession("mystu", sessionJson, baseClient = httpClient, allowLegacyHttp = false)
+        val session = SchoolHttpSession(
+            "mystu",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = false,
+            routeGuard = routeGuard,
+        )
         val validatePayload = session.getJson(VALIDATE_URL)
         if (validatePayload.optString("username").isBlank() &&
             validatePayload.optString("displayName").isBlank() &&
@@ -185,6 +217,8 @@ class LocalMyStuClient(
                     found = parseActivitiesPayload(payload, course, moodleId)
                 } catch (err: CancellationException) {
                     throw err
+                } catch (err: CampusRouteChangedException) {
+                    throw err
                 } catch (_: Exception) {
                     found = emptyList()
                 }
@@ -200,6 +234,8 @@ class LocalMyStuClient(
                         found = parseElcCourseHtml(html, upgraded, course.title)
                     }
                 } catch (err: CancellationException) {
+                    throw err
+                } catch (err: CampusRouteChangedException) {
                     throw err
                 } catch (_: Exception) {
                     // Best-effort per course; do not fail other courses.
@@ -240,6 +276,8 @@ class LocalMyStuClient(
                     }
                 } catch (err: CancellationException) {
                     throw err
+                } catch (err: CampusRouteChangedException) {
+                    throw err
                 } catch (_: Exception) {
                     // Detail page failures never discard the task itself.
                 }
@@ -255,8 +293,12 @@ class LocalMyStuClient(
     }
 
     /** Convenience wrapper returning the flat task JSON list directly. */
-    suspend fun fetchTasks(sessionJson: JSONObject, limit: Int = 40): List<JSONObject> {
-        val arr = fetchTasksAndCourses(sessionJson, limit = limit).tasks
+    suspend fun fetchTasks(
+        sessionJson: JSONObject,
+        limit: Int = 40,
+        routeGuard: (() -> Unit)? = null,
+    ): List<JSONObject> {
+        val arr = fetchTasksAndCourses(sessionJson, limit = limit, routeGuard = routeGuard).tasks
         return (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
     }
 
