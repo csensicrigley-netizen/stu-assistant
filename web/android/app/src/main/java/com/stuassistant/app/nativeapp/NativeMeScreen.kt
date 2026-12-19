@@ -110,8 +110,8 @@ fun NativeMeScreen(
         }
     }
 
-    LaunchedEffect(panel, s.preview) {
-        if (panel == "sources" && !s.preview && s.campusNetwork.checkedAtMs == 0L) {
+    LaunchedEffect(panel, s.preview, s.campusNetwork.route.revision) {
+        if (panel == "sources" && !s.preview && shouldAutoProbeOnScreen(s.campusNetwork)) {
             store.checkCampusConnection(force = false)
         }
     }

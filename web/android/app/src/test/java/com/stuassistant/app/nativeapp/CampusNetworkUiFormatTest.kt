@@ -355,4 +355,45 @@ class CampusNetworkUiFormatTest {
         val sanitized = campusBreakerHint("java.lang.IllegalStateException: boom")
         assertCalmChineseCopy("breakerSanitized", sanitized)
     }
+
+    @Test
+    fun diagSubtitleAndAutoProbeStayHonestAcrossRouteChanges() {
+        val nowMs = 1_760_000_000_000L
+
+        val offlineSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.OFFLINE,
+            route = CampusRouteSnapshot(revision = 2L, transport = CampusTransport.OFFLINE),
+            checkedAtMs = 0L,
+        )
+        assertEquals("无网络连接 · 使用本地缓存", campusDiagSubtitle(offlineSnap, nowMs = nowMs))
+        assertFalse(shouldAutoProbeOnScreen(offlineSnap))
+
+        val recoveredUnprobed = CampusNetworkSnapshot(
+            environment = CampusEnvironment.UNKNOWN,
+            route = CampusRouteSnapshot(revision = 3L, transport = CampusTransport.WIFI),
+            checkedAtMs = 0L,
+        )
+        assertEquals("Wi-Fi · 随时检测学校连通性", campusDiagSubtitle(recoveredUnprobed, nowMs = nowMs))
+        assertTrue(shouldAutoProbeOnScreen(recoveredUnprobed))
+
+        val probingSnap = recoveredUnprobed.copy(probing = true)
+        assertEquals("正在匿名检测学校入口…", campusDiagSubtitle(probingSnap, nowMs = nowMs))
+        assertFalse(shouldAutoProbeOnScreen(probingSnap))
+
+        val probedSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.OFF_CAMPUS_DIRECT,
+            route = CampusRouteSnapshot(revision = 3L, transport = CampusTransport.WIFI),
+            checkedAtMs = nowMs - 120_000L,
+        )
+        assertEquals("2 分钟前检测 · Wi-Fi", campusDiagSubtitle(probedSnap, nowMs = nowMs))
+        assertFalse(shouldAutoProbeOnScreen(probedSnap))
+
+        val portalSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.CAMPUS_PRE_PORTAL,
+            route = CampusRouteSnapshot(revision = 4L, transport = CampusTransport.WIFI, captivePortal = true),
+            checkedAtMs = 0L,
+        )
+        assertEquals("Wi-Fi · 校园网待认证", campusDiagSubtitle(portalSnap, nowMs = nowMs))
+        assertFalse(shouldAutoProbeOnScreen(portalSnap))
+    }
 }

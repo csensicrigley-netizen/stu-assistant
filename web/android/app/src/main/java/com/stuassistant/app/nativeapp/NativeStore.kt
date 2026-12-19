@@ -351,6 +351,8 @@ class NativeStore internal constructor(
             if (isRealRouteChange) {
                 networkProbe.clearCooldowns()
                 lastFailureCheckedRevision.clear()
+                probeJob?.cancel()
+                probeJob = null
                 routeRecoveryJob?.cancel()
                 routeRecoveryJob = null
                 activeAutoSyncJob?.cancel()
@@ -365,6 +367,7 @@ class NativeStore internal constructor(
                     fakeIpSuspected = if (isRealRouteChange) false else currentNet.fakeIpSuspected,
                     campusIntranetReachable = if (isRealRouteChange) null else currentNet.campusIntranetReachable,
                     sources = if (isRealRouteChange) emptyMap() else currentNet.sources,
+                    checkedAtMs = if (isRealRouteChange) 0L else currentNet.checkedAtMs,
                     probing = if (isRealRouteChange) false else currentNet.probing,
                     deferredSources = deferredStore.read(),
                     breakerOpenReasons = reloginBreaker.openReasons(),

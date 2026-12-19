@@ -226,6 +226,31 @@ internal fun campusTransportLabel(transport: CampusTransport): String = when (tr
     CampusTransport.OTHER -> "系统默认网络"
 }
 
+/**
+ * Returns `true` when a campus-network-aware screen (bind, medical, sources, or campus intranet
+ * guidance) should initiate a silent anonymous probe for the current route.
+ */
+internal fun shouldAutoProbeOnScreen(snapshot: CampusNetworkSnapshot): Boolean =
+    snapshot.checkedAtMs == 0L &&
+        snapshot.environment == CampusEnvironment.UNKNOWN &&
+        snapshot.route.isUsableForProbe &&
+        !snapshot.probing
+
+/** Subtitle line for [CampusNetworkDiagCard], keeping route transport and probe freshness honest. */
+internal fun campusDiagSubtitle(
+    snapshot: CampusNetworkSnapshot,
+    nowMs: Long = AcademicClock.nowMillis(),
+): String = when {
+    snapshot.probing -> "正在匿名检测学校入口…"
+    snapshot.isOffline -> "无网络连接 · 使用本地缓存"
+    snapshot.isCaptivePortal -> "${campusTransportLabel(snapshot.route.transport)} · 校园网待认证"
+    snapshot.checkedAtMs > 0L && snapshot.environment != CampusEnvironment.UNKNOWN ->
+        "${AcademicClock.ago(snapshot.checkedAtMs, nowMs)}检测 · ${campusTransportLabel(snapshot.route.transport)}"
+    snapshot.route.revision > 0L ->
+        "${campusTransportLabel(snapshot.route.transport)} · 随时检测学校连通性"
+    else -> "随时检测当前网络与学校系统连通性"
+}
+
 internal fun campusBreakerHint(rawReason: String): String {
     val clean = rawReason.trim()
     val looksReadable = clean.isNotEmpty() &&
@@ -596,13 +621,14 @@ fun CampusNetworkDiagCard(
             NIconBadge(icon = "campus", tint = accent, sizeDp = 36, iconDp = 18)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 NText("学校连接检测", 15, bold = true, maxLines = 1, softWrap = false)
-                val subtitle = when {
-                    snapshot.probing -> "正在匿名检测学校入口…"
-                    snapshot.checkedAtMs > 0L ->
-                        "${AcademicClock.ago(snapshot.checkedAtMs)}检测 · ${campusTransportLabel(snapshot.route.transport)}"
-                    else -> "随时检测当前网络与学校系统连通性"
-                }
-                NText(subtitle, 12, muted = true, maxLines = 1, softWrap = false, tabularNums = true)
+                NText(
+                    campusDiagSubtitle(snapshot),
+                    12,
+                    muted = true,
+                    maxLines = 1,
+                    softWrap = false,
+                    tabularNums = true,
+                )
             }
             NTag(campusEnvironmentLabel(snapshot), color = accent)
         }

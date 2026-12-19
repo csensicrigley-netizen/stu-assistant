@@ -69,8 +69,8 @@ fun NativeCampusScreen(
     LaunchedEffect(initialSection) {
         section = initialSection.takeIf { it in sectionOrder } ?: "home"
     }
-    LaunchedEffect(section, s.preview) {
-        if (!s.preview && section == "life" && s.campusNetwork.checkedAtMs == 0L) {
+    LaunchedEffect(section, s.preview, s.campusNetwork.route.revision) {
+        if (!s.preview && section == "life" && shouldAutoProbeOnScreen(s.campusNetwork)) {
             store.checkCampusConnection(force = false)
         }
     }
@@ -178,7 +178,7 @@ fun NativeCampusScreen(
                             now = now,
                             onSelectSection = ::selectSection,
                             onEnsureNetworkCheck = {
-                                if (!s.preview && s.campusNetwork.checkedAtMs == 0L) {
+                                if (!s.preview && shouldAutoProbeOnScreen(s.campusNetwork)) {
                                     store.checkCampusConnection(force = false)
                                 }
                             },
@@ -205,7 +205,7 @@ private fun CampusHome(
     val context = LocalContext.current
     var showAllServices by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(showAllServices) {
+    LaunchedEffect(showAllServices, s.campusNetwork.route.revision) {
         if (showAllServices) onEnsureNetworkCheck()
     }
 
