@@ -7,8 +7,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -29,6 +31,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
 @Composable fun NativeMedicalScreen(store:NativeStore,s:NativeState,onNavigate:(String)->Unit) {
     val semester=remember { (AcademicCalendar.position()?.term?:AcademicCalendar.currentOrNext(AcademicClock.moment().date)).id }
     val scope=rememberCoroutineScope()
+    val context=LocalContext.current
     var status by remember {mutableStateOf<JSONObject?>(null)}
     var checking by remember {mutableStateOf(true)}
     var mode by remember {mutableStateOf("sso")}
@@ -64,6 +67,12 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
         finally{busy=null}
     }
 
+    LaunchedEffect(Unit) {
+        if (s.campusNetwork.checkedAtMs == 0L) {
+            store.checkCampusConnection(force = false)
+        }
+    }
+
     LaunchedEffect(store,mode) {
         try {
             status=store.medStatusLocal()
@@ -76,6 +85,34 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
     BackHandler {onNavigate("me")}
     NPage("连接医学院教务","医学院 · 本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
         NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
+        if (shouldShowBindPreflightCard(s.campusNetwork, source = "med_jw")) {
+            CampusNetworkPreflightBanner(
+                snapshot = s.campusNetwork,
+                source = "med_jw",
+                onRecheck = { store.checkCampusConnection(force = true) },
+                onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                footer = {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        NText(
+                            "当前暂不便直连医学院教务时，仍可使用「手动导入课表」，完全离线可用。",
+                            12,
+                            muted = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        NButton(
+                            "手动导入",
+                            { onNavigate("import") },
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
+                },
+            )
+        }
         if(checking) NCard {NText("正在检查本机医学院连接状态…",14,muted=true)}
         else if(status?.optBoolean("linked")==true) NCard {
             NText("✓ 已经在本机连上了",18,true)

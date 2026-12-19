@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -149,10 +151,17 @@ private fun NativeCampusBind(
     onCancel: (() -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val done by rememberUpdatedState(onDone)
     val cancel by rememberUpdatedState(onCancel)
     val colors = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+
+    LaunchedEffect(Unit) {
+        if (s.campusNetwork.checkedAtMs == 0L) {
+            store.checkCampusConnection(force = false)
+        }
+    }
 
     var account by remember { mutableStateOf(s.schoolId) }
     var password by remember { mutableStateOf("") }
@@ -197,6 +206,16 @@ private fun NativeCampusBind(
                     NText("认证过程在本机完成，中央 SSO Cookie 用后清除不落盘；业务会话与课表经 Android Keystore AES-256-GCM 加密保存在本机。", 13, muted = true)
                 }
             }
+        }
+
+        if (shouldShowBindPreflightCard(s.campusNetwork, source = "campus")) {
+            CampusNetworkPreflightBanner(
+                snapshot = s.campusNetwork,
+                source = "campus",
+                onRecheck = { store.checkCampusConnection(force = true) },
+                onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+            )
         }
 
         NField("学号 / 校园账号", account, { if (!running) account = it.take(40) }, enabled = !running)

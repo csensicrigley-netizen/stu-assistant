@@ -45,7 +45,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 /** Pure-local Me screen: local source management, appearance, privacy disclosure and local reset. */
 @Composable
@@ -87,15 +86,6 @@ fun NativeMeScreen(
         "med" to "医学院",
         "manual" to "手动课表",
     )
-    val sourceStates = mapOf(
-        "ok" to "正常",
-        "maintenance" to "学校系统暂不可达",
-        "need_login" to "登录已过期",
-        "failed" to "读取失败",
-        "running" to "正在同步",
-        "never" to "还没同步过",
-        "unknown" to "尚未同步",
-    )
     val hasTimetable = !s.preview && !s.sample && (s.timetable?.optJSONArray("courses")?.length() ?: 0) > 0
     val connected = !s.preview && (bound.any { it in setOf("jw", "mystu", "med", "manual") } || hasTimetable)
     val expired = s.sources.filter {
@@ -117,6 +107,12 @@ fun NativeMeScreen(
             } finally {
                 busy = false
             }
+        }
+    }
+
+    LaunchedEffect(panel, s.preview) {
+        if (panel == "sources" && !s.preview && s.campusNetwork.checkedAtMs == 0L) {
+            store.checkCampusConnection(force = false)
         }
     }
 
@@ -335,6 +331,14 @@ fun NativeMeScreen(
                         }
                     }
 
+                    CampusNetworkDiagCard(
+                        snapshot = s.campusNetwork,
+                        sources = s.statusSources,
+                        onRecheck = { store.checkCampusConnection(force = true) },
+                        onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                        onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                    )
+
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
                             Modifier.fillMaxWidth(),
@@ -368,44 +372,74 @@ fun NativeMeScreen(
                                 add("public")
                                 listOf("jw", "mystu", "med", "manual").forEach { if (it in bound) add(it) }
                             }
-                            val bySource = s.sources.associateBy { it.optString("source") }
+                            val bySource = s.statusSources.associateBy { it.source }
                             val rows = watched.map { key ->
-                                bySource[key] ?: JSONObject().put("source", key).put("state", if (key == "manual") "ok" else "never")
+                                bySource[key] ?: StatusSource(
+                                    source = key,
+                                    state = if (key == "manual") "ok" else "never",
+                                )
                             }
-                            rows.forEachIndexed { index, source ->
+                            rows.forEachIndexed { index, statusSource ->
                                 if (index > 0) NDivider()
-                                val stateCode = source.optString("state")
-                                val status = sourceStates[stateCode] ?: stateCode
-                                val at = source.optDouble("at", Double.NaN)
-                                Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                val stateCode = statusSource.state
+                                val shortStatus = campusSourceShortStatus(statusSource, s.campusNetwork)
+                                val detailLine = campusSourceStatusDetail(statusSource, s.campusNetwork)
+                                val lastSuccessMs = statusSource.lastSuccessAt
+                                    ?.takeIf { it.isFinite() && it > 0.0 }
+                                    ?.let { (it * 1000.0).toLong() }
+                                val trailingText = if (stateCode == "ok" && lastSuccessMs != null) {
+                                    "$shortStatus · ${AcademicClock.ago(lastSuccessMs)}"
+                                } else {
+                                    shortStatus
+                                }
+                                val dotColor = when (stateCode) {
+                                    "ok" -> tones.leaf
+                                    "need_login" -> c.danger
+                                    "maintenance", "failed" -> tones.amber
+                                    else -> c.muted
+                                }
+                                val statusColor = when (stateCode) {
+                                    "need_login" -> c.danger
+                                    "maintenance", "failed" -> tones.amber
+                                    else -> null
+                                }
+                                Column(
+                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    val dotColor = when (stateCode) {
-                                        "ok" -> tones.leaf
-                                        "need_login", "failed" -> c.danger
-                                        else -> c.muted
-                                    }
-                                    Box(Modifier.size(8.dp).background(dotColor, CircleShape))
-                                    Box(Modifier.weight(1f)) {
+                                    Row(
+                                        Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Box(Modifier.size(8.dp).background(dotColor, CircleShape))
+                                        Box(Modifier.weight(1f)) {
+                                            NText(
+                                                sourceNames[statusSource.source] ?: statusSource.source,
+                                                15,
+                                                bold = true,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
                                         NText(
-                                            sourceNames[source.optString("source")] ?: source.optString("source"),
-                                            15,
-                                            bold = true,
+                                            text = trailingText,
+                                            size = 13,
+                                            muted = statusColor == null,
+                                            color = statusColor,
                                             maxLines = 1,
                                             softWrap = false,
+                                            tabularNums = true,
                                         )
                                     }
-                                    NText(
-                                        text = status + if (at.isFinite() && at > 0) " · ${AcademicClock.ago((at * 1000).toLong())}" else "",
-                                        size = 13,
-                                        muted = stateCode == "ok" || stateCode == "never" || stateCode == "unknown",
-                                        color = if (stateCode in setOf("need_login", "failed")) c.danger else null,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        tabularNums = true,
-                                    )
+                                    if (!detailLine.isNullOrBlank()) {
+                                        NText(
+                                            text = detailLine,
+                                            size = 12,
+                                            muted = true,
+                                            modifier = Modifier.padding(start = 18.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -541,6 +575,12 @@ fun NativeMeScreen(
                         title = "直连学校官方域名",
                         subtitle = "个人课表与学业数据均由本机直接请求学校域名：https://sso.stu.edu.cn、http://jw.stu.edu.cn、https://my.stu.edu.cn、https://sso.med.stu.edu.cn、https://jwgl.med.stu.edu.cn。因本部教务 CAS 回调固定使用 HTTP，网络配置仅对 jw.stu.edu.cn 单域放行明文（不含子域），Cookie 按域严格隔离，密码仅经 HTTPS 提交。",
                         leadingIcon = "campus",
+                    )
+                    NDivider()
+                    NRow(
+                        title = "匿名连通性检测与轻量补拉",
+                        subtitle = "为区分校内直连、校外网络、校园网待认证或代理干扰，本机会向学校公开入口（含 https://repair.stu.edu.cn 与 https://dorm.stu.edu.cn）发起无凭据匿名 HTTPS 连通性检测，不携带任何账号、密码或 Cookie。有源暂未同步时，仅注册系统轻量 JobScheduler 在网络恢复后静默补拉，无常驻前台服务，且绝不向开发者服务器上传任何凭据或个人数据。",
+                        leadingIcon = "refresh",
                     )
                     NDivider()
                     NRow(

@@ -69,6 +69,11 @@ fun NativeCampusScreen(
     LaunchedEffect(initialSection) {
         section = initialSection.takeIf { it in sectionOrder } ?: "home"
     }
+    LaunchedEffect(section, s.preview) {
+        if (!s.preview && section == "life" && s.campusNetwork.checkedAtMs == 0L) {
+            store.checkCampusConnection(force = false)
+        }
+    }
     val active = campusForeground()
     val now = campusNow(active)
     val currentIdx = sectionOrder.indexOf(section).coerceAtLeast(0)
@@ -172,6 +177,11 @@ fun NativeCampusScreen(
                             s = s,
                             now = now,
                             onSelectSection = ::selectSection,
+                            onEnsureNetworkCheck = {
+                                if (!s.preview && s.campusNetwork.checkedAtMs == 0L) {
+                                    store.checkCampusConnection(force = false)
+                                }
+                            },
                         )
                         "life" -> CampusLife(store, s, now, active)
                         "calendar" -> CampusCalendar(now)
@@ -188,11 +198,16 @@ private fun CampusHome(
     s: NativeState,
     now: AcademicMoment,
     onSelectSection: (String) -> Unit,
+    onEnsureNetworkCheck: () -> Unit = {},
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
     val context = LocalContext.current
     var showAllServices by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(showAllServices) {
+        if (showAllServices) onEnsureNetworkCheck()
+    }
 
     val quickServices = listOf(
         Triple("图书馆", "book") { onSelectSection("life") },
@@ -250,7 +265,7 @@ private fun CampusHome(
             }
         }
         if (showAllServices) {
-            CampusEntrances()
+            CampusEntrances(s.campusNetwork)
         }
     }
 
@@ -427,13 +442,7 @@ private fun CampusModePill(
 ) {
     val scope = rememberCoroutineScope()
     val busy = s.loading || s.syncing
-    val label = when {
-        s.syncing -> "同步中"
-        s.loading -> "读取中"
-        s.sample -> "示例数据 ›"
-        s.mode == "cached" -> s.syncedAt?.let { "离线 · " + AcademicClock.ago(it) } ?: "未连接"
-        else -> s.syncedAt?.let { AcademicClock.ago(it) + "更新" } ?: "已更新"
-    }
+    val label = academicCalmModeLabel(s)
     NButton(
         label = label,
         onClick = {
@@ -812,20 +821,32 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
     val hasSamples = charging.any { !it.live && it.unavailable == null }
     val context = LocalContext.current
 
-    CampusSection("宿舍水电", "需校园网", icon = "bolt") {
+    val utilitySectionNote = when {
+        s.campusNetwork.isCampusDirect -> "校内可用"
+        s.campusNetwork.isOffCampusDirect -> "校外需 WebVPN"
+        s.campusNetwork.isCaptivePortal -> "待认证"
+        else -> "需校园网"
+    }
+    CampusSection("宿舍水电", utilitySectionNote, icon = "bolt") {
         NCard {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 NIconBadge("bolt")
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     NText("查电费、看读数、自助缴费", 16, bold = true)
-                    NText("校园网直连，校外先登录 WebVPN", 12, muted = true, maxLines = 1, softWrap = false)
+                    CampusIntranetHintLabel(s.campusNetwork)
                 }
             }
             NText("学校的水电系统只在校园网内开放。在宿舍或教学区连上校园 Wi-Fi 可直接打开；在校外，先登录 WebVPN，再从 WebVPN 门户进入。", 14, muted = true)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, primary = true, haptic = NativeButtonHaptic.Navigation)
-                NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
-                NButton("WebVPN", { nativeOpenLink(context, campusWebVpn) }, haptic = NativeButtonHaptic.Navigation)
+                if (s.campusNetwork.isOffCampusDirect) {
+                    NButton("经 WebVPN 访问", { nativeOpenLink(context, NativeStore.WEBVPN_URL) }, primary = true, haptic = NativeButtonHaptic.Navigation)
+                    NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, haptic = NativeButtonHaptic.Navigation)
+                    NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
+                } else {
+                    NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, primary = true, haptic = NativeButtonHaptic.Navigation)
+                    NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
+                    NButton("WebVPN", { nativeOpenLink(context, NativeStore.WEBVPN_URL) }, haptic = NativeButtonHaptic.Navigation)
+                }
             }
             NText("两个页面都是学校的 HTTP 地址，登录时注意确认地址栏。助手只帮你打开入口，不读取账单，也不会代你付款。", 12, muted = true)
         }
@@ -1069,7 +1090,7 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
         CampusFootnote("线路来自学校 2023 年来访交通指引（仅供参考）。助手不提供实时到站：唯一找到的实时数据源不允许第三方转用。")
     }
 
-    CampusSection("常用入口", icon = "grid") { CampusEntrances() }
+    CampusSection("常用入口", icon = "grid") { CampusEntrances(s.campusNetwork) }
 }
 
 @Composable
@@ -1304,13 +1325,45 @@ private fun campusNumber(value: Double): String = if (value % 1 == 0.0) value.to
 private data class CampusEntrance(val name: String, val hint: String, val url: String, val group: String, val insecure: Boolean = false, val campusOnly: Boolean = false)
 
 @Composable
-private fun CampusEntrances() {
+private fun CampusEntrances(network: CampusNetworkSnapshot) {
     val context = LocalContext.current
     val c = LocalNativeColors.current
+    val tones = currentNativeSemanticTones()
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         listOf("学习", "缴费", "办事", "生活").forEach { group ->
-            NText(group, 13, bold = true, muted = true, maxLines = 1, softWrap = false)
-            campusEntrances.filter { it.group == group }.chunked(2).forEach { pair ->
+            val groupEntries = campusEntrances.filter { it.group == group }
+            val hasCampusOnly = groupEntries.any { it.campusOnly }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                NText(group, 13, bold = true, muted = true, maxLines = 1, softWrap = false)
+                if (hasCampusOnly) {
+                    CampusIntranetHintLabel(network)
+                }
+            }
+            if (hasCampusOnly && network.isOffCampusDirect) {
+                val handoffShape = RoundedRectangle(16.dp)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .nativeGlassCard(16, tint = tones.soft, elevated = false)
+                        .border(0.75.dp, c.brand.copy(alpha = 0.22f), handoffShape)
+                        .nativeCardAction(
+                            onClick = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                            haptic = NativeButtonHaptic.Navigation,
+                            shape = handoffShape,
+                        )
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    NIconBadge("campus", tint = c.brand, sizeDp = 32, iconDp = 16)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        NText("浏览器打开学校 WebVPN", 14, bold = true, maxLines = 1, softWrap = false)
+                        NText("校外访问宿舍水电与 hpao 缴费平台请先登录 WebVPN", 12, muted = true, maxLines = 2)
+                    }
+                    NativeIcon("external", c.brand, size = 15.dp)
+                }
+            }
+            groupEntries.chunked(2).forEach { pair ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     pair.forEach { entry ->
                         val shape = RoundedRectangle(18.dp)
@@ -1340,7 +1393,15 @@ private fun CampusEntrances() {
                             NText(entry.hint, 12, muted = true, maxLines = 2)
                             if (entry.campusOnly || entry.insecure) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    if (entry.campusOnly) NTag("校内", c.muted)
+                                    if (entry.campusOnly) {
+                                        val (tagText, tagTone) = when {
+                                            network.isCampusDirect -> "校内可用" to tones.leaf
+                                            network.isOffCampusDirect -> "需 WebVPN" to tones.amber
+                                            network.isCaptivePortal -> "待认证" to tones.amber
+                                            else -> "校内" to c.muted
+                                        }
+                                        NTag(tagText, tagTone)
+                                    }
                                     if (entry.insecure) NTag("HTTP", c.muted)
                                 }
                             }
@@ -1739,8 +1800,6 @@ private fun campusPhaseColor(kind: String, tones: NativeSemanticTones): Color = 
     else -> LocalNativeColors.current.brand
 }
 
-private const val campusWebVpn = "https://webvpn.stu.edu.cn/"
-
 internal val campusDevices = listOf(
     CampusDevice("4GR00008492", "思源书院左一", "思源书院", 20, true),
     CampusDevice("4GR00008485", "思源书院左二", "思源书院", 20, true),
@@ -1766,7 +1825,7 @@ private val campusEntrances = listOf(
     CampusEntrance("宿舍水电", "电费读数、历史账单、自助缴费", "http://power.stu.edu.cn/", "缴费", true, true),
     CampusEntrance("水电缴费平台", "hpao 缴费入口", "http://192.168.48.49:8080/hpao/main", "缴费", true, true),
     CampusEntrance("一卡通", "余额与流水", "http://smartcard.stu.edu.cn/homeLogin.action", "缴费", true, false),
-    CampusEntrance("WebVPN", "校外访问校内系统", "https://webvpn.stu.edu.cn/", "缴费", false, false),
+    CampusEntrance("WebVPN", "校外访问校内系统", NativeStore.WEBVPN_URL, "缴费", false, false),
     CampusEntrance("一网通办", "事项目录与办理", "https://service.stu.edu.cn/fe/", "办事", false, false),
     CampusEntrance("综合报修", "两校区设施、网络故障", "https://r.stu.edu.cn/", "办事", false, false),
     CampusEntrance("宿舍报修", "桑浦山学生社区", "https://repair.stu.edu.cn/", "办事", false, false),

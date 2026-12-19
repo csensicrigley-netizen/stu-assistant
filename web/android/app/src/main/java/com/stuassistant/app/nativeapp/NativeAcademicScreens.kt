@@ -434,18 +434,16 @@ private fun AcademicMilestones(items: List<AcademicMilestone>) {
 private fun AcademicMode(store: NativeStore, s: NativeState, onConnect: () -> Unit) {
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
-    val label = when {
-        s.syncing -> "同步中…"
-        s.loading -> "读取中…"
-        s.sample -> "示例数据 ›"
-        s.mode == "cached" -> s.syncedAt?.let { "离线 · ${AcademicClock.ago(it)}" } ?: "未连接"
-        else -> s.syncedAt?.let { "${AcademicClock.ago(it)}更新" } ?: "已更新"
+    val label = academicCalmModeLabel(s)
+    LaunchedEffect(s.syncing, s.campusNetwork.checkedAtMs) {
+        if (s.syncing) error = null
     }
     Column(horizontalAlignment = Alignment.End) {
         NButton(
             label,
             {
                 if (s.sample) onConnect() else scope.launch {
+                    error = null
                     try { store.refresh("sync") } catch (e: Exception) { error = academicError(e) }
                 }
             },
@@ -583,17 +581,40 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
             )
         }
 
+        if (!waiting && !s.sample && reconnect.isEmpty()) {
+            CampusCalmCachedStrip(
+                snapshot = s.campusNetwork,
+                lastSuccessMs = campusLastSuccessMs(s),
+                onOpenSettings = { onNavigate("me") },
+            )
+        }
+
         if (waiting) NCard {
             val busy = s.syncing || s.loading
-            NTag(if (busy) "正在本机直连读取" else "尚未连接课表")
+            val calmNetNote = campusCalmCachedHint(s.campusNetwork, campusLastSuccessMs(s))
+            NTag(
+                when {
+                    busy -> "正在本机直连读取"
+                    calmNetNote != null -> campusEnvironmentLabel(s.campusNetwork)
+                    else -> "尚未连接课表"
+                },
+            )
             NText(
-                if (busy) "正在直连学校系统读取课表…" else if (s.error != null) "这次同步没有完成" else "还没有课表数据",
+                when {
+                    busy -> "正在直连学校系统读取课表…"
+                    calmNetNote != null -> "当前暂未同步到新课表"
+                    s.error != null -> "这次同步没有完成"
+                    else -> "还没有课表数据"
+                },
                 18,
                 bold = true,
             )
             NText(
-                if (busy) "读完后这里会显示你现在该去的教室，全程仅保存在本机。"
-                else "选择任一来源即可在本机离线看课表，校园账号与课表均仅保存在本机。",
+                when {
+                    busy -> "读完后这里会显示你现在该去的教室，全程仅保存在本机。"
+                    calmNetNote != null -> calmNetNote
+                    else -> "选择任一来源即可在本机离线看课表，校园账号与课表均仅保存在本机。"
+                },
                 14,
                 muted = true,
             )
