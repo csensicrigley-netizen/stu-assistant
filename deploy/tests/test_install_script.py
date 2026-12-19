@@ -33,6 +33,8 @@ def _find_working_bash() -> str | None:
                 [candidate, "-c", "printf ok"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
                 check=False,
             )
@@ -59,6 +61,7 @@ class InstallScriptTest(unittest.TestCase):
         text = raw.decode("utf-8")
         self.assertTrue(text.startswith("#!/usr/bin/env bash\n"))
         self.assertIn('mountpoint -q "$dst"', text)
+        self.assertIn("rsync -rltc --delete --omit-dir-times", text)
         self.assertNotIn('chown -R root:root "$APP"\n', text)
 
         wheel_match = re.search(r'^WHEEL="([^"]+)"$', text, flags=re.MULTILINE)

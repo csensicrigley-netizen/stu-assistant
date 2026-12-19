@@ -41,7 +41,7 @@ swap_dir() {
     mode="$(stat -c '%a' "$dst")"
     mode_dec=$((8#$mode))
     if command -v rsync >/dev/null 2>&1; then
-      rsync -rlt --delete --omit-dir-times --exclude='/lost+found' "$src/" "$dst/"
+      rsync -rltc --delete --omit-dir-times --exclude='/lost+found' "$src/" "$dst/"
     else
       find "$dst" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec rm -rf -- {} +
       find "$src" -mindepth 1 -maxdepth 1 ! -name 'lost+found' -exec cp -a -t "$dst" -- {} +
