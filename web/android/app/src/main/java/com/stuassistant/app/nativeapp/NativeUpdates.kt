@@ -87,7 +87,6 @@ private enum class UpdateActionBucket {
     CHECK,
     AVAILABLE,
     BUSY_DOWNLOAD,
-    PERMISSION,
     READY,
     ERROR_WITH_RELEASE,
     ERROR_NO_RELEASE,
@@ -96,7 +95,6 @@ private enum class UpdateActionBucket {
 private enum class PromptActionBucket {
     AVAILABLE,
     BUSY_DOWNLOAD,
-    PERMISSION,
     READY,
     ERROR,
 }
@@ -360,7 +358,6 @@ private fun updateStatusBadge(state: AppUpdateState): Pair<String, Int>? = when 
     AppUpdatePhase.AVAILABLE -> state.release?.let { "新版 ${it.versionName}" to 2 }
     AppUpdatePhase.DOWNLOADING -> "下载中" to 2
     AppUpdatePhase.VERIFYING -> "校验中" to 2
-    AppUpdatePhase.NEED_INSTALL_PERMISSION -> "待授权" to 3
     AppUpdatePhase.READY_TO_INSTALL -> "待安装" to 1
     AppUpdatePhase.ERROR -> "未完成" to 4
     AppUpdatePhase.IDLE -> null
@@ -394,25 +391,30 @@ private fun updateSectionSubtitle(state: AppUpdateState): String {
         }
         AppUpdatePhase.DOWNLOADING -> "正在从官方同源 HTTPS 通道下载安装包…"
         AppUpdatePhase.VERIFYING -> "正在校验安装包签名与完整性…"
-        AppUpdatePhase.NEED_INSTALL_PERMISSION -> "安装包已校验通过，开启「安装未知应用」权限后返回将自动继续安装。"
-        AppUpdatePhase.READY_TO_INSTALL -> "安装包已校验就绪，点击即可唤起系统安装器完成升级。"
+        AppUpdatePhase.READY_TO_INSTALL -> state.errorMessage ?: "安装包已校验就绪，点击即可唤起系统安装器完成升级。"
         AppUpdatePhase.ERROR -> state.errorMessage ?: "更新未能完成，可重试或改用浏览器下载。"
         AppUpdatePhase.IDLE -> "支持应用内检测与一键下载安装。"
     }
 }
 
-private fun triggerManualInstall(context: Context, updater: NativeAppUpdater) {
-    val file = updater.requestInstallNow()
-    if (file != null) {
+internal fun launchInstallOrPermission(context: Context, updater: NativeAppUpdater, file: File) {
+    if (updater.canRequestPackageInstalls()) {
         if (!launchApkInstaller(context, file)) {
             updater.reportInstallerLaunchFailed()
         }
-    } else if (updater.state.value.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION) {
-        updater.markWaitingForInstallPermission()
+    } else {
+        updater.markAwaitingInstallPermission()
         if (!openUnknownSourcesSettings(context)) {
-            updater.reportInstallerLaunchFailed()
+            if (!launchApkInstaller(context, file)) {
+                updater.reportInstallerLaunchFailed()
+            }
         }
     }
+}
+
+private fun triggerManualInstall(context: Context, updater: NativeAppUpdater) {
+    val file = updater.requestInstallNow() ?: return
+    launchInstallOrPermission(context, updater, file)
 }
 
 @Composable
@@ -464,7 +466,6 @@ fun NativeUpdateSection(store: NativeStore) {
         AppUpdatePhase.AVAILABLE -> if (rel != null) UpdateActionBucket.AVAILABLE else UpdateActionBucket.CHECK
         AppUpdatePhase.DOWNLOADING,
         AppUpdatePhase.VERIFYING -> UpdateActionBucket.BUSY_DOWNLOAD
-        AppUpdatePhase.NEED_INSTALL_PERMISSION -> UpdateActionBucket.PERMISSION
         AppUpdatePhase.READY_TO_INSTALL -> UpdateActionBucket.READY
         AppUpdatePhase.ERROR -> if (rel != null) UpdateActionBucket.ERROR_WITH_RELEASE else UpdateActionBucket.ERROR_NO_RELEASE
     }
@@ -645,42 +646,6 @@ fun NativeUpdateSection(store: NativeStore) {
                         )
                     }
 
-                    UpdateActionBucket.PERMISSION -> {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            NButton(
-                                label = "去开启「安装未知应用」并继续安装",
-                                onClick = {
-                                    updater.markWaitingForInstallPermission()
-                                    if (!openUnknownSourcesSettings(context)) {
-                                        updater.reportInstallerLaunchFailed()
-                                    }
-                                },
-                                primary = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                haptic = NativeButtonHaptic.Navigation,
-                            )
-                            if (activeRel != null) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    NButton(
-                                        label = "已开启，安装",
-                                        onClick = { triggerManualInstall(context, updater) },
-                                        modifier = Modifier.weight(1f),
-                                        haptic = NativeButtonHaptic.Submit,
-                                    )
-                                    NButton(
-                                        label = "浏览器下载",
-                                        onClick = { nativeOpenLink(context, activeRel.downloadUrl) },
-                                        modifier = Modifier.weight(1f),
-                                        haptic = NativeButtonHaptic.Navigation,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     UpdateActionBucket.READY -> {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             NButton(
@@ -805,9 +770,7 @@ fun NativeUpdatePrompt(
             handledInstallSignal = u.installSignal
             val apkPath = u.verifiedApkPath
             if (!apkPath.isNullOrBlank()) {
-                if (!launchApkInstaller(context, File(apkPath))) {
-                    updater.reportInstallerLaunchFailed()
-                }
+                launchInstallOrPermission(context, updater, File(apkPath))
             }
         }
     }
@@ -845,7 +808,6 @@ fun NativeUpdatePrompt(
         val promptTitle = when (u.phase) {
             AppUpdatePhase.DOWNLOADING -> "正在下载 v${active.versionName}"
             AppUpdatePhase.VERIFYING -> "正在校验 v${active.versionName} 安装包"
-            AppUpdatePhase.NEED_INSTALL_PERMISSION -> "需要开启应用内安装权限"
             AppUpdatePhase.READY_TO_INSTALL -> "v${active.versionName} 安装包已就绪"
             AppUpdatePhase.ERROR -> "v${active.versionName} 更新未完成"
             else -> "新版本 ${active.versionName} 可以更新${if (active.mandatory) "（必须更新）" else ""}"
@@ -853,13 +815,9 @@ fun NativeUpdatePrompt(
 
         val liveBodySnapshot: PromptBodySnapshot? = when {
             showPromptProgress -> null
-            u.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION -> PromptBodySnapshot(
-                isError = false,
-                lines = listOf("开启「安装未知应用」权限后返回，将自动继续安装。"),
-            )
             u.phase == AppUpdatePhase.READY_TO_INSTALL -> PromptBodySnapshot(
-                isError = false,
-                lines = listOf("安装包已通过本机校验，点击即可安装。"),
+                isError = u.errorMessage != null,
+                lines = listOf(u.errorMessage ?: "安装包已通过本机校验，点击即可安装。"),
             )
             u.phase == AppUpdatePhase.ERROR -> PromptBodySnapshot(
                 isError = true,
@@ -883,7 +841,6 @@ fun NativeUpdatePrompt(
         val promptActionBucket = when (u.phase) {
             AppUpdatePhase.DOWNLOADING,
             AppUpdatePhase.VERIFYING -> PromptActionBucket.BUSY_DOWNLOAD
-            AppUpdatePhase.NEED_INSTALL_PERMISSION -> PromptActionBucket.PERMISSION
             AppUpdatePhase.READY_TO_INSTALL -> PromptActionBucket.READY
             AppUpdatePhase.ERROR -> PromptActionBucket.ERROR
             else -> PromptActionBucket.AVAILABLE
@@ -1020,29 +977,6 @@ fun NativeUpdatePrompt(
                                             enabled = !verifying,
                                             modifier = Modifier.fillMaxWidth(),
                                             haptic = NativeButtonHaptic.Utility,
-                                        )
-                                    }
-
-                                    PromptActionBucket.PERMISSION -> {
-                                        if (!active.mandatory) {
-                                            NButton(
-                                                label = "稍后",
-                                                onClick = { updater.dismissPrompt() },
-                                                modifier = Modifier.weight(1f),
-                                                haptic = NativeButtonHaptic.Utility,
-                                            )
-                                        }
-                                        NButton(
-                                            label = "去开启权限",
-                                            onClick = {
-                                                updater.markWaitingForInstallPermission()
-                                                if (!openUnknownSourcesSettings(context)) {
-                                                    updater.reportInstallerLaunchFailed()
-                                                }
-                                            },
-                                            primary = true,
-                                            modifier = Modifier.weight(1f),
-                                            haptic = NativeButtonHaptic.Navigation,
                                         )
                                     }
 

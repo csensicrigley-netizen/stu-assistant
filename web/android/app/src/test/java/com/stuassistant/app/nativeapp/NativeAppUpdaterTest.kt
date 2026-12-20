@@ -68,11 +68,15 @@ class NativeAppUpdaterTest {
         versionCode: Long = 70L,
         canInstall: AtomicBoolean = AtomicBoolean(true),
         verifyResult: AtomicReference<ApkVerificationResult> = AtomicReference(ApkVerificationResult.Valid),
+        usableSpace: AtomicLong = AtomicLong(2L * 1024L * 1024L * 1024L),
+        pendingInstall: AtomicReference<Pair<Long, Long>?> = AtomicReference(null),
     ): FakeUpdatePlatform = FakeUpdatePlatform(
         dir = File(tempDir, "updates"),
         version = versionName to versionCode,
         canInstallFlag = canInstall,
         verifyRef = verifyResult,
+        usableSpaceRef = usableSpace,
+        pendingInstallRef = pendingInstall,
     )
 
     private fun sampleMetaJson(
@@ -307,7 +311,7 @@ class NativeAppUpdaterTest {
     }
 
     @Test
-    fun permissionRoundTripResumesInstallAutomaticallyOnForeground() = runBlocking {
+    fun permissionRoundTripHandlesGrantDenyAndAndroid11ColdStartRecovery() = runBlocking {
         val apkBytes = syntheticApkBytes(2048)
         val baseUrl = startHttpServer { http ->
             http.createContext("/download/stu-assistant.apk") { ex ->
@@ -317,6 +321,7 @@ class NativeAppUpdaterTest {
             }
         }
         val canInstall = AtomicBoolean(false)
+        val nowMs = AtomicLong(1_700_000_000_000L)
         val platform = fakePlatform(canInstall = canInstall)
         val updater = NativeAppUpdater(
             platform = platform,
@@ -326,33 +331,99 @@ class NativeAppUpdaterTest {
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
             minManualCheckMs = 0L,
+            clockMs = { nowMs.get() },
         )
         try {
             updater.checkForUpdate(manual = true)
             awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
             updater.startDownloadAndInstall()
-            val needPerm = awaitPhase(updater, { it.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION })
-            assertEquals(AppUpdatePhase.NEED_INSTALL_PERMISSION, needPerm.phase)
-            assertEquals(0L, needPerm.installSignal)
+            // Direct system handoff: transitions straight to READY_TO_INSTALL + installSignal=1 even when !canInstall.
+            val ready = awaitPhase(updater, { it.phase == AppUpdatePhase.READY_TO_INSTALL })
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, ready.phase)
+            assertEquals(1L, ready.installSignal)
+            assertFalse(ready.showBrowserFallback)
 
-            // User grants "Install unknown apps" in system settings and returns to foreground.
-            canInstall.set(true)
-            val file = updater.onForegroundResumed()
-            assertNotNull(file)
+            // UI launches Unknown Sources settings and records awaiting state.
+            updater.markAwaitingInstallPermission()
+            assertEquals(75L to nowMs.get(), platform.readPendingInstall())
+
+            // Case 1: User presses Back without enabling permission -> NEVER auto-loop, show browser fallback link.
+            val deniedFile = updater.onForegroundResumed()
+            assertNull(deniedFile)
             assertEquals(AppUpdatePhase.READY_TO_INSTALL, updater.state.value.phase)
             assertEquals(1L, updater.state.value.installSignal)
+            assertTrue(updater.state.value.showBrowserFallback)
+            assertNull(platform.readPendingInstall())
+
+            // Case 2: User taps install again, enables permission, returns -> auto-install triggers cleanly.
+            updater.markAwaitingInstallPermission()
+            canInstall.set(true)
+            val grantedFile = updater.onForegroundResumed()
+            assertNotNull(grantedFile)
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, updater.state.value.phase)
+            assertEquals(2L, updater.state.value.installSignal)
+            assertFalse(updater.state.value.showBrowserFallback)
+            assertNull(platform.readPendingInstall())
         } finally {
             updater.close()
+        }
+
+        // Case 3: Android 11 killUid cold-start recovery from persisted pending install within 5-min TTL.
+        platform.writePendingInstall(75L, nowMs.get() - 30_000L)
+        canInstall.set(true)
+        val coldUpdater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+            clockMs = { nowMs.get() },
+        )
+        try {
+            coldUpdater.onForegroundResumed()
+            val recovered = awaitPhase(coldUpdater, { it.phase == AppUpdatePhase.READY_TO_INSTALL && it.installSignal == 1L })
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, recovered.phase)
+            assertEquals(1L, recovered.installSignal)
+            assertNotNull(recovered.verifiedApkPath)
+            assertFalse(recovered.showBrowserFallback)
+            assertNull(platform.readPendingInstall())
+        } finally {
+            coldUpdater.close()
+        }
+
+        // Case 4: Expired persisted pending install (>5 min) must NOT auto-trigger.
+        platform.writePendingInstall(75L, nowMs.get() - UPDATE_PENDING_INSTALL_TTL_MS - 1_000L)
+        val expiredUpdater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+            clockMs = { nowMs.get() },
+        )
+        try {
+            expiredUpdater.onForegroundResumed()
+            delay(80)
+            assertEquals(AppUpdatePhase.IDLE, expiredUpdater.state.value.phase)
+            assertEquals(0L, expiredUpdater.state.value.installSignal)
+            assertNull(platform.readPendingInstall())
+        } finally {
+            expiredUpdater.close()
         }
     }
 
     @Test
-    fun cancelDuringStreamDeletesPartFileAndReturnsToAvailable() = runBlocking {
+    fun cancelDuringStreamDeletesPartAndMetaFilesAndReturnsToAvailable() = runBlocking {
         val started = CountDownLatch(1)
         val releaseServer = CountDownLatch(1)
         val baseUrl = startHttpServer { http ->
             http.createContext("/download/stu-assistant.apk") { ex ->
                 ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                ex.responseHeaders.add("ETag", "\"v75-cancel\"")
                 ex.sendResponseHeaders(200, 64_000L)
                 runCatching {
                     ex.responseBody.use { out ->
@@ -379,15 +450,389 @@ class NativeAppUpdaterTest {
             awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
             updater.startDownloadAndInstall()
             assertTrue("Download stream should start", started.await(3, TimeUnit.SECONDS))
+            val partFile = File(platform.updatesDir(), "stu-assistant-v75.apk.part")
+            val partMetaFile = File(platform.updatesDir(), "stu-assistant-v75.apk.part.meta")
+            val metaWaitDeadline = System.currentTimeMillis() + 2_000L
+            while (!partMetaFile.isFile && System.currentTimeMillis() < metaWaitDeadline) {
+                delay(10)
+            }
+            assertTrue("Expected .part.meta sidecar to exist during stream", partMetaFile.isFile)
 
             updater.cancelDownload()
             val afterCancel = awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
             assertEquals(AppUpdatePhase.AVAILABLE, afterCancel.phase)
-            assertFalse(File(platform.updatesDir(), "stu-assistant-v75.apk.part").exists())
+            assertEquals(0L, afterCancel.downloadedBytes)
+            assertEquals(0L, afterCancel.bytesPerSecond)
+            assertFalse("Cancelled .part must be deleted", partFile.exists())
+            assertFalse("Cancelled .part.meta must be deleted", partMetaFile.exists())
         } finally {
             releaseServer.countDown()
             updater.close()
         }
+    }
+
+    @Test
+    fun midStreamDropPreservesPartAndResumesVia206WithFullFileSha256() = runBlocking {
+        val apkBytes = syntheticApkBytes(8192)
+        val validSha = sha256Hex(apkBytes)
+        val splitOffset = 3072
+        val etag = "\"v75-resume-etag\""
+        val requestCount = AtomicInteger(0)
+        val seenRange = AtomicReference<String?>(null)
+        val seenIfRange = AtomicReference<String?>(null)
+        val seenAcceptEncoding = AtomicReference<String?>(null)
+        val baseUrl = startHttpServer { http ->
+            http.createContext("/download/stu-assistant.apk") { ex ->
+                val attempt = requestCount.incrementAndGet()
+                seenAcceptEncoding.set(ex.requestHeaders.getFirst("Accept-Encoding"))
+                if (attempt == 1) {
+                    ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                    ex.responseHeaders.add("ETag", etag)
+                    ex.sendResponseHeaders(200, apkBytes.size.toLong())
+                    runCatching {
+                        ex.responseBody.write(apkBytes, 0, splitOffset)
+                        ex.responseBody.flush()
+                    }
+                    // Simulate abrupt connection drop mid-stream.
+                    ex.close()
+                } else {
+                    seenRange.set(ex.requestHeaders.getFirst("Range"))
+                    seenIfRange.set(ex.requestHeaders.getFirst("If-Range"))
+                    val tailLen = apkBytes.size - splitOffset
+                    ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                    ex.responseHeaders.add("ETag", etag)
+                    ex.responseHeaders.add(
+                        "Content-Range",
+                        "bytes $splitOffset-${apkBytes.size - 1}/${apkBytes.size}",
+                    )
+                    ex.sendResponseHeaders(206, tailLen.toLong())
+                    ex.responseBody.use { it.write(apkBytes, splitOffset, tailLen) }
+                }
+            }
+        }
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson(sha256 = validSha, size = apkBytes.size.toLong()) },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.checkForUpdate(manual = true)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
+            updater.startDownloadAndInstall()
+            val err = awaitPhase(updater, { it.phase == AppUpdatePhase.ERROR })
+            assertEquals(AppUpdatePhase.ERROR, err.phase)
+            assertEquals(splitOffset.toLong(), err.downloadedBytes)
+            assertEquals(0L, err.bytesPerSecond)
+            assertTrue(err.showBrowserFallback)
+
+            val partFile = File(platform.updatesDir(), "stu-assistant-v75.apk.part")
+            val partMetaFile = File(platform.updatesDir(), "stu-assistant-v75.apk.part.meta")
+            assertTrue("Partial file should be kept for same-session resume", partFile.isFile)
+            assertEquals(splitOffset.toLong(), partFile.length())
+            assertTrue("Sidecar meta should be kept for same-session resume", partMetaFile.isFile)
+
+            // Retry must send Range + If-Range + Accept-Encoding: identity and pass full-file SHA-256.
+            updater.startDownloadAndInstall()
+            val ready = awaitPhase(updater, { it.phase == AppUpdatePhase.READY_TO_INSTALL })
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, ready.phase)
+            assertEquals(1L, ready.installSignal)
+            assertEquals("bytes=$splitOffset-", seenRange.get())
+            assertEquals(etag, seenIfRange.get())
+            assertEquals("identity", seenAcceptEncoding.get())
+            assertFalse(".part must be cleaned up after completion", partFile.exists())
+            assertFalse(".part.meta must be cleaned up after completion", partMetaFile.exists())
+            val finalFile = File(ready.verifiedApkPath!!)
+            assertTrue(finalFile.isFile)
+            assertEquals(validSha, computeFileSha256Hex(finalFile))
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun etagChanged200And416FallbackRestartCleanlyFromByteZero() = runBlocking {
+        // Sub-case A: If-Range ETag changed -> server returns 200 OK with new artifact.
+        val oldBytes = syntheticApkBytes(4096)
+        val newBytes = syntheticApkBytes(4096).also { it[200] = (it[200].toInt() xor 0x5A).toByte() }
+        val newSha = sha256Hex(newBytes)
+        val attemptA = AtomicInteger(0)
+        val attemptB = AtomicInteger(0)
+        val sawFreshWithoutRangeAfter416 = AtomicBoolean(false)
+        val baseUrl = startHttpServer { http ->
+            http.createContext("/download/etag-change.apk") { ex ->
+                if (attemptA.incrementAndGet() == 1) {
+                    ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                    ex.responseHeaders.add("ETag", "\"old-etag\"")
+                    ex.sendResponseHeaders(200, oldBytes.size.toLong())
+                    runCatching {
+                        ex.responseBody.write(oldBytes, 0, 1024)
+                        ex.responseBody.flush()
+                    }
+                    ex.close()
+                } else {
+                    // Server ignores Range due to If-Range ETag mismatch and returns fresh 200 OK.
+                    ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                    ex.responseHeaders.add("ETag", "\"new-etag\"")
+                    ex.sendResponseHeaders(200, newBytes.size.toLong())
+                    ex.responseBody.use { it.write(newBytes) }
+                }
+            }
+            http.createContext("/download/range-416.apk") { ex ->
+                when (attemptB.incrementAndGet()) {
+                    1 -> {
+                        ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                        ex.responseHeaders.add("ETag", "\"etag-416\"")
+                        ex.sendResponseHeaders(200, newBytes.size.toLong())
+                        runCatching {
+                            ex.responseBody.write(newBytes, 0, 1024)
+                            ex.responseBody.flush()
+                        }
+                        ex.close()
+                    }
+                    2 -> {
+                        // Reject Range with 416 -> updater must automatically retry once without Range.
+                        ex.sendResponseHeaders(416, -1)
+                        ex.close()
+                    }
+                    else -> {
+                        if (ex.requestHeaders.getFirst("Range") == null) {
+                            sawFreshWithoutRangeAfter416.set(true)
+                        }
+                        ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                        ex.responseHeaders.add("ETag", "\"etag-416-fresh\"")
+                        ex.sendResponseHeaders(200, newBytes.size.toLong())
+                        ex.responseBody.use { it.write(newBytes) }
+                    }
+                }
+            }
+        }
+
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            val relA = parseAppUpdateRelease(
+                baseUrl,
+                sampleMetaJson(
+                    versionCode = 75L,
+                    apk = "/download/etag-change.apk",
+                    sha256 = newSha,
+                    size = newBytes.size.toLong(),
+                ).getJSONObject("update"),
+                allowLoopbackHttp = true,
+            )!!
+            updater.startDownloadAndInstall(relA)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.ERROR })
+            updater.startDownloadAndInstall(relA)
+            val readyA = awaitPhase(updater, { it.phase == AppUpdatePhase.READY_TO_INSTALL })
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, readyA.phase)
+            assertEquals(newSha, computeFileSha256Hex(File(readyA.verifiedApkPath!!)))
+
+            val relB = parseAppUpdateRelease(
+                baseUrl,
+                sampleMetaJson(
+                    versionCode = 76L,
+                    apk = "/download/range-416.apk",
+                    sha256 = newSha,
+                    size = newBytes.size.toLong(),
+                ).getJSONObject("update"),
+                allowLoopbackHttp = true,
+            )!!
+            updater.startDownloadAndInstall(relB)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.ERROR })
+            updater.startDownloadAndInstall(relB)
+            val readyB = awaitPhase(updater, { it.phase == AppUpdatePhase.READY_TO_INSTALL && it.release?.versionCode == 76L })
+            assertEquals(AppUpdatePhase.READY_TO_INSTALL, readyB.phase)
+            assertTrue("416 fallback must retry cleanly without Range header", sawFreshWithoutRangeAfter416.get())
+            assertEquals(newSha, computeFileSha256Hex(File(readyB.verifiedApkPath!!)))
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun coldStartCleanupSweepsOrphansPostUpgradeAndThreeDayTtlWhileKeepingFreshNewerApk() = runBlocking {
+        val nowMs = 1_750_000_000_000L
+        val platform = fakePlatform(versionCode = 70L)
+        val dir = platform.updatesDir().apply { mkdirs() }
+        val apkBytes = syntheticApkBytes(1024)
+
+        val orphanPart = File(dir, "stu-assistant-v75.apk.part").apply { writeBytes(apkBytes) }
+        val orphanMeta = File(dir, "stu-assistant-v75.apk.part.meta").apply { writeText("{}") }
+        val postUpgradeSame = File(dir, "stu-assistant-v70.apk").apply { writeBytes(apkBytes) }
+        val olderApk = File(dir, "stu-assistant-v69.apk").apply { writeBytes(apkBytes) }
+        val unknownFile = File(dir, "random-garbage.tmp").apply { writeText("junk") }
+        val expiredNewerApk = File(dir, "stu-assistant-v74.apk").apply {
+            writeBytes(apkBytes)
+            setLastModified(nowMs - UPDATE_STALE_APK_TTL_MS - 60_000L)
+        }
+        val freshNewerApk = File(dir, "stu-assistant-v75.apk").apply {
+            writeBytes(apkBytes)
+            setLastModified(nowMs - UPDATE_STALE_APK_TTL_MS + 60_000L)
+        }
+
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson(outdated = false) },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
+            clockMs = { nowMs },
+        )
+        try {
+            updater.awaitStartupCleanup()
+            assertFalse("Orphan .part must be deleted on cold start", orphanPart.exists())
+            assertFalse("Orphan .part.meta must be deleted on cold start", orphanMeta.exists())
+            assertFalse("Post-upgrade APK (== currentVersionCode) must be deleted", postUpgradeSame.exists())
+            assertFalse("Older APK (< currentVersionCode) must be deleted", olderApk.exists())
+            assertFalse("Unknown cache file must be deleted", unknownFile.exists())
+            assertFalse("Un-installed APK older than 3 days must be deleted", expiredNewerApk.exists())
+            assertTrue("Fresh newer APK (< 3 days) must be preserved", freshNewerApk.isFile)
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun lowDiskSpaceGuardsAndResumedMaxBytesAbortCleanlyWithoutPartialLeaks() = runBlocking {
+        val hits = AtomicInteger(0)
+        val serverBytes = syntheticApkBytes(4096)
+        val baseUrl = startHttpServer { http ->
+            http.createContext("/download/post-header-big.apk") { ex ->
+                hits.incrementAndGet()
+                ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                // Declare 50 MB (> 70 MB free - 32 MB margin).
+                ex.sendResponseHeaders(200, 50L * 1024L * 1024L)
+                ex.close()
+            }
+            http.createContext("/download/resume-overflow.apk") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                ex.responseHeaders.add("ETag", "\"overflow-etag\"")
+                // Claim valid 206 total=2048 chunked, then stream more bytes than maxApkBytes (2048).
+                ex.responseHeaders.add("Content-Range", "bytes 1200-2047/2048")
+                ex.sendResponseHeaders(206, 0L)
+                runCatching {
+                    ex.responseBody.use { out ->
+                        out.write(serverBytes, 0, 1500)
+                    }
+                }
+            }
+        }
+
+        // Sub-case A: Pre-flight low disk space blocks HTTP request completely.
+        val lowSpace = AtomicLong(16L * 1024L * 1024L) // 16 MB < 32 MB margin
+        val platformA = fakePlatform(usableSpace = lowSpace)
+        val updaterA = NativeAppUpdater(
+            platform = platformA,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            val relA = parseAppUpdateRelease(
+                baseUrl,
+                sampleMetaJson(apk = "/download/post-header-big.apk", size = 18L * 1024L * 1024L).getJSONObject("update"),
+                allowLoopbackHttp = true,
+            )!!
+            updaterA.startDownloadAndInstall(relA)
+            val errA = awaitPhase(updaterA, { it.phase == AppUpdatePhase.ERROR })
+            assertTrue(errA.errorMessage.orEmpty().contains("存储空间不足"))
+            assertEquals("Pre-flight low space must not open HTTP", 0, hits.get())
+            assertTrue(platformA.updatesDir().listFiles().orEmpty().isEmpty())
+        } finally {
+            updaterA.close()
+        }
+
+        // Sub-case B: Unknown size passes 64 MB pre-flight, then post-header 50 MB + 32 MB > 70 MB aborts cleanly.
+        val mediumSpace = AtomicLong(70L * 1024L * 1024L)
+        val platformB = fakePlatform(usableSpace = mediumSpace)
+        val updaterB = NativeAppUpdater(
+            platform = platformB,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            val relB = parseAppUpdateRelease(
+                baseUrl,
+                sampleMetaJson(apk = "/download/post-header-big.apk", size = null).getJSONObject("update"),
+                allowLoopbackHttp = true,
+            )!!
+            updaterB.startDownloadAndInstall(relB)
+            val errB = awaitPhase(updaterB, { it.phase == AppUpdatePhase.ERROR })
+            assertTrue(errB.errorMessage.orEmpty().contains("存储空间不足"))
+            assertEquals(1, hits.get())
+            assertTrue("Post-header abort must leave zero partial files", platformB.updatesDir().listFiles().orEmpty().isEmpty())
+        } finally {
+            updaterB.close()
+        }
+
+        // Sub-case C: Resumed 206 enforces resumeOffset + segment <= maxApkBytes without writing overflow.
+        val platformC = fakePlatform()
+        val updaterC = NativeAppUpdater(
+            platform = platformC,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            maxApkBytesForTests = 2048L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updaterC.awaitStartupCleanup()
+            val dirC = platformC.updatesDir().apply { mkdirs() }
+            val relC = parseAppUpdateRelease(
+                baseUrl,
+                sampleMetaJson(versionCode = 77L, apk = "/download/resume-overflow.apk", size = null).getJSONObject("update"),
+                allowLoopbackHttp = true,
+            )!!
+            File(dirC, "stu-assistant-v77.apk.part").writeBytes(serverBytes.copyOfRange(0, 1200))
+            File(dirC, "stu-assistant-v77.apk.part.meta").writeText(
+                JSONObject()
+                    .put("versionCode", 77L)
+                    .put("url", relC.downloadUrl)
+                    .put("etag", "\"overflow-etag\"")
+                    .put("totalBytes", 2048L)
+                    .toString(),
+            )
+            updaterC.startDownloadAndInstall(relC)
+            val errC = awaitPhase(updaterC, { it.phase == AppUpdatePhase.ERROR })
+            assertEquals(AppUpdatePhase.ERROR, errC.phase)
+            assertFalse(File(dirC, "stu-assistant-v77.apk.part").exists())
+            assertFalse(File(dirC, "stu-assistant-v77.apk.part.meta").exists())
+        } finally {
+            updaterC.close()
+        }
+    }
+
+    @Test
+    fun formatUpdateTransferMetaFormatsTabularBytesAndThroughput() {
+        val total = 19_293_798L // 18.4 MB
+        val bytes48 = 9_261_024L // 8.8 MB
+        val speed = (3.2 * 1024 * 1024).toLong()
+        assertEquals("8.8 / 18.4 MB · 3.2 MB/s", formatUpdateTransferMeta(bytes48, total, speed))
+        assertEquals("8.8 / 18.4 MB", formatUpdateTransferMeta(bytes48, total, 0L))
+        assertEquals("已下载 8.8 MB · 512 KB/s", formatUpdateTransferMeta(bytes48, -1L, 512L * 1024L))
+        assertEquals("正在连接…", formatUpdateTransferMeta(0L, -1L, 0L))
     }
 
     @Test
@@ -538,6 +983,8 @@ class NativeAppUpdaterTest {
         private val version: Pair<String, Long>,
         private val canInstallFlag: AtomicBoolean,
         private val verifyRef: AtomicReference<ApkVerificationResult>,
+        private val usableSpaceRef: AtomicLong,
+        private val pendingInstallRef: AtomicReference<Pair<Long, Long>?>,
     ) : AppUpdatePlatform {
         private val skipped = AtomicLong(0L)
 
@@ -553,5 +1000,13 @@ class NativeAppUpdaterTest {
             release: AppUpdateRelease,
             currentVersionCode: Long,
         ): ApkVerificationResult = verifyRef.get()
+        override fun usableSpaceBytes(dir: File): Long = usableSpaceRef.get()
+        override fun readPendingInstall(): Pair<Long, Long>? = pendingInstallRef.get()
+        override fun writePendingInstall(versionCode: Long, requestedAtMs: Long) {
+            pendingInstallRef.set(versionCode to requestedAtMs)
+        }
+        override fun clearPendingInstall() {
+            pendingInstallRef.set(null)
+        }
     }
 }

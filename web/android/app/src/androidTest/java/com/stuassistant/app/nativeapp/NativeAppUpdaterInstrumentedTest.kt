@@ -264,25 +264,15 @@ class NativeAppUpdaterInstrumentedTest {
             )
             driveAndCapture(
                 state = AppUpdateState(
-                    phase = AppUpdatePhase.NEED_INSTALL_PERMISSION,
-                    release = sampleRelease,
-                    downloadedBytes = sampleTotalBytes,
-                    totalBytes = sampleTotalBytes,
-                    promptVisible = false,
-                ),
-                expectedText = "去开启「安装未知应用」并继续安装",
-                screenshotName = "06_about_need_permission.png",
-            )
-            driveAndCapture(
-                state = AppUpdateState(
                     phase = AppUpdatePhase.READY_TO_INSTALL,
                     release = sampleRelease,
                     downloadedBytes = sampleTotalBytes,
                     totalBytes = sampleTotalBytes,
+                    showBrowserFallback = true,
                     promptVisible = false,
                 ),
                 expectedText = "立即安装 1.3.0",
-                screenshotName = "07_about_ready_to_install.png",
+                screenshotName = "06_about_ready_fallback.png",
             )
         } finally {
             scenario.close()

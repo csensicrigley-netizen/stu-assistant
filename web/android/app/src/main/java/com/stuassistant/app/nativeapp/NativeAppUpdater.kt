@@ -1,10 +1,13 @@
 package com.stuassistant.app.nativeapp
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.StatFs
+import android.os.storage.StorageManager
 import android.provider.Settings
 import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Immutable
@@ -19,11 +22,13 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -33,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -41,15 +47,26 @@ import org.json.JSONObject
 
 private const val UPDATE_PREFS_NAME = "native-updates"
 private const val UPDATE_SKIP_KEY = "skip"
+private const val UPDATE_PENDING_INSTALL_CODE_KEY = "pending_install_code"
+private const val UPDATE_PENDING_INSTALL_AT_KEY = "pending_install_at"
+internal const val UPDATE_PENDING_INSTALL_TTL_MS = 5L * 60L * 1000L
+internal const val UPDATE_STALE_APK_TTL_MS = 3L * 24L * 60L * 60L * 1000L
 private const val UPDATE_CACHE_DIR = "updates"
 private const val UPDATE_MIME_APK = "application/vnd.android.package-archive"
 private const val UPDATE_MAX_REDIRECTS = 3
 private const val UPDATE_PROGRESS_THROTTLE_MS = 80L
+private const val UPDATE_THROUGHPUT_WARMUP_MS = 150L
+private const val UPDATE_THROUGHPUT_WINDOW_MS = 250L
 private const val UPDATE_MIN_MANUAL_CHECK_MS = 220L
 private const val UPDATE_IO_BUFFER_BYTES = 32 * 1024
 internal const val UPDATE_DEFAULT_MIN_APK_BYTES = 64L * 1024L
 internal const val UPDATE_MAX_APK_BYTES = 256L * 1024L * 1024L
+internal const val UPDATE_MIN_FREE_MARGIN_BYTES = 32L * 1024L * 1024L
+internal const val UPDATE_UNKNOWN_SIZE_MIN_FREE_BYTES = 64L * 1024L * 1024L
 private val UPDATE_SHA256_REGEX = Regex("^[0-9a-f]{64}$")
+private val UPDATE_CONTENT_RANGE_REGEX = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$")
+private val UPDATE_APK_NAME_REGEX = Regex("^stu-assistant-v(\\d+)\\.apk$")
+private val UPDATE_PART_NAME_REGEX = Regex("^stu-assistant-v(\\d+)\\.apk\\.part(?:\\.meta)?$")
 
 @Immutable
 data class AppUpdateRelease(
@@ -70,7 +87,6 @@ enum class AppUpdatePhase {
     AVAILABLE,
     DOWNLOADING,
     VERIFYING,
-    NEED_INSTALL_PERMISSION,
     READY_TO_INSTALL,
     ERROR,
 }
@@ -81,12 +97,14 @@ data class AppUpdateState(
     val release: AppUpdateRelease? = null,
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = -1L,
+    val bytesPerSecond: Long = 0L,
     val verifiedApkPath: String? = null,
     val errorMessage: String? = null,
     val manualCheckCompleted: Boolean = false,
     val checking: Boolean = false,
     val promptVisible: Boolean = false,
     val installSignal: Long = 0L,
+    val showBrowserFallback: Boolean = false,
 ) {
     val progressFraction: Float?
         get() = if (totalBytes > 0L) {
@@ -120,6 +138,10 @@ internal interface AppUpdatePlatform {
     fun clearSkippedVersionCode()
     fun canRequestPackageInstalls(): Boolean
     fun verifyArchive(apkFile: File, release: AppUpdateRelease, currentVersionCode: Long): ApkVerificationResult
+    fun usableSpaceBytes(dir: File): Long
+    fun readPendingInstall(): Pair<Long, Long>? = null
+    fun writePendingInstall(versionCode: Long, requestedAtMs: Long) {}
+    fun clearPendingInstall() {}
 }
 
 internal fun normalizeSha256Hex(raw: String?): String? {
@@ -226,29 +248,30 @@ internal fun verifyDownloadedApkFile(
     computedSha256: String? = null,
     expectedContentLength: Long = -1L,
     minApkBytes: Long = UPDATE_DEFAULT_MIN_APK_BYTES,
+    maxApkBytes: Long = UPDATE_MAX_APK_BYTES,
 ): ApkVerificationResult {
-    if (!file.isFile) return ApkVerificationResult.Invalid("安装包文件丢失，请重新下载")
+    if (!file.isFile) return ApkVerificationResult.Invalid("安装包丢失，请重试")
     val length = file.length()
     if (length < minApkBytes) {
-        return ApkVerificationResult.Invalid("下载到的文件过小或已损坏，请重试或改用浏览器下载")
+        return ApkVerificationResult.Invalid("安装包损坏，请重试")
     }
-    if (length > UPDATE_MAX_APK_BYTES) {
-        return ApkVerificationResult.Invalid("安装包体积异常，已停止安装")
+    if (length > maxApkBytes) {
+        return ApkVerificationResult.Invalid("安装包体积异常")
     }
     if (expectedContentLength > 0L && length != expectedContentLength) {
-        return ApkVerificationResult.Invalid("安装包下载不完整，请重试")
+        return ApkVerificationResult.Invalid("安装包下载不完整")
     }
     if (release.expectedSizeBytes != null && length != release.expectedSizeBytes) {
-        return ApkVerificationResult.Invalid("安装包大小与版本登记不一致，请重试或改用浏览器下载")
+        return ApkVerificationResult.Invalid("安装包大小不匹配")
     }
     if (!isZipApkHeader(file)) {
-        return ApkVerificationResult.Invalid("服务器返回的内容不是有效的 Android 安装包")
+        return ApkVerificationResult.Invalid("服务器返回无效安装包")
     }
     val expectedSha = release.sha256
     if (expectedSha != null) {
         val actualSha = computedSha256?.lowercase(Locale.ROOT) ?: computeFileSha256Hex(file)
         if (actualSha != expectedSha) {
-            return ApkVerificationResult.Invalid("安装包 SHA-256 校验未通过，已自动删除损坏文件")
+            return ApkVerificationResult.Invalid("安装包校验失败，请重试")
         }
     }
     return ApkVerificationResult.Valid
@@ -262,8 +285,28 @@ internal fun formatUpdateByteProgress(downloadedBytes: Long, totalBytes: Long): 
     } else if (downloadedBytes > 0L) {
         "已下载 ${mb(downloadedBytes)}"
     } else {
-        "正在连接下载…"
+        "正在连接…"
     }
+}
+
+internal fun formatUpdateTransferMeta(
+    downloadedBytes: Long,
+    totalBytes: Long,
+    bytesPerSecond: Long = 0L,
+): String {
+    fun mbNum(bytes: Long): String = String.format(Locale.US, "%.1f", bytes.coerceAtLeast(0L) / (1024.0 * 1024.0))
+    val base = when {
+        totalBytes > 0L -> "${mbNum(downloadedBytes.coerceAtMost(totalBytes))} / ${mbNum(totalBytes)} MB"
+        downloadedBytes > 0L -> "已下载 ${mbNum(downloadedBytes)} MB"
+        else -> "正在连接…"
+    }
+    if (bytesPerSecond <= 0L || downloadedBytes <= 0L) return base
+    val speed = if (bytesPerSecond >= 1024L * 1024L) {
+        String.format(Locale.US, "%.1f MB/s", bytesPerSecond / (1024.0 * 1024.0))
+    } else {
+        String.format(Locale.US, "%.0f KB/s", (bytesPerSecond / 1024.0).coerceAtLeast(1.0))
+    }
+    return "$base · $speed"
 }
 
 internal fun buildApkInstallIntent(context: Context, apkFile: File): Intent {
@@ -290,7 +333,10 @@ internal fun openUnknownSourcesSettings(context: Context): Boolean {
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             "package:${context.packageName}".toUri(),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        if (context !is Activity) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         context.startActivity(intent)
         true
     }.getOrDefault(false)
@@ -353,6 +399,38 @@ internal class AndroidAppUpdatePlatform(
     override fun canRequestPackageInstalls(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.O || app.packageManager.canRequestPackageInstalls()
 
+    override fun usableSpaceBytes(dir: File): Long {
+        val target = if (dir.exists()) dir else (dir.parentFile ?: app.cacheDir)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val allocatable = runCatching {
+                val sm = app.getSystemService(StorageManager::class.java)
+                sm?.getAllocatableBytes(sm.getUuidForPath(target))
+            }.getOrNull()
+            if (allocatable != null && allocatable >= 0L) return allocatable
+        }
+        return runCatching { StatFs(target.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
+    }
+
+    override fun readPendingInstall(): Pair<Long, Long>? {
+        val code = prefs.getLong(UPDATE_PENDING_INSTALL_CODE_KEY, 0L)
+        val at = prefs.getLong(UPDATE_PENDING_INSTALL_AT_KEY, 0L)
+        return if (code > 0L && at > 0L) code to at else null
+    }
+
+    override fun writePendingInstall(versionCode: Long, requestedAtMs: Long) {
+        prefs.edit {
+            putLong(UPDATE_PENDING_INSTALL_CODE_KEY, versionCode)
+            putLong(UPDATE_PENDING_INSTALL_AT_KEY, requestedAtMs)
+        }
+    }
+
+    override fun clearPendingInstall() {
+        prefs.edit {
+            remove(UPDATE_PENDING_INSTALL_CODE_KEY)
+            remove(UPDATE_PENDING_INSTALL_AT_KEY)
+        }
+    }
+
     override fun verifyArchive(
         apkFile: File,
         release: AppUpdateRelease,
@@ -365,13 +443,11 @@ internal class AndroidAppUpdatePlatform(
             PackageManager.GET_SIGNATURES
         }
         val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            ?: return ApkVerificationResult.Invalid("无法解析安装包，可能文件不完整")
+            ?: return ApkVerificationResult.Invalid("无法解析安装包")
         val installedPackage = app.packageName
         val archivePackage = archiveInfo.packageName.orEmpty()
         if (archivePackage != installedPackage) {
-            return ApkVerificationResult.Invalid(
-                "安装包标识（$archivePackage）与当前版本（$installedPackage）不同，请改用浏览器下载安装",
-            )
+            return ApkVerificationResult.Invalid("安装包标识不匹配")
         }
         val archiveVersionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             archiveInfo.longVersionCode
@@ -379,24 +455,84 @@ internal class AndroidAppUpdatePlatform(
             archiveInfo.versionCode.toLong()
         }
         if (archiveVersionCode <= currentVersionCode) {
-            return ApkVerificationResult.Invalid("下载到的安装包版本不高于当前版本，请稍后重试")
+            return ApkVerificationResult.Invalid("安装包版本不高于当前版本")
         }
         val installedInfo = runCatching { pm.getPackageInfo(installedPackage, flags) }.getOrNull()
         val installedSigners = packageSignerSha256Set(installedInfo)
         val archiveSigners = packageSignerSha256Set(archiveInfo)
         if (installedSigners.isEmpty() || archiveSigners.isEmpty() || archiveSigners.none { it in installedSigners }) {
-            return ApkVerificationResult.Invalid("安装包签名与当前应用不一致，已拒绝安装")
+            return ApkVerificationResult.Invalid("安装包签名不一致")
         }
         return ApkVerificationResult.Valid
     }
 }
 
+private class TerminalDownloadException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+private data class PartMeta(
+    val versionCode: Long,
+    val url: String,
+    val etag: String?,
+    val lastModified: String?,
+    val totalBytes: Long,
+    val expectedSha256: String?,
+) {
+    fun strongValidator(): String? {
+        val cleanEtag = etag?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("W/", ignoreCase = true) }
+        if (cleanEtag != null) return cleanEtag
+        return lastModified?.trim()?.takeIf { it.isNotEmpty() }
+    }
+}
+
+private data class DownloadOutcome(
+    val expectedContentLength: Long,
+    val computedSha256: String?,
+)
+
+private fun readPartMeta(file: File): PartMeta? {
+    if (!file.isFile) return null
+    return runCatching {
+        val json = JSONObject(file.readText(Charsets.UTF_8))
+        val versionCode = json.optLong("versionCode", -1L)
+        val url = json.optString("url").trim()
+        if (versionCode <= 0L || url.isBlank()) return null
+        PartMeta(
+            versionCode = versionCode,
+            url = url,
+            etag = json.optString("etag").trim().takeIf { it.isNotEmpty() },
+            lastModified = json.optString("lastModified").trim().takeIf { it.isNotEmpty() },
+            totalBytes = json.optLong("totalBytes", -1L),
+            expectedSha256 = normalizeSha256Hex(json.optString("expectedSha256", "")),
+        )
+    }.getOrNull()
+}
+
+private fun writePartMeta(file: File, meta: PartMeta) {
+    runCatching {
+        val json = JSONObject()
+            .put("versionCode", meta.versionCode)
+            .put("url", meta.url)
+            .put("totalBytes", meta.totalBytes)
+        if (!meta.etag.isNullOrBlank()) json.put("etag", meta.etag)
+        if (!meta.lastModified.isNullOrBlank()) json.put("lastModified", meta.lastModified)
+        if (!meta.expectedSha256.isNullOrBlank()) json.put("expectedSha256", meta.expectedSha256)
+        file.writeText(json.toString(), Charsets.UTF_8)
+    }
+}
+
+private fun deletePartFiles(partFile: File, partMetaFile: File) {
+    runCatching { partFile.delete() }
+    runCatching { partMetaFile.delete() }
+}
+
 /**
  * Store-owned in-app APK updater:
  * - Anonymous HTTPS-only download from the configured same-origin public server (zero cookies / credentials).
+ * - Resumes same-session interrupted downloads safely via HTTP Range + If-Range + .part.meta sidecar.
  * - Survives tab/page navigation until completed, cancelled, or store closed.
- * - Verifies ZIP magic, Content-Length, optional SHA-256, packageName, versionCode, and signing certificate.
- * - Reuses verified cached APK across permission round-trips and cleans stale APKs automatically.
+ * - Verifies ZIP magic, Content-Length, full-file SHA-256, packageName, versionCode, and signing certificate.
+ * - Reuses verified cached APK across permission round-trips (including Android 11 killUid recovery)
+ *   and cleans orphan/post-upgrade/3-day-expired cache files automatically.
  */
 class NativeAppUpdater internal constructor(
     private val platform: AppUpdatePlatform,
@@ -405,8 +541,10 @@ class NativeAppUpdater internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val allowLoopbackHttpForTests: Boolean = false,
     private val minApkBytesForTests: Long = UPDATE_DEFAULT_MIN_APK_BYTES,
+    private val maxApkBytesForTests: Long = UPDATE_MAX_APK_BYTES,
     private val minManualCheckMs: Long = UPDATE_MIN_MANUAL_CHECK_MS,
     private val httpClientFactory: () -> OkHttpClient = ::defaultUpdaterHttpClient,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     constructor(
         context: Context,
@@ -421,18 +559,24 @@ class NativeAppUpdater internal constructor(
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val httpClient: OkHttpClient by lazy(httpClientFactory)
     private val stateLock = Any()
+    private val activeCall = AtomicReference<Call?>(null)
     private var downloadJob: Job? = null
     private var checkJob: Job? = null
-    private var autoInstallAfterPermission = false
+    private var awaitingInstallPermission = false
     private var closed = false
     private val _state = MutableStateFlow(AppUpdateState())
     val state: StateFlow<AppUpdateState> = _state.asStateFlow()
 
-    init {
-        scope.launch { cleanupStaleCaches() }
-    }
+    private val startupCleanupJob: Job = scope.launch { cleanupStaleCaches() }
 
     fun currentVersion(): Pair<String, Long> = platform.currentVersion()
+
+    fun canRequestPackageInstalls(): Boolean = platform.canRequestPackageInstalls()
+
+    @VisibleForTesting
+    internal suspend fun awaitStartupCleanup() {
+        startupCleanupJob.join()
+    }
 
     @VisibleForTesting
     internal fun setStateForTesting(next: AppUpdateState) {
@@ -455,8 +599,7 @@ class NativeAppUpdater internal constructor(
             if (manual) {
                 val keepCurrentLayout = cur.release != null &&
                     (cur.phase == AppUpdatePhase.AVAILABLE ||
-                        cur.phase == AppUpdatePhase.READY_TO_INSTALL ||
-                        cur.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION)
+                        cur.phase == AppUpdatePhase.READY_TO_INSTALL)
                 _state.value = cur.copy(
                     phase = if (keepCurrentLayout) cur.phase else AppUpdatePhase.CHECKING,
                     checking = true,
@@ -481,9 +624,10 @@ class NativeAppUpdater internal constructor(
                         updateState {
                             it.copy(
                                 phase = AppUpdatePhase.ERROR,
-                                errorMessage = "未配置更新服务器地址",
+                                errorMessage = "未配置更新服务器",
                                 manualCheckCompleted = true,
                                 checking = false,
+                                bytesPerSecond = 0L,
                             )
                         }
                     }
@@ -502,9 +646,10 @@ class NativeAppUpdater internal constructor(
                         updateState {
                             it.copy(
                                 phase = AppUpdatePhase.ERROR,
-                                errorMessage = "检查更新失败，请检查网络后重试",
+                                errorMessage = "检查更新失败",
                                 manualCheckCompleted = true,
                                 checking = false,
+                                bytesPerSecond = 0L,
                             )
                         }
                     }
@@ -528,11 +673,13 @@ class NativeAppUpdater internal constructor(
                             release = null,
                             downloadedBytes = 0L,
                             totalBytes = -1L,
+                            bytesPerSecond = 0L,
                             verifiedApkPath = null,
                             errorMessage = null,
                             manualCheckCompleted = manual || it.manualCheckCompleted,
                             checking = false,
                             promptVisible = false,
+                            showBrowserFallback = false,
                         )
                     }
                     return@launch
@@ -546,21 +693,18 @@ class NativeAppUpdater internal constructor(
                     if (curState.phase == AppUpdatePhase.DOWNLOADING || curState.phase == AppUpdatePhase.VERIFYING) {
                         curState.copy(checking = false)
                     } else {
-                        val keepPermission = keepReady && curState.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION
                         curState.copy(
-                            phase = when {
-                                keepPermission -> AppUpdatePhase.NEED_INSTALL_PERMISSION
-                                keepReady -> AppUpdatePhase.READY_TO_INSTALL
-                                else -> AppUpdatePhase.AVAILABLE
-                            },
+                            phase = if (keepReady) AppUpdatePhase.READY_TO_INSTALL else AppUpdatePhase.AVAILABLE,
                             release = release,
                             downloadedBytes = if (keepReady) cachedApk.length() else 0L,
                             totalBytes = if (keepReady) cachedApk.length() else (release.expectedSizeBytes ?: -1L),
+                            bytesPerSecond = 0L,
                             verifiedApkPath = if (keepReady) cachedApk.absolutePath else null,
                             errorMessage = null,
                             manualCheckCompleted = manual || curState.manualCheckCompleted,
                             checking = false,
                             promptVisible = if (manual) curState.promptVisible else showPrompt,
+                            showBrowserFallback = if (keepReady) curState.showBrowserFallback else false,
                         )
                     }
                 }
@@ -589,14 +733,22 @@ class NativeAppUpdater internal constructor(
                 _state.value = _state.value.copy(
                     phase = AppUpdatePhase.ERROR,
                     release = release,
+                    bytesPerSecond = 0L,
                     checking = false,
-                    errorMessage = "下载地址不在安全 HTTPS 同源范围内，已阻止应用内下载",
+                    errorMessage = "下载地址不受信任，已拦截",
+                    showBrowserFallback = true,
                 )
                 return
             }
             val (_, currentCode) = platform.currentVersion()
             val finalFile = cachedApkFile(release.versionCode)
             downloadJob = scope.launch {
+                startupCleanupJob.join()
+
+                val dir = platform.updatesDir()
+                val partFile = File(dir, "stu-assistant-v${release.versionCode}.apk.part")
+                val partMetaFile = File(dir, "stu-assistant-v${release.versionCode}.apk.part.meta")
+
                 // Reuse already-downloaded APK for this exact version if it passes full verification.
                 if (finalFile.isFile) {
                     updateState {
@@ -605,12 +757,21 @@ class NativeAppUpdater internal constructor(
                             release = release,
                             downloadedBytes = finalFile.length(),
                             totalBytes = finalFile.length(),
+                            bytesPerSecond = 0L,
                             checking = false,
                             errorMessage = null,
+                            showBrowserFallback = false,
                         )
                     }
-                    val reused = verifyCompleteApk(finalFile, release, currentCode, computedSha256 = null, expectedContentLength = -1L)
+                    val reused = verifyCompleteApk(
+                        file = finalFile,
+                        release = release,
+                        currentCode = currentCode,
+                        computedSha256 = null,
+                        expectedContentLength = -1L,
+                    )
                     if (reused is ApkVerificationResult.Valid) {
+                        deletePartFiles(partFile, partMetaFile)
                         transitionAfterVerified(release, finalFile)
                         return@launch
                     } else {
@@ -618,63 +779,142 @@ class NativeAppUpdater internal constructor(
                     }
                 }
 
+                if (!dir.exists() && !dir.mkdirs()) {
+                    failDownload(release, "无法创建缓存目录")
+                    return@launch
+                }
+
+                cleanupOtherPartFiles(keepVersionCode = release.versionCode)
+
+                var resumeOffset = 0L
+                var resumeMeta: PartMeta? = null
+                val existingMeta = readPartMeta(partMetaFile)
+                val existingLen = if (partFile.isFile) partFile.length() else 0L
+                val metaMatches = existingMeta != null &&
+                    existingMeta.versionCode == release.versionCode &&
+                    existingMeta.url == validatedUrl.toString() &&
+                    (release.expectedSizeBytes == null || existingMeta.totalBytes <= 0L || existingMeta.totalBytes == release.expectedSizeBytes) &&
+                    (release.sha256 == null || existingMeta.expectedSha256 == null || existingMeta.expectedSha256 == release.sha256)
+
+                if (metaMatches && existingMeta.totalBytes > 0L && existingLen == existingMeta.totalBytes) {
+                    updateState {
+                        it.copy(
+                            phase = AppUpdatePhase.VERIFYING,
+                            release = release,
+                            downloadedBytes = existingLen,
+                            totalBytes = existingMeta.totalBytes,
+                            bytesPerSecond = 0L,
+                            checking = false,
+                            errorMessage = null,
+                            showBrowserFallback = false,
+                        )
+                    }
+                    val basicCheck = verifyDownloadedApkFile(
+                        file = partFile,
+                        release = release,
+                        computedSha256 = null,
+                        expectedContentLength = existingMeta.totalBytes,
+                        minApkBytes = minApkBytesForTests,
+                        maxApkBytes = maxApkBytesForTests,
+                    )
+                    if (basicCheck is ApkVerificationResult.Valid) {
+                        if (finalFile.exists()) runCatching { finalFile.delete() }
+                        if (partFile.renameTo(finalFile)) {
+                            runCatching { partMetaFile.delete() }
+                            val archiveCheck = platform.verifyArchive(finalFile, release, currentCode)
+                            if (archiveCheck is ApkVerificationResult.Valid) {
+                                cleanupOtherCachedApks(keepVersionCode = release.versionCode)
+                                transitionAfterVerified(release, finalFile)
+                                return@launch
+                            }
+                            runCatching { finalFile.delete() }
+                        }
+                    }
+                    deletePartFiles(partFile, partMetaFile)
+                } else if (
+                    metaMatches &&
+                    existingLen in 1L until maxApkBytesForTests &&
+                    (existingMeta.totalBytes <= 0L || existingLen < existingMeta.totalBytes) &&
+                    existingMeta.strongValidator() != null
+                ) {
+                    resumeOffset = existingLen
+                    resumeMeta = existingMeta
+                } else {
+                    deletePartFiles(partFile, partMetaFile)
+                }
+
+                // Pre-flight disk space check before opening HTTP connection.
+                val knownExpectedTotal = release.expectedSizeBytes
+                    ?: resumeMeta?.totalBytes?.takeIf { it > 0L }
+                val requiredPreFlight = if (knownExpectedTotal != null) {
+                    (knownExpectedTotal - resumeOffset).coerceAtLeast(0L) + UPDATE_MIN_FREE_MARGIN_BYTES
+                } else {
+                    UPDATE_UNKNOWN_SIZE_MIN_FREE_BYTES
+                }
+                if (platform.usableSpaceBytes(dir) < requiredPreFlight) {
+                    deletePartFiles(partFile, partMetaFile)
+                    failDownload(release, "存储空间不足，请清理后重试")
+                    return@launch
+                }
+
                 updateState {
                     it.copy(
                         phase = AppUpdatePhase.DOWNLOADING,
                         release = release,
-                        downloadedBytes = 0L,
-                        totalBytes = release.expectedSizeBytes ?: -1L,
+                        downloadedBytes = resumeOffset,
+                        totalBytes = knownExpectedTotal ?: -1L,
+                        bytesPerSecond = 0L,
                         verifiedApkPath = null,
                         checking = false,
                         errorMessage = null,
+                        showBrowserFallback = false,
                     )
                 }
 
-                val dir = platform.updatesDir()
-                if (!dir.exists() && !dir.mkdirs()) {
-                    failDownload(release, "无法创建更新缓存目录，请检查手机存储空间")
-                    return@launch
-                }
-                val partFile = File(dir, "stu-assistant-v${release.versionCode}.apk.part")
-                runCatching { partFile.delete() }
-
                 try {
                     val serverUrl = server.trimEnd('/').toHttpUrlOrNull()
-                        ?: throw IOException("更新服务器地址无效")
-                    val (contentLength, sha256Hex) = downloadWithSameOriginRedirects(
+                        ?: throw TerminalDownloadException("更新服务器地址无效")
+                    val outcome = downloadWithSameOriginRedirects(
                         serverUrl = serverUrl,
                         initialUrl = validatedUrl,
                         partFile = partFile,
+                        partMetaFile = partMetaFile,
+                        updatesDir = dir,
                         release = release,
+                        initialResumeOffset = resumeOffset,
+                        initialResumeMeta = resumeMeta,
                     )
 
                     updateState {
                         it.copy(
                             phase = AppUpdatePhase.VERIFYING,
                             downloadedBytes = partFile.length(),
-                            totalBytes = if (contentLength > 0L) contentLength else partFile.length(),
+                            totalBytes = if (outcome.expectedContentLength > 0L) outcome.expectedContentLength else partFile.length(),
+                            bytesPerSecond = 0L,
                         )
                     }
 
                     val basicCheck = verifyDownloadedApkFile(
                         file = partFile,
                         release = release,
-                        computedSha256 = sha256Hex,
-                        expectedContentLength = contentLength,
+                        computedSha256 = outcome.computedSha256,
+                        expectedContentLength = outcome.expectedContentLength,
                         minApkBytes = minApkBytesForTests,
+                        maxApkBytes = maxApkBytesForTests,
                     )
                     if (basicCheck is ApkVerificationResult.Invalid) {
-                        runCatching { partFile.delete() }
+                        deletePartFiles(partFile, partMetaFile)
                         failDownload(release, basicCheck.userMessage)
                         return@launch
                     }
 
                     if (finalFile.exists()) runCatching { finalFile.delete() }
                     if (!partFile.renameTo(finalFile)) {
-                        runCatching { partFile.delete() }
-                        failDownload(release, "保存安装包失败，请重试")
+                        deletePartFiles(partFile, partMetaFile)
+                        failDownload(release, "保存安装包失败")
                         return@launch
                     }
+                    runCatching { partMetaFile.delete() }
 
                     val archiveCheck = platform.verifyArchive(finalFile, release, currentCode)
                     if (archiveCheck is ApkVerificationResult.Invalid) {
@@ -686,14 +926,18 @@ class NativeAppUpdater internal constructor(
                     cleanupOtherCachedApks(keepVersionCode = release.versionCode)
                     transitionAfterVerified(release, finalFile)
                 } catch (e: CancellationException) {
-                    runCatching { partFile.delete() }
+                    withContext(NonCancellable + ioDispatcher) {
+                        deletePartFiles(partFile, partMetaFile)
+                    }
                     updateState { cur ->
                         if (cur.phase == AppUpdatePhase.DOWNLOADING || cur.phase == AppUpdatePhase.VERIFYING) {
                             cur.copy(
                                 phase = AppUpdatePhase.AVAILABLE,
                                 downloadedBytes = 0L,
                                 totalBytes = release.expectedSizeBytes ?: -1L,
+                                bytesPerSecond = 0L,
                                 errorMessage = null,
+                                showBrowserFallback = false,
                             )
                         } else {
                             cur
@@ -701,49 +945,179 @@ class NativeAppUpdater internal constructor(
                     }
                     throw e
                 } catch (e: Exception) {
-                    runCatching { partFile.delete() }
-                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "下载失败，请检查网络后重试"
-                    failDownload(release, msg)
+                    if (coroutineContext[Job]?.isCancelled == true) {
+                        withContext(NonCancellable + ioDispatcher) {
+                            deletePartFiles(partFile, partMetaFile)
+                        }
+                        updateState { cur ->
+                            if (cur.phase == AppUpdatePhase.DOWNLOADING || cur.phase == AppUpdatePhase.VERIFYING) {
+                                cur.copy(
+                                    phase = AppUpdatePhase.AVAILABLE,
+                                    downloadedBytes = 0L,
+                                    totalBytes = release.expectedSizeBytes ?: -1L,
+                                    bytesPerSecond = 0L,
+                                    errorMessage = null,
+                                    showBrowserFallback = false,
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                        coroutineContext.ensureActive()
+                    }
+                    val preservedBytes = if (e is TerminalDownloadException) {
+                        deletePartFiles(partFile, partMetaFile)
+                        0L
+                    } else {
+                        val partialLen = if (partFile.isFile) partFile.length() else 0L
+                        val canResumeLater = partialLen in 1L until maxApkBytesForTests &&
+                            readPartMeta(partMetaFile)?.strongValidator() != null
+                        if (canResumeLater) {
+                            partialLen
+                        } else {
+                            deletePartFiles(partFile, partMetaFile)
+                            0L
+                        }
+                    }
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: "下载失败"
+                    failDownload(release, msg, preservePartialBytes = preservedBytes)
                 }
             }
         }
     }
 
     fun cancelDownload() {
+        val jobToCancel: Job?
         synchronized(stateLock) {
-            downloadJob?.cancel()
+            jobToCancel = downloadJob
             downloadJob = null
+        }
+        jobToCancel?.cancel()
+        activeCall.getAndSet(null)?.let(::cancelCallOffMain)
+    }
+
+    fun markAwaitingInstallPermission(versionCode: Long? = null) {
+        val targetCode = versionCode ?: _state.value.release?.versionCode ?: 0L
+        synchronized(stateLock) {
+            awaitingInstallPermission = true
+        }
+        if (targetCode > 0L) {
+            platform.writePendingInstall(targetCode, clockMs())
         }
     }
 
     /** Called when Activity resumes (e.g., returning from "Install unknown apps" settings). */
     fun onForegroundResumed(): File? {
+        val wasAwaitingInMemory = synchronized(stateLock) {
+            val flag = awaitingInstallPermission
+            awaitingInstallPermission = false
+            flag
+        }
+        val persisted = platform.readPendingInstall()
+        if (persisted != null) {
+            platform.clearPendingInstall()
+        }
+        if (!wasAwaitingInMemory && persisted == null) {
+            return null
+        }
+
         val cur = _state.value
-        val path = cur.verifiedApkPath ?: return null
-        val file = File(path)
-        if (!file.isFile) return null
-        if (cur.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION && platform.canRequestPackageInstalls()) {
-            val shouldTrigger = synchronized(stateLock) {
-                val trigger = autoInstallAfterPermission
-                autoInstallAfterPermission = false
-                trigger
+        val curFile = cur.verifiedApkPath?.let(::File)?.takeIf { it.isFile }
+        val granted = platform.canRequestPackageInstalls()
+
+        if (wasAwaitingInMemory) {
+            if (granted && curFile != null) {
+                updateState {
+                    it.copy(
+                        phase = AppUpdatePhase.READY_TO_INSTALL,
+                        bytesPerSecond = 0L,
+                        errorMessage = null,
+                        showBrowserFallback = false,
+                        installSignal = it.installSignal + 1L,
+                    )
+                }
+                return curFile
             }
+            if (!granted) {
+                updateState {
+                    it.copy(
+                        phase = if (curFile != null) AppUpdatePhase.READY_TO_INSTALL else it.phase,
+                        bytesPerSecond = 0L,
+                        errorMessage = null,
+                        showBrowserFallback = true,
+                    )
+                }
+            }
+            return null
+        }
+
+        // Cold-start recovery after Android 11 killUid when user toggled Unknown Sources in Settings.
+        val (pendingCode, requestedAtMs) = persisted ?: return null
+        val ageMs = clockMs() - requestedAtMs
+        if (ageMs < 0L || ageMs > UPDATE_PENDING_INSTALL_TTL_MS) {
+            return null
+        }
+        if (!granted) {
+            if (curFile != null) {
+                updateState { it.copy(showBrowserFallback = true) }
+            }
+            return null
+        }
+        if (curFile != null && cur.release?.versionCode == pendingCode) {
             updateState {
                 it.copy(
                     phase = AppUpdatePhase.READY_TO_INSTALL,
+                    bytesPerSecond = 0L,
                     errorMessage = null,
-                    installSignal = if (shouldTrigger) it.installSignal + 1L else it.installSignal,
+                    showBrowserFallback = false,
+                    installSignal = it.installSignal + 1L,
                 )
             }
-            return if (shouldTrigger) file else null
+            return curFile
+        }
+        val (_, currentCode) = platform.currentVersion()
+        if (pendingCode <= currentCode) return null
+        val cachedFile = cachedApkFile(pendingCode)
+        if (!cachedFile.isFile) return null
+        scope.launch {
+            startupCleanupJob.join()
+            if (!cachedFile.isFile || !isZipApkHeader(cachedFile)) {
+                runCatching { cachedFile.delete() }
+                return@launch
+            }
+            val currentRelease = _state.value.release
+            val verifyRelease = currentRelease?.takeIf { it.versionCode == pendingCode }
+                ?: AppUpdateRelease(
+                    versionName = "",
+                    versionCode = pendingCode,
+                    apkPathOrUrl = "/download/stu-assistant.apk",
+                    downloadUrl = "",
+                    notes = emptyList(),
+                    mandatory = false,
+                )
+            val archiveCheck = platform.verifyArchive(cachedFile, verifyRelease, currentCode)
+            if (archiveCheck is ApkVerificationResult.Valid) {
+                updateState { stateNow ->
+                    if (stateNow.phase == AppUpdatePhase.DOWNLOADING || stateNow.phase == AppUpdatePhase.VERIFYING) {
+                        stateNow
+                    } else {
+                        stateNow.copy(
+                            phase = AppUpdatePhase.READY_TO_INSTALL,
+                            downloadedBytes = cachedFile.length(),
+                            totalBytes = cachedFile.length(),
+                            bytesPerSecond = 0L,
+                            verifiedApkPath = cachedFile.absolutePath,
+                            errorMessage = null,
+                            showBrowserFallback = false,
+                            installSignal = stateNow.installSignal + 1L,
+                        )
+                    }
+                }
+            } else {
+                runCatching { cachedFile.delete() }
+            }
         }
         return null
-    }
-
-    fun markWaitingForInstallPermission() {
-        synchronized(stateLock) {
-            autoInstallAfterPermission = true
-        }
     }
 
     fun requestInstallNow(): File? {
@@ -753,16 +1127,11 @@ class NativeAppUpdater internal constructor(
         if (!file.isFile) {
             updateState {
                 it.copy(
-                    phase = AppUpdatePhase.AVAILABLE,
+                    phase = if (it.release != null) AppUpdatePhase.AVAILABLE else AppUpdatePhase.IDLE,
                     verifiedApkPath = null,
-                    errorMessage = "安装包缓存已被清理，请重新下载",
+                    errorMessage = "安装包缓存已清理，请重新下载",
                 )
             }
-            return null
-        }
-        if (!platform.canRequestPackageInstalls()) {
-            synchronized(stateLock) { autoInstallAfterPermission = true }
-            updateState { it.copy(phase = AppUpdatePhase.NEED_INSTALL_PERMISSION, errorMessage = null) }
             return null
         }
         updateState { it.copy(phase = AppUpdatePhase.READY_TO_INSTALL, errorMessage = null) }
@@ -771,21 +1140,35 @@ class NativeAppUpdater internal constructor(
 
     fun reportInstallerLaunchFailed() {
         updateState {
+            val keepReady = !it.verifiedApkPath.isNullOrBlank() && File(it.verifiedApkPath).isFile
             it.copy(
-                phase = AppUpdatePhase.ERROR,
-                errorMessage = "无法唤起系统安装器，请点击下方「浏览器下载」完成升级",
+                phase = if (keepReady) AppUpdatePhase.READY_TO_INSTALL else AppUpdatePhase.ERROR,
+                bytesPerSecond = 0L,
+                errorMessage = "无法打开安装器",
+                showBrowserFallback = true,
             )
         }
     }
 
     fun close() {
+        val callToCancel: Call?
         synchronized(stateLock) {
             if (closed) return
             closed = true
             downloadJob?.cancel()
             checkJob?.cancel()
+            callToCancel = activeCall.getAndSet(null)
         }
+        callToCancel?.let(::cancelCallOffMain)
         scope.cancel()
+    }
+
+    private fun cancelCallOffMain(call: Call) {
+        runCatching {
+            httpClient.dispatcher.executorService.execute {
+                runCatching { call.cancel() }
+            }
+        }
     }
 
     private fun verifyCompleteApk(
@@ -801,36 +1184,25 @@ class NativeAppUpdater internal constructor(
             computedSha256 = computedSha256,
             expectedContentLength = expectedContentLength,
             minApkBytes = minApkBytesForTests,
+            maxApkBytes = maxApkBytesForTests,
         )
         if (basic is ApkVerificationResult.Invalid) return basic
         return platform.verifyArchive(file, release, currentCode)
     }
 
     private fun transitionAfterVerified(release: AppUpdateRelease, finalFile: File) {
-        if (platform.canRequestPackageInstalls()) {
-            updateState {
-                it.copy(
-                    phase = AppUpdatePhase.READY_TO_INSTALL,
-                    release = release,
-                    downloadedBytes = finalFile.length(),
-                    totalBytes = finalFile.length(),
-                    verifiedApkPath = finalFile.absolutePath,
-                    errorMessage = null,
-                    installSignal = it.installSignal + 1L,
-                )
-            }
-        } else {
-            synchronized(stateLock) { autoInstallAfterPermission = true }
-            updateState {
-                it.copy(
-                    phase = AppUpdatePhase.NEED_INSTALL_PERMISSION,
-                    release = release,
-                    downloadedBytes = finalFile.length(),
-                    totalBytes = finalFile.length(),
-                    verifiedApkPath = finalFile.absolutePath,
-                    errorMessage = null,
-                )
-            }
+        updateState {
+            it.copy(
+                phase = AppUpdatePhase.READY_TO_INSTALL,
+                release = release,
+                downloadedBytes = finalFile.length(),
+                totalBytes = finalFile.length(),
+                bytesPerSecond = 0L,
+                verifiedApkPath = finalFile.absolutePath,
+                errorMessage = null,
+                installSignal = it.installSignal + 1L,
+                showBrowserFallback = false,
+            )
         }
     }
 
@@ -838,104 +1210,252 @@ class NativeAppUpdater internal constructor(
         serverUrl: HttpUrl,
         initialUrl: HttpUrl,
         partFile: File,
+        partMetaFile: File,
+        updatesDir: File,
         release: AppUpdateRelease,
-    ): Pair<Long, String> = withContext(ioDispatcher) {
+        initialResumeOffset: Long,
+        initialResumeMeta: PartMeta?,
+    ): DownloadOutcome = withContext(ioDispatcher) {
         var currentUrl = initialUrl
         var hops = 0
+        var resumeOffset = initialResumeOffset
+        var resumeMeta = initialResumeMeta
+        var retriedFresh = false
+
+        fun resetToFresh() {
+            deletePartFiles(partFile, partMetaFile)
+            resumeOffset = 0L
+            resumeMeta = null
+            currentUrl = initialUrl
+            hops = 0
+            updateState { cur ->
+                if (cur.phase == AppUpdatePhase.DOWNLOADING) {
+                    cur.copy(
+                        downloadedBytes = 0L,
+                        totalBytes = release.expectedSizeBytes ?: -1L,
+                        bytesPerSecond = 0L,
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
+
         while (true) {
             coroutineContext.ensureActive()
-            val req = Request.Builder()
+            val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .get()
                 .header("Accept", "$UPDATE_MIME_APK, application/octet-stream;q=0.9, */*;q=0.1")
+                .header("Accept-Encoding", "identity")
                 .header("Cache-Control", "no-cache")
-                .build()
-            val call = httpClient.newCall(req)
+            val validator = resumeMeta?.strongValidator()
+            val sendingRange = resumeOffset > 0L && validator != null
+            if (sendingRange) {
+                reqBuilder.header("Range", "bytes=$resumeOffset-")
+                reqBuilder.header("If-Range", validator)
+            }
+            val call = httpClient.newCall(reqBuilder.build())
+            activeCall.set(call)
             val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
                 if (cause is CancellationException) {
-                    httpClient.dispatcher.executorService.execute {
-                        runCatching { call.cancel() }
-                    }
-                }
-            }
-            val response = try {
-                call.execute()
-            } catch (e: IOException) {
-                coroutineContext.ensureActive()
-                throw IOException("下载连接中断，请检查网络后重试", e)
-            } finally {
-                if (call.isCanceled()) {
-                    cancelHandle?.dispose()
+                    cancelCallOffMain(call)
                 }
             }
             try {
+                val response = try {
+                    call.execute()
+                } catch (e: IOException) {
+                    coroutineContext.ensureActive()
+                    throw IOException("下载连接中断", e)
+                }
                 response.use { resp ->
                     if (resp.code in 301..303 || resp.code == 307 || resp.code == 308) {
                         val loc = resp.header("Location")?.trim()
-                            ?: throw IOException("下载跳转缺少目标地址")
+                            ?: throw TerminalDownloadException("跳转地址缺失")
                         if (++hops > UPDATE_MAX_REDIRECTS) {
-                            throw IOException("下载跳转次数过多")
+                            throw TerminalDownloadException("跳转次数过多")
                         }
                         val nextUrl = currentUrl.resolve(loc)
-                            ?: throw IOException("下载跳转地址无效")
+                            ?: throw TerminalDownloadException("跳转地址无效")
                         currentUrl = validateSameOriginApkUrl(serverUrl, nextUrl, allowLoopbackHttpForTests)
-                            ?: throw IOException("下载跳转离开安全 HTTPS 同源地址，已拦截")
+                            ?: throw TerminalDownloadException("跳转地址不受信任，已拦截")
                         return@use
                     }
-                    if (!resp.isSuccessful) {
-                        throw IOException("安装包下载失败（HTTP ${resp.code}）")
+
+                    if (resp.code == 416) {
+                        if (sendingRange && !retriedFresh) {
+                            retriedFresh = true
+                            resetToFresh()
+                            return@use
+                        }
+                        throw TerminalDownloadException("下载失败（HTTP 416）")
                     }
+
+                    if (!resp.isSuccessful) {
+                        if (resp.code == 403 || resp.code == 404 || resp.code == 410) {
+                            throw TerminalDownloadException("下载失败（HTTP ${resp.code}）")
+                        }
+                        throw IOException("下载失败（HTTP ${resp.code}）")
+                    }
+
                     val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
                     if (contentType.startsWith("text/html") || contentType.startsWith("application/json")) {
-                        throw IOException("服务器未返回有效的 APK 安装包，请稍后重试")
+                        throw TerminalDownloadException("服务器返回无效安装包")
                     }
-                    val body = resp.body ?: throw IOException("安装包响应为空")
+
+                    val body = resp.body ?: throw IOException("下载响应为空")
+
+                    if (resp.code == 206) {
+                        if (!sendingRange) {
+                            if (!retriedFresh) {
+                                retriedFresh = true
+                                resetToFresh()
+                                return@use
+                            }
+                            throw TerminalDownloadException("断点续传响应异常")
+                        }
+                        val contentRange = resp.header("Content-Range")?.trim().orEmpty()
+                        val match = UPDATE_CONTENT_RANGE_REGEX.matchEntire(contentRange)
+                        val start = match?.groupValues?.getOrNull(1)?.toLongOrNull()
+                        val end = match?.groupValues?.getOrNull(2)?.toLongOrNull()
+                        val total = match?.groupValues?.getOrNull(3)?.toLongOrNull()
+                        if (total != null && total > maxApkBytesForTests) {
+                            throw TerminalDownloadException("安装包体积超出安全限制")
+                        }
+                        val expectedSegmentLen = if (start != null && end != null && end >= start) {
+                            end - start + 1L
+                        } else {
+                            -1L
+                        }
+                        val bodyLen = body.contentLength()
+                        val prevTotal = resumeMeta?.totalBytes ?: -1L
+                        val valid206 = start != null &&
+                            end != null &&
+                            total != null &&
+                            start == resumeOffset &&
+                            end >= start &&
+                            total > end &&
+                            (prevTotal <= 0L || total == prevTotal) &&
+                            (release.expectedSizeBytes == null || total == release.expectedSizeBytes) &&
+                            (bodyLen < 0L || bodyLen == expectedSegmentLen)
+                        if (!valid206) {
+                            if (!retriedFresh) {
+                                retriedFresh = true
+                                resetToFresh()
+                                return@use
+                            }
+                            throw TerminalDownloadException("断点续传校验失败")
+                        }
+                        val validatedTotal = total
+                        val remainingBytes = (validatedTotal - resumeOffset).coerceAtLeast(0L)
+                        if (platform.usableSpaceBytes(updatesDir) < remainingBytes + UPDATE_MIN_FREE_MARGIN_BYTES) {
+                            throw TerminalDownloadException("存储空间不足，请清理后重试")
+                        }
+
+                        val updatedMeta = PartMeta(
+                            versionCode = release.versionCode,
+                            url = initialUrl.toString(),
+                            etag = resp.header("ETag")?.trim()?.takeIf { it.isNotEmpty() } ?: resumeMeta?.etag,
+                            lastModified = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: resumeMeta?.lastModified,
+                            totalBytes = validatedTotal,
+                            expectedSha256 = release.sha256,
+                        )
+                        writePartMeta(partMetaFile, updatedMeta)
+
+                        updateState { cur ->
+                            if (cur.phase == AppUpdatePhase.DOWNLOADING) {
+                                cur.copy(downloadedBytes = resumeOffset, totalBytes = validatedTotal)
+                            } else {
+                                cur
+                            }
+                        }
+
+                        val segmentWritten = streamToPartFile(
+                            body = body,
+                            partFile = partFile,
+                            append = true,
+                            baseOffset = resumeOffset,
+                            expectedTotalBytes = validatedTotal,
+                            digest = null,
+                        )
+                        if (segmentWritten < expectedSegmentLen) {
+                            throw IOException("下载连接中断")
+                        }
+                        if (segmentWritten != expectedSegmentLen || partFile.length() != validatedTotal) {
+                            throw TerminalDownloadException("安装包下载不完整")
+                        }
+                        return@withContext DownloadOutcome(
+                            expectedContentLength = validatedTotal,
+                            computedSha256 = null,
+                        )
+                    }
+
+                    if (resp.code != 200) {
+                        throw TerminalDownloadException("下载失败（HTTP ${resp.code}）")
+                    }
+
+                    // 200 OK: fresh download or server fallback (e.g., If-Range ETag changed).
+                    resumeOffset = 0L
                     val contentLength = body.contentLength()
-                    if (contentLength > UPDATE_MAX_APK_BYTES) {
-                        throw IOException("安装包体积超出安全限制")
+                    if (contentLength > maxApkBytesForTests) {
+                        throw TerminalDownloadException("安装包体积超出安全限制")
                     }
-                    val displayTotal = when {
+                    if (contentLength > 0L && release.expectedSizeBytes != null && contentLength != release.expectedSizeBytes) {
+                        throw TerminalDownloadException("安装包大小不匹配")
+                    }
+                    val expectedTotal = when {
                         contentLength > 0L -> contentLength
                         release.expectedSizeBytes != null -> release.expectedSizeBytes
                         else -> -1L
                     }
-                    updateState { it.copy(totalBytes = displayTotal) }
+                    val requiredAfterHeaders = if (expectedTotal > 0L) {
+                        expectedTotal + UPDATE_MIN_FREE_MARGIN_BYTES
+                    } else {
+                        UPDATE_UNKNOWN_SIZE_MIN_FREE_BYTES
+                    }
+                    if (platform.usableSpaceBytes(updatesDir) < requiredAfterHeaders) {
+                        throw TerminalDownloadException("存储空间不足，请清理后重试")
+                    }
 
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    val buffer = ByteArray(UPDATE_IO_BUFFER_BYTES)
-                    var written = 0L
-                    var lastEmitAt = 0L
-                    body.byteStream().use { input ->
-                        FileOutputStream(partFile).use { output ->
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val n = input.read(buffer)
-                                if (n <= 0) break
-                                written += n
-                                if (written > UPDATE_MAX_APK_BYTES) {
-                                    throw IOException("安装包体积超出安全限制")
-                                }
-                                output.write(buffer, 0, n)
-                                digest.update(buffer, 0, n)
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitAt >= UPDATE_PROGRESS_THROTTLE_MS) {
-                                    lastEmitAt = now
-                                    val snapshotWritten = written
-                                    updateState { cur ->
-                                        if (cur.phase == AppUpdatePhase.DOWNLOADING) {
-                                            cur.copy(downloadedBytes = snapshotWritten, totalBytes = displayTotal)
-                                        } else {
-                                            cur
-                                        }
-                                    }
-                                }
-                            }
-                            output.flush()
+                    val freshMeta = PartMeta(
+                        versionCode = release.versionCode,
+                        url = initialUrl.toString(),
+                        etag = resp.header("ETag")?.trim()?.takeIf { it.isNotEmpty() },
+                        lastModified = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotEmpty() },
+                        totalBytes = expectedTotal,
+                        expectedSha256 = release.sha256,
+                    )
+                    writePartMeta(partMetaFile, freshMeta)
+
+                    updateState { cur ->
+                        if (cur.phase == AppUpdatePhase.DOWNLOADING) {
+                            cur.copy(downloadedBytes = 0L, totalBytes = expectedTotal, bytesPerSecond = 0L)
+                        } else {
+                            cur
                         }
                     }
-                    return@withContext contentLength to digest.digest().toLowerHex()
+
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val written = streamToPartFile(
+                        body = body,
+                        partFile = partFile,
+                        append = false,
+                        baseOffset = 0L,
+                        expectedTotalBytes = expectedTotal,
+                        digest = digest,
+                    )
+                    if (contentLength > 0L && written < contentLength) {
+                        throw IOException("下载连接中断")
+                    }
+                    return@withContext DownloadOutcome(
+                        expectedContentLength = contentLength,
+                        computedSha256 = digest.digest().toLowerHex(),
+                    )
                 }
             } finally {
+                activeCall.compareAndSet(call, null)
                 cancelHandle?.dispose()
             }
         }
@@ -943,14 +1463,97 @@ class NativeAppUpdater internal constructor(
         throw IOException("下载异常中断")
     }
 
-    private fun failDownload(release: AppUpdateRelease, message: String) {
+    private suspend fun streamToPartFile(
+        body: okhttp3.ResponseBody,
+        partFile: File,
+        append: Boolean,
+        baseOffset: Long,
+        expectedTotalBytes: Long,
+        digest: MessageDigest?,
+    ): Long {
+        val buffer = ByteArray(UPDATE_IO_BUFFER_BYTES)
+        var segmentWritten = 0L
+        val streamStartMs = System.nanoTime() / 1_000_000L
+        var lastEmitAtMs = 0L
+        var rateWindowStartMs = streamStartMs
+        var rateWindowStartBytes = baseOffset
+        var emaBps = 0.0
+
+        body.byteStream().use { input ->
+            FileOutputStream(partFile, append).use { output ->
+                while (true) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    val n = try {
+                        input.read(buffer)
+                    } catch (e: IOException) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
+                        throw e
+                    }
+                    if (n <= 0) break
+                    val nextSegment = segmentWritten + n
+                    val nextTotal = baseOffset + nextSegment
+                    if (nextTotal > maxApkBytesForTests) {
+                        throw TerminalDownloadException("安装包体积超出安全限制")
+                    }
+                    if (expectedTotalBytes > 0L && nextTotal > expectedTotalBytes) {
+                        throw TerminalDownloadException("安装包大小异常")
+                    }
+                    output.write(buffer, 0, n)
+                    digest?.update(buffer, 0, n)
+                    segmentWritten = nextSegment
+
+                    val nowMs = System.nanoTime() / 1_000_000L
+                    if (nowMs - streamStartMs < UPDATE_THROUGHPUT_WARMUP_MS) {
+                        rateWindowStartMs = nowMs
+                        rateWindowStartBytes = nextTotal
+                    } else {
+                        val windowMs = nowMs - rateWindowStartMs
+                        if (windowMs >= UPDATE_THROUGHPUT_WINDOW_MS) {
+                            val deltaBytes = (nextTotal - rateWindowStartBytes).coerceAtLeast(0L)
+                            val sampleBps = (deltaBytes.toDouble() * 1000.0) / windowMs.toDouble()
+                            emaBps = if (emaBps <= 0.0) sampleBps else (0.30 * sampleBps + 0.70 * emaBps)
+                            rateWindowStartMs = nowMs
+                            rateWindowStartBytes = nextTotal
+                        }
+                    }
+
+                    if (nowMs - lastEmitAtMs >= UPDATE_PROGRESS_THROTTLE_MS) {
+                        lastEmitAtMs = nowMs
+                        val snapshotWritten = nextTotal
+                        val snapshotBps = emaBps.toLong().coerceAtLeast(0L)
+                        updateState { cur ->
+                            if (cur.phase == AppUpdatePhase.DOWNLOADING) {
+                                cur.copy(
+                                    downloadedBytes = snapshotWritten,
+                                    totalBytes = expectedTotalBytes,
+                                    bytesPerSecond = snapshotBps,
+                                )
+                            } else {
+                                cur
+                            }
+                        }
+                    }
+                }
+                output.flush()
+            }
+        }
+        return segmentWritten
+    }
+
+    private fun failDownload(
+        release: AppUpdateRelease,
+        message: String,
+        preservePartialBytes: Long = 0L,
+    ) {
         updateState {
             it.copy(
                 phase = AppUpdatePhase.ERROR,
                 release = release,
-                downloadedBytes = 0L,
+                downloadedBytes = preservePartialBytes,
+                bytesPerSecond = 0L,
                 verifiedApkPath = null,
                 errorMessage = message,
+                showBrowserFallback = true,
             )
         }
     }
@@ -959,17 +1562,56 @@ class NativeAppUpdater internal constructor(
         File(platform.updatesDir(), "stu-assistant-v$versionCode.apk")
 
     private fun cleanupStaleCaches() {
+        synchronized(stateLock) {
+            if (downloadJob?.isActive == true) return
+        }
         val dir = platform.updatesDir()
         if (!dir.isDirectory) return
         val (_, currentCode) = platform.currentVersion()
+        val nowMs = clockMs()
+        val deletedPaths = mutableSetOf<String>()
         dir.listFiles()?.forEach { file ->
             val name = file.name
-            if (name.endsWith(".part")) {
-                runCatching { file.delete() }
+            if (name.endsWith(".part") || name.endsWith(".part.meta")) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedPaths += file.absolutePath
+                }
                 return@forEach
             }
-            val code = Regex("^stu-assistant-v(\\d+)\\.apk$").matchEntire(name)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            if (code == null || code <= currentCode) {
+            val code = UPDATE_APK_NAME_REGEX.matchEntire(name)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            val expiredByTtl = code != null && code > currentCode && (nowMs - file.lastModified() > UPDATE_STALE_APK_TTL_MS)
+            if (code == null || code <= currentCode || expiredByTtl) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedPaths += file.absolutePath
+                }
+            }
+        }
+        if (deletedPaths.isNotEmpty()) {
+            updateState { cur ->
+                if (cur.verifiedApkPath != null && cur.verifiedApkPath in deletedPaths) {
+                    cur.copy(
+                        verifiedApkPath = null,
+                        phase = if (cur.phase == AppUpdatePhase.READY_TO_INSTALL) {
+                            if (cur.release != null) AppUpdatePhase.AVAILABLE else AppUpdatePhase.IDLE
+                        } else {
+                            cur.phase
+                        },
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
+    }
+
+    private fun cleanupOtherPartFiles(keepVersionCode: Long) {
+        val dir = platform.updatesDir()
+        if (!dir.isDirectory) return
+        dir.listFiles()?.forEach { file ->
+            val name = file.name
+            if (!name.endsWith(".part") && !name.endsWith(".part.meta")) return@forEach
+            val code = UPDATE_PART_NAME_REGEX.matchEntire(name)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (code != keepVersionCode) {
                 runCatching { file.delete() }
             }
         }
