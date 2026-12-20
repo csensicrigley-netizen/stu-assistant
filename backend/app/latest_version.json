@@ -4,11 +4,13 @@
   "versionCode": 73,
   "apk": "/download/stu-assistant.apk",
   "notes": [
-    "修复部分机型（含澎湃 OS、鸿蒙卓易通与 Android 14–17）安装器权限传递与签名兼容，补全 v1/v2/v3 全方案签名",
+    "修复部分机型（含澎湃 OS、鸿蒙卓易通与 Android 14–17）安装器权限传递与调用方校验，启用 v2/v3 双方案签名",
     "修复网页与浏览器下载 APK 的 MIME 类型与缓存校验，避免下载包被识别为通用二进制文件导致无法安装",
     "包含 v1.2.4 校园网络环境自适应、切网无感恢复与应用内一键下载校验升级"
   ],
   "mandatory": false,
   "releasedAt": "2026-12-21T01:08:00+08:00",
-  "minSupported": "1.0.0"
+  "minSupported": "1.0.0",
+  "sha256": "ad350c0d8d879b27544880365f4d2e3f04e4ebf6e1e19e0c72bc8853097c431a",
+  "size": 12536661
 }
