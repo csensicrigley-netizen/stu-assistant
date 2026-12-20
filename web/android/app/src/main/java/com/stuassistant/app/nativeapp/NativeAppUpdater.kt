@@ -6,6 +6,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
+import androidx.annotation.VisibleForTesting
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import androidx.core.content.edit
@@ -25,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,6 +45,7 @@ private const val UPDATE_CACHE_DIR = "updates"
 private const val UPDATE_MIME_APK = "application/vnd.android.package-archive"
 private const val UPDATE_MAX_REDIRECTS = 3
 private const val UPDATE_PROGRESS_THROTTLE_MS = 80L
+private const val UPDATE_MIN_MANUAL_CHECK_MS = 220L
 private const val UPDATE_IO_BUFFER_BYTES = 32 * 1024
 internal const val UPDATE_DEFAULT_MIN_APK_BYTES = 64L * 1024L
 internal const val UPDATE_MAX_APK_BYTES = 256L * 1024L * 1024L
@@ -81,6 +84,7 @@ data class AppUpdateState(
     val verifiedApkPath: String? = null,
     val errorMessage: String? = null,
     val manualCheckCompleted: Boolean = false,
+    val checking: Boolean = false,
     val promptVisible: Boolean = false,
     val installSignal: Long = 0L,
 ) {
@@ -92,7 +96,8 @@ data class AppUpdateState(
         }
 
     val isBusy: Boolean
-        get() = phase == AppUpdatePhase.CHECKING ||
+        get() = checking ||
+            phase == AppUpdatePhase.CHECKING ||
             phase == AppUpdatePhase.DOWNLOADING ||
             phase == AppUpdatePhase.VERIFYING
 }
@@ -400,6 +405,7 @@ class NativeAppUpdater internal constructor(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val allowLoopbackHttpForTests: Boolean = false,
     private val minApkBytesForTests: Long = UPDATE_DEFAULT_MIN_APK_BYTES,
+    private val minManualCheckMs: Long = UPDATE_MIN_MANUAL_CHECK_MS,
     private val httpClientFactory: () -> OkHttpClient = ::defaultUpdaterHttpClient,
 ) {
     constructor(
@@ -428,6 +434,15 @@ class NativeAppUpdater internal constructor(
 
     fun currentVersion(): Pair<String, Long> = platform.currentVersion()
 
+    @VisibleForTesting
+    internal fun setStateForTesting(next: AppUpdateState) {
+        synchronized(stateLock) {
+            checkJob?.cancel()
+            downloadJob?.cancel()
+            _state.value = next
+        }
+    }
+
     fun checkForUpdate(manual: Boolean) {
         synchronized(stateLock) {
             if (closed) return
@@ -438,23 +453,37 @@ class NativeAppUpdater internal constructor(
             if (!manual && checkJob?.isActive == true) return
             checkJob?.cancel()
             if (manual) {
+                val keepCurrentLayout = cur.release != null &&
+                    (cur.phase == AppUpdatePhase.AVAILABLE ||
+                        cur.phase == AppUpdatePhase.READY_TO_INSTALL ||
+                        cur.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION)
                 _state.value = cur.copy(
-                    phase = AppUpdatePhase.CHECKING,
-                    errorMessage = null,
+                    phase = if (keepCurrentLayout) cur.phase else AppUpdatePhase.CHECKING,
+                    checking = true,
+                    errorMessage = if (keepCurrentLayout) cur.errorMessage else null,
                 )
             }
             checkJob = scope.launch {
+                val manualStartedAtMs = if (manual && minManualCheckMs > 0L) System.currentTimeMillis() else 0L
+                suspend fun awaitManualSettle() {
+                    if (manual && minManualCheckMs > 0L) {
+                        val remaining = minManualCheckMs - (System.currentTimeMillis() - manualStartedAtMs)
+                        if (remaining > 0L) delay(remaining)
+                    }
+                }
                 if (manual) {
                     platform.clearSkippedVersionCode()
                 }
                 val server = serverProvider().trim()
                 if (server.isBlank()) {
                     if (manual) {
+                        awaitManualSettle()
                         updateState {
                             it.copy(
                                 phase = AppUpdatePhase.ERROR,
                                 errorMessage = "未配置更新服务器地址",
                                 manualCheckCompleted = true,
+                                checking = false,
                             )
                         }
                     }
@@ -469,11 +498,13 @@ class NativeAppUpdater internal constructor(
                     throw e
                 } catch (e: Exception) {
                     if (manual) {
+                        awaitManualSettle()
                         updateState {
                             it.copy(
                                 phase = AppUpdatePhase.ERROR,
                                 errorMessage = "检查更新失败，请检查网络后重试",
                                 manualCheckCompleted = true,
+                                checking = false,
                             )
                         }
                     }
@@ -486,15 +517,21 @@ class NativeAppUpdater internal constructor(
                 }
                 if (release == null || release.versionCode <= verCode) {
                     cleanupStaleCaches()
+                    awaitManualSettle()
                     updateState {
                         it.copy(
-                            phase = if (manual) AppUpdatePhase.UP_TO_DATE else AppUpdatePhase.IDLE,
+                            phase = if (manual || it.phase == AppUpdatePhase.UP_TO_DATE) {
+                                AppUpdatePhase.UP_TO_DATE
+                            } else {
+                                AppUpdatePhase.IDLE
+                            },
                             release = null,
                             downloadedBytes = 0L,
                             totalBytes = -1L,
                             verifiedApkPath = null,
                             errorMessage = null,
                             manualCheckCompleted = manual || it.manualCheckCompleted,
+                            checking = false,
                             promptVisible = false,
                         )
                     }
@@ -504,18 +541,25 @@ class NativeAppUpdater internal constructor(
                 val showPrompt = release.mandatory || release.versionCode > skippedCode
                 val cachedApk = cachedApkFile(release.versionCode)
                 val keepReady = cachedApk.isFile && _state.value.verifiedApkPath == cachedApk.absolutePath
+                awaitManualSettle()
                 updateState { curState ->
                     if (curState.phase == AppUpdatePhase.DOWNLOADING || curState.phase == AppUpdatePhase.VERIFYING) {
-                        curState
+                        curState.copy(checking = false)
                     } else {
+                        val keepPermission = keepReady && curState.phase == AppUpdatePhase.NEED_INSTALL_PERMISSION
                         curState.copy(
-                            phase = if (keepReady) AppUpdatePhase.READY_TO_INSTALL else AppUpdatePhase.AVAILABLE,
+                            phase = when {
+                                keepPermission -> AppUpdatePhase.NEED_INSTALL_PERMISSION
+                                keepReady -> AppUpdatePhase.READY_TO_INSTALL
+                                else -> AppUpdatePhase.AVAILABLE
+                            },
                             release = release,
                             downloadedBytes = if (keepReady) cachedApk.length() else 0L,
                             totalBytes = if (keepReady) cachedApk.length() else (release.expectedSizeBytes ?: -1L),
                             verifiedApkPath = if (keepReady) cachedApk.absolutePath else null,
                             errorMessage = null,
                             manualCheckCompleted = manual || curState.manualCheckCompleted,
+                            checking = false,
                             promptVisible = if (manual) curState.promptVisible else showPrompt,
                         )
                     }
@@ -538,12 +582,14 @@ class NativeAppUpdater internal constructor(
             if (closed) return
             val release = releaseOverride ?: _state.value.release ?: return
             if (downloadJob?.isActive == true) return
+            checkJob?.cancel()
             val server = serverProvider().trim()
             val validatedUrl = resolveAndValidateApkUrl(server, release.apkPathOrUrl, allowLoopbackHttpForTests)
             if (validatedUrl == null) {
                 _state.value = _state.value.copy(
                     phase = AppUpdatePhase.ERROR,
                     release = release,
+                    checking = false,
                     errorMessage = "下载地址不在安全 HTTPS 同源范围内，已阻止应用内下载",
                 )
                 return
@@ -559,6 +605,7 @@ class NativeAppUpdater internal constructor(
                             release = release,
                             downloadedBytes = finalFile.length(),
                             totalBytes = finalFile.length(),
+                            checking = false,
                             errorMessage = null,
                         )
                     }
@@ -578,6 +625,7 @@ class NativeAppUpdater internal constructor(
                         downloadedBytes = 0L,
                         totalBytes = release.expectedSizeBytes ?: -1L,
                         verifiedApkPath = null,
+                        checking = false,
                         errorMessage = null,
                     )
                 }

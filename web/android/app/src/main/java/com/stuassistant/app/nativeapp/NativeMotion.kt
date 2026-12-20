@@ -17,11 +17,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 
 internal object NativeMotion {
     const val PressCard: Float = 0.03f
@@ -81,6 +83,7 @@ internal fun rememberPressScale(
     depth: Float,
     enabled: Boolean = true,
 ): State<Float> {
+    if (LocalLiquidGlassReducedMotion.current) return rememberUpdatedState(1f)
     val target = if (enabled && pressed) (1f - depth).coerceIn(0.84f, 1f) else 1f
     val anim = remember { Animatable(1f, Float.VectorConverter, 0.001f) }
     LaunchedEffect(target) {

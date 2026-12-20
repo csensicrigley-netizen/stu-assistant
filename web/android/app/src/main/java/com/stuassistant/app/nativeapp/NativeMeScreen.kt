@@ -24,6 +24,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -147,8 +148,8 @@ fun NativeMeScreen(
         },
         contentKey = panel,
         contentForward = panel != "main",
-    ) {
-        when (panel) {
+    ) { activePanel ->
+        when (activePanel) {
             "main" -> NativeMeOverview(
                 s = s,
                 connected = connected,
@@ -489,18 +490,22 @@ fun NativeMeScreen(
                 NativeUpdateSection(store)
                 MeSectionHeader("反馈群", "chat")
                 NCard {
-                    val bitmap = remember(context) {
-                        runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it) } }
-                            .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it) } }
-                            .getOrNull()
+                    val qrState by produceState<Pair<Boolean, ImageBitmap?>>(initialValue = false to null, context) {
+                        val decoded = withContext(Dispatchers.IO) {
+                            runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
+                                .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
+                                .getOrNull()
+                        }
+                        value = true to decoded
                     }
+                    val (qrLoaded, bitmap) = qrState
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val qrFrameShape = RoundedRectangle(16.dp)
-                        if (bitmap != null) {
+                        if (!qrLoaded || bitmap != null) {
                             Box(
                                 Modifier
                                     .size(124.dp)
@@ -511,13 +516,15 @@ fun NativeMeScreen(
                                     .padding(6.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = "反馈群二维码",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Fit,
-                                    filterQuality = FilterQuality.High,
-                                )
+                                if (bitmap != null) {
+                                    Image(
+                                        bitmap = bitmap,
+                                        contentDescription = "反馈群二维码",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Fit,
+                                        filterQuality = FilterQuality.High,
+                                    )
+                                }
                             }
                         } else {
                             NError("反馈群二维码未能读取")

@@ -29,17 +29,20 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.kyant.backdrop.backdrops.*
 import com.stuassistant.app.glass.*
 import com.stuassistant.app.nativeapp.*
+import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 
 /** Native entry. The previous BridgeActivity remains in the rollback commit only. */
 class NativeActivity:ComponentActivity() {
     private lateinit var store:NativeStore
+    internal val storeForTests:NativeStore get() = store
     private lateinit var feedback:NativeFeedback
     private val work=MainScope()
     private var ready by mutableStateOf(false)
@@ -225,21 +228,21 @@ class NativeActivity:ComponentActivity() {
                 }
                 // Keep one dock through sheet and IME transitions so it always returns
                 // from its previous animated position.
+                val navRetract by animateFloatAsState(
+                    targetValue = if (retractBottomNavigation) 1f else 0f,
+                    animationSpec = when {
+                        reduced -> snap()
+                        retractBottomNavigation -> tween(200, easing = CubicBezierEasing(.32f, 0f, .67f, 1f))
+                        else -> spring(dampingRatio = .86f, stiffness = 460f)
+                    },
+                    label = "itemsNavRetract",
+                )
                 if(showBottomNavigation) {
                     val current=if(route=="import"||route=="medical")"me"else route.substringBefore(':')
                     val urgent=s.tasks.map(AcademicRecords::task).count {it.id !in s.done&&AcademicRecords.bucket(it) in listOf("today","overdue")}
                     val boundSet=s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
                     val reconnect=s.sources.count {it.optString("state")=="need_login"&&it.optString("source") in boundSet}
                     val tabs=listOf(GlassNavigationTab("today","今天"),GlassNavigationTab("week","课表"),GlassNavigationTab("items","事项",urgent),GlassNavigationTab("campus","校园"),GlassNavigationTab("me","我的",reconnect))
-                    val navRetract by animateFloatAsState(
-                        targetValue = if (retractBottomNavigation) 1f else 0f,
-                        animationSpec = when {
-                            reduced -> snap()
-                            retractBottomNavigation -> tween(200, easing = CubicBezierEasing(.32f, 0f, .67f, 1f))
-                            else -> spring(dampingRatio = .86f, stiffness = 460f)
-                        },
-                        label = "itemsNavRetract",
-                    )
                     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height((104+bottom).dp)
                         .graphicsLayer {
                             val progress = navRetract.coerceIn(0f, 1f)
@@ -257,7 +260,18 @@ class NativeActivity:ComponentActivity() {
                         }
                     }
                 }
-                if(ready) NativeUpdatePrompt(store,combined,Modifier.align(Alignment.BottomCenter).padding(start=12.dp,end=12.dp,bottom=(104+bottom).dp).nativeSheetBackground(sheets))
+                if(ready) {
+                    NativeUpdatePrompt(
+                        store = store,
+                        backdrop = combined,
+                        allowDisplay = !needsWelcome && !connect && !ime && !calendarOpen,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .offset { IntOffset(0, (88.dp.toPx() * navRetract.coerceIn(0f, 1f)).roundToInt()) }
+                            .padding(start = 12.dp, end = 12.dp, bottom = (104 + bottom).dp)
+                            .nativeSheetBackground(sheets),
+                    )
+                }
                 NativeHomeAnnouncement(store,ready&&!needsWelcome&&!connect&&route=="today"&&!ime&&!calendarOpen,sheets.entries.isEmpty())
                 NativeSheetHost(sheets,combined)
                 AnimatedVisibility(calendarOpen&&!s.preview, enter=slideInVertically(tween(420)){ -it/12 }+fadeIn(tween(220)), exit=slideOutVertically(tween(260)){ -it/12 }+fadeOut(tween(220))) {

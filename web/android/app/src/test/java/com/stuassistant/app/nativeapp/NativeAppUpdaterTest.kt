@@ -186,6 +186,7 @@ class NativeAppUpdaterTest {
             ioDispatcher = Dispatchers.IO,
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
         )
         try {
             updater.checkForUpdate(manual = false)
@@ -243,6 +244,7 @@ class NativeAppUpdaterTest {
             ioDispatcher = Dispatchers.IO,
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
         )
         try {
             val evilRelease = parseAppUpdateRelease(
@@ -288,6 +290,7 @@ class NativeAppUpdaterTest {
             ioDispatcher = Dispatchers.IO,
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
         )
         try {
             updater.checkForUpdate(manual = true)
@@ -322,6 +325,7 @@ class NativeAppUpdaterTest {
             ioDispatcher = Dispatchers.IO,
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
         )
         try {
             updater.checkForUpdate(manual = true)
@@ -368,6 +372,7 @@ class NativeAppUpdaterTest {
             ioDispatcher = Dispatchers.IO,
             allowLoopbackHttpForTests = true,
             minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
         )
         try {
             updater.checkForUpdate(manual = true)
@@ -393,6 +398,7 @@ class NativeAppUpdaterTest {
             fetchVersionMeta = { sampleMetaJson(versionCode = 75L) },
             serverProvider = { "https://stu.oyishi.asia" },
             ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
         )
         try {
             updater.checkForUpdate(manual = false)
@@ -414,8 +420,114 @@ class NativeAppUpdaterTest {
 
             // Manual check clears skip.
             updater.checkForUpdate(manual = true)
-            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE && it.manualCheckCompleted })
+            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE && it.manualCheckCompleted && !it.checking })
             assertEquals(0L, platform.readSkippedVersionCode())
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun backgroundPollPreservesUpToDateAfterManualCheck() = runBlocking {
+        val platform = fakePlatform()
+        val fetchCount = AtomicInteger(0)
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = {
+                fetchCount.incrementAndGet()
+                sampleMetaJson(outdated = false)
+            },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
+        )
+        try {
+            // Initial silent poll keeps IDLE when already up to date.
+            updater.checkForUpdate(manual = false)
+            val initialDeadline = System.currentTimeMillis() + 2_000L
+            while (fetchCount.get() < 1 && System.currentTimeMillis() < initialDeadline) delay(10)
+            delay(40)
+            assertEquals(AppUpdatePhase.IDLE, updater.state.value.phase)
+            assertFalse(updater.state.value.checking)
+
+            // Manual check transitions to UP_TO_DATE.
+            updater.checkForUpdate(manual = true)
+            val upToDate = awaitPhase(updater, { it.phase == AppUpdatePhase.UP_TO_DATE && !it.checking })
+            assertEquals(AppUpdatePhase.UP_TO_DATE, upToDate.phase)
+            assertFalse(upToDate.checking)
+
+            // Subsequent silent background poll / onResume MUST preserve UP_TO_DATE (no reset to IDLE).
+            updater.checkForUpdate(manual = false)
+            val pollDeadline = System.currentTimeMillis() + 2_000L
+            while (fetchCount.get() < 3 && System.currentTimeMillis() < pollDeadline) delay(10)
+            delay(40)
+            assertEquals(AppUpdatePhase.UP_TO_DATE, updater.state.value.phase)
+            assertFalse(updater.state.value.checking)
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun manualRecheckInAvailableKeepsLayoutPhaseAndTogglesChecking() = runBlocking {
+        val gate = CountDownLatch(1)
+        val allowGate = AtomicBoolean(false)
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = {
+                if (allowGate.get()) {
+                    gate.await(3, TimeUnit.SECONDS)
+                }
+                sampleMetaJson(versionCode = 75L)
+            },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.checkForUpdate(manual = false)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
+
+            allowGate.set(true)
+            updater.checkForUpdate(manual = true)
+            // Must keep AVAILABLE (no button-stack collapse to CHECKING) while setting checking = true.
+            assertEquals(AppUpdatePhase.AVAILABLE, updater.state.value.phase)
+            assertTrue(updater.state.value.checking)
+            assertTrue(updater.state.value.isBusy)
+
+            gate.countDown()
+            val settled = awaitPhase(updater, { !it.checking })
+            assertEquals(AppUpdatePhase.AVAILABLE, settled.phase)
+            assertFalse(settled.checking)
+            assertTrue(settled.manualCheckCompleted)
+        } finally {
+            gate.countDown()
+            updater.close()
+        }
+    }
+
+    @Test
+    fun manualCheckHonorsMinimumSettleDuration() = runBlocking {
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson(outdated = false) },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 90L,
+        )
+        try {
+            val started = System.currentTimeMillis()
+            updater.checkForUpdate(manual = true)
+            assertEquals(AppUpdatePhase.CHECKING, updater.state.value.phase)
+            assertTrue(updater.state.value.checking)
+
+            val done = awaitPhase(updater, { it.phase == AppUpdatePhase.UP_TO_DATE && !it.checking })
+            val elapsed = System.currentTimeMillis() - started
+            assertEquals(AppUpdatePhase.UP_TO_DATE, done.phase)
+            assertFalse(done.checking)
+            assertTrue("Expected manual check settle >= 70ms, got ${elapsed}ms", elapsed >= 70L)
         } finally {
             updater.close()
         }
