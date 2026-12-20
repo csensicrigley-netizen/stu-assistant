@@ -17,8 +17,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLHandshakeException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -686,6 +690,181 @@ class CampusNetworkEngineTest {
         assertTrue(snap4.revision > snap3.revision)
         assertEquals(2002L, snap4.networkHandle)
         assertEquals(2, observed2.size)
+    }
+
+    @Test
+    fun routeFingerprint_ignoresValidatedFlipsNormalizesLinkKeyAndGraceDelaysOfflineLost() = runBlocking {
+        // 1. validated flip (false -> true) must NOT bump revision or trigger onRouteChanged,
+        //    while initial validated remains informational on CampusRouteSnapshot.
+        val observed = mutableListOf<CampusRouteSnapshot>()
+        val tracker = CampusRouteTracker { observed.add(it) }
+        val baseLink = normalizeLinkKey(
+            httpProxy = null,
+            privateDnsActive = false,
+            interfaceName = "wlan0",
+            dnsServers = listOf("202.192.155.1", "223.5.5.5"),
+        )
+        val unvalidatedWifi = CampusRouteFingerprint(
+            networkKey = "net-wifi-1",
+            transport = CampusTransport.WIFI,
+            linkKey = baseLink,
+            captivePortal = false,
+            blocked = false,
+            hasHttpProxy = false,
+            privateDnsActive = false,
+            validated = false,
+            networkHandle = 5001L,
+        )
+        val validatedWifi = unvalidatedWifi.copy(validated = true)
+        assertEquals("validated must be excluded from fingerprint equality", unvalidatedWifi, validatedWifi)
+        assertEquals("hashCode must ignore validated", unvalidatedWifi.hashCode(), validatedWifi.hashCode())
+
+        var currentFp = unvalidatedWifi
+        val snap1 = tracker.capture { currentFp }
+        assertFalse(snap1.validated)
+        assertEquals(1, observed.size)
+
+        // Flip validated false -> true: zero revision bump, zero extra notification, guard stays intact.
+        val guard = tracker.guardFor(snap1.revision) { currentFp }
+        currentFp = validatedWifi
+        val snapAfterValidated = tracker.capture { currentFp }
+        assertEquals("validated flip must keep exact same revision", snap1.revision, snapAfterValidated.revision)
+        assertEquals("validated flip must not fire onRouteChanged", 1, observed.size)
+        guard() // must not throw
+
+        // 2. Normalized linkKey ignores non-routing link churn (identical proxy/privateDns/iface/dns)
+        //    and DOES bump revision when proxy, privateDns, interface, or dnsServers changes.
+        val sameLinkWithBlankIgnored = normalizeLinkKey(
+            httpProxy = "",
+            privateDnsActive = false,
+            interfaceName = "wlan0",
+            dnsServers = listOf("202.192.155.1", "", "223.5.5.5"),
+        )
+        assertEquals(baseLink, sameLinkWithBlankIgnored)
+        currentFp = validatedWifi.copy(linkKey = sameLinkWithBlankIgnored)
+        assertEquals(snap1.revision, tracker.capture { currentFp }.revision)
+        assertEquals(1, observed.size)
+
+        val proxyChangedLink = normalizeLinkKey(
+            httpProxy = "127.0.0.1:7890:",
+            privateDnsActive = false,
+            interfaceName = "wlan0",
+            dnsServers = listOf("202.192.155.1", "223.5.5.5"),
+        )
+        currentFp = validatedWifi.copy(linkKey = proxyChangedLink, hasHttpProxy = true)
+        val snapProxy = tracker.capture { currentFp }
+        assertTrue("Proxy change must bump revision", snapProxy.revision > snap1.revision)
+        assertEquals(2, observed.size)
+
+        val dnsChangedLink = proxyChangedLink.copy(dnsServers = listOf("198.18.0.2"))
+        currentFp = currentFp.copy(linkKey = dnsChangedLink)
+        val snapDns = tracker.capture { currentFp }
+        assertTrue("DNS server change must bump revision", snapDns.revision > snapProxy.revision)
+        assertEquals(3, observed.size)
+
+        val ifaceChangedLink = dnsChangedLink.copy(interfaceName = "tun0")
+        currentFp = currentFp.copy(linkKey = ifaceChangedLink)
+        val snapIface = tracker.capture { currentFp }
+        assertTrue("Interface change must bump revision", snapIface.revision > snapDns.revision)
+        assertEquals(4, observed.size)
+
+        // 3. onLost grace delay: breakStamp fires immediately, transient OFFLINE is suppressed when
+        //    onAvailable arrives within the grace window, and genuine OFFLINE publishes once grace expires.
+        val handoffObserved = mutableListOf<CampusRouteSnapshot>()
+        val handoffTracker = CampusRouteTracker { handoffObserved.add(it) }
+        val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val firstLostEntered = CompletableDeferred<Unit>()
+        val firstLostRelease = CompletableDeferred<Unit>()
+        val secondLostEntered = CompletableDeferred<Unit>()
+        val secondLostRelease = CompletableDeferred<Unit>()
+        val delayInvocations = AtomicInteger(0)
+
+        val wifiFp = unvalidatedWifi.copy(networkHandle = 6001L)
+        val offlineFp = CampusRouteFingerprint(
+            networkKey = null,
+            transport = CampusTransport.OFFLINE,
+            linkKey = null,
+            captivePortal = false,
+            blocked = false,
+            hasHttpProxy = false,
+            privateDnsActive = false,
+            validated = false,
+        )
+        val cellFp = CampusRouteFingerprint(
+            networkKey = "net-cell-1",
+            transport = CampusTransport.CELLULAR,
+            linkKey = normalizeLinkKey(null, false, "rmnet0", listOf("114.114.114.114")),
+            captivePortal = false,
+            blocked = false,
+            hasHttpProxy = false,
+            privateDnsActive = false,
+            validated = true,
+            networkHandle = 7002L,
+        )
+        var liveRoute = wifiFp
+        val initialWifi = handoffTracker.capture { liveRoute }
+        val wifiGuard = handoffTracker.guardFor(initialWifi.revision) { liveRoute }
+        wifiGuard()
+
+        val controller = CampusLostGraceController(
+            scope = controllerScope,
+            tracker = handoffTracker,
+            readRoute = { liveRoute },
+            graceMs = DEFAULT_LOST_OFFLINE_GRACE_MS,
+            delayFn = {
+                when (delayInvocations.incrementAndGet()) {
+                    1 -> {
+                        firstLostEntered.complete(Unit)
+                        firstLostRelease.await()
+                    }
+                    else -> {
+                        secondLostEntered.complete(Unit)
+                        secondLostRelease.await()
+                    }
+                }
+            },
+        )
+
+        try {
+            // Wi-Fi lost -> OS briefly reports OFFLINE before Cellular attaches within 300ms grace.
+            liveRoute = offlineFp
+            controller.onLost(matchesCurrent = true)
+            firstLostEntered.await()
+
+            // In-flight guard MUST abort immediately on onLost (breakStamp ran immediately),
+            // while changes has NOT emitted a transient OFFLINE snapshot.
+            assertThrows(CampusRouteChangedException::class.java) { wifiGuard() }
+            assertEquals("Must not emit transient OFFLINE during grace window", CampusTransport.WIFI, handoffTracker.changes.value.transport)
+            assertEquals(1, handoffObserved.size)
+
+            // Cellular becomes available inside the grace window -> cancels OFFLINE timer & publishes CELLULAR directly.
+            liveRoute = cellFp
+            controller.onImmediateChange(breakStamp = true)
+            firstLostRelease.complete(Unit)
+
+            assertEquals(CampusTransport.CELLULAR, handoffTracker.changes.value.transport)
+            assertEquals(2, handoffObserved.size)
+            assertTrue(
+                "OFFLINE must never have been published during fast Wi-Fi -> Cellular handoff",
+                handoffObserved.none { it.transport == CampusTransport.OFFLINE },
+            )
+
+            // Genuine network loss: no onAvailable arrives before grace window elapses -> publishes OFFLINE once.
+            val cellGuard = handoffTracker.guardFor(handoffTracker.changes.value.revision) { liveRoute }
+            liveRoute = offlineFp
+            controller.onLost(matchesCurrent = true)
+            secondLostEntered.await()
+            assertThrows(CampusRouteChangedException::class.java) { cellGuard() }
+            assertEquals("Still CELLULAR while grace window is pending", CampusTransport.CELLULAR, handoffTracker.changes.value.transport)
+
+            secondLostRelease.complete(Unit)
+            assertEquals(CampusTransport.OFFLINE, handoffTracker.changes.value.transport)
+            assertEquals(3, handoffObserved.size)
+            assertEquals(CampusTransport.OFFLINE, handoffObserved.last().transport)
+        } finally {
+            controller.cancel()
+            controllerScope.cancel()
+        }
     }
 
     @Test

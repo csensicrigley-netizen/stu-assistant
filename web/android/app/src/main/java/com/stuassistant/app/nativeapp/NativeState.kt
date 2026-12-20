@@ -1,5 +1,6 @@
 package com.stuassistant.app.nativeapp
 
+import androidx.compose.runtime.Immutable
 import com.stuassistant.app.nativeapp.local.CampusEnvironment
 import com.stuassistant.app.nativeapp.local.CampusFailureKind
 import com.stuassistant.app.nativeapp.local.CampusProbeReport
@@ -11,6 +12,7 @@ import com.stuassistant.app.nativeapp.local.SourceProbeOutcome
 import org.json.JSONObject
 
 /** Immutable UI-ready summary of OS default route, campus probe status, deferred syncs, and breaker state. */
+@Immutable
 data class CampusNetworkSnapshot(
     val environment: CampusEnvironment = CampusEnvironment.UNKNOWN,
     val route: CampusRouteSnapshot = CampusRouteSnapshot(0L, CampusTransport.OTHER),
@@ -54,6 +56,7 @@ data class CampusNetworkSnapshot(
  * [at] is kept equal to [lastSuccessAt] so existing UI components display the true last
  * successful sync timestamp rather than being overwritten by transient off-campus failures.
  */
+@Immutable
 data class StatusSource(
     val source: String,
     val state: String,
@@ -142,11 +145,12 @@ data class NativeState(
     val manualSemester: String? = null,
     val campusNetwork: CampusNetworkSnapshot = CampusNetworkSnapshot(),
 ) {
-    val statusSources: List<StatusSource>
-        get() = sources.map(StatusSource::fromJson)
+    val statusSources: List<StatusSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sources.map(StatusSource::fromJson)
+    }
 
     fun statusSource(source: String): StatusSource? =
-        sources.firstOrNull { it.optString("source") == source }?.let(StatusSource::fromJson)
+        statusSources.firstOrNull { it.source == source }
 }
 
 class NativeApiError(

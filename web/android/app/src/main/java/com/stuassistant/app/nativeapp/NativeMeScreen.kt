@@ -73,6 +73,7 @@ fun NativeMeScreen(
     val bound = remember(s.boundSources, s.user) {
         s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
     }
+    val statusSources = remember(s.sources) { s.statusSources }
     val sourceNames = mapOf(
         "public" to "学校官网通知（公开）",
         "jw" to "本部教务（本机直连）",
@@ -180,7 +181,7 @@ fun NativeMeScreen(
                 },
                 onExitPreview = {
                     action {
-                        store.exitPreview()
+                        withContext(Dispatchers.IO) { store.exitPreview() }
                         onSignOut()
                     }
                 },
@@ -329,7 +330,7 @@ fun NativeMeScreen(
 
                     CampusNetworkDiagCard(
                         snapshot = s.campusNetwork,
-                        sources = s.statusSources,
+                        sources = statusSources,
                         onRecheck = { store.checkCampusConnection(force = true) },
                         onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
                         onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
@@ -368,7 +369,7 @@ fun NativeMeScreen(
                                 add("public")
                                 listOf("jw", "mystu", "med", "manual").forEach { if (it in bound) add(it) }
                             }
-                            val bySource = s.statusSources.associateBy { it.source }
+                            val bySource = remember(statusSources) { statusSources.associateBy { it.source } }
                             val rows = watched.map { key ->
                                 bySource[key] ?: StatusSource(
                                     source = key,

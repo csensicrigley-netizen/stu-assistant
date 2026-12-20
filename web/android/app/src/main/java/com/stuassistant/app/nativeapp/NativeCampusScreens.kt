@@ -66,10 +66,11 @@ fun NativeCampusScreen(
     var section by rememberSaveable {
         mutableStateOf(initialSection.takeIf { it in sectionOrder } ?: "home")
     }
+    var showAllServices by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(initialSection) {
         section = initialSection.takeIf { it in sectionOrder } ?: "home"
     }
-    CampusAutoProbeEffect(store, s, enabled = section == "life")
+    CampusAutoProbeEffect(store, s, enabled = section == "life" || (section == "home" && showAllServices))
     val active = campusForeground()
     val now = campusNow(active)
     val currentIdx = sectionOrder.indexOf(section).coerceAtLeast(0)
@@ -172,13 +173,9 @@ fun NativeCampusScreen(
                         "home" -> CampusHome(
                             s = s,
                             now = now,
+                            showAllServices = showAllServices,
+                            onToggleAllServices = { showAllServices = !showAllServices },
                             onSelectSection = ::selectSection,
-                            onEnsureNetworkCheck = {
-                                val latest = store.state.value
-                                if (!latest.preview && shouldAutoProbeOnScreen(latest.campusNetwork)) {
-                                    store.checkCampusConnection(force = false)
-                                }
-                            },
                         )
                         "life" -> CampusLife(store, s, now, active)
                         "calendar" -> CampusCalendar(now)
@@ -194,20 +191,13 @@ fun NativeCampusScreen(
 private fun CampusHome(
     s: NativeState,
     now: AcademicMoment,
+    showAllServices: Boolean,
+    onToggleAllServices: () -> Unit,
     onSelectSection: (String) -> Unit,
-    onEnsureNetworkCheck: () -> Unit = {},
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
     val context = LocalContext.current
-    var showAllServices by rememberSaveable { mutableStateOf(false) }
-
-    LaunchedEffect(showAllServices, s.preview, s.campusNetwork.route.revision) {
-        if (showAllServices && !s.preview && shouldAutoProbeOnScreen(s.campusNetwork)) {
-            delay(CAMPUS_UI_AUTO_PROBE_SETTLE_MS)
-            onEnsureNetworkCheck()
-        }
-    }
 
     val quickServices = listOf(
         Triple("图书馆", "book") { onSelectSection("life") },
@@ -225,7 +215,7 @@ private fun CampusHome(
             NText("常用服务", 19, bold = true)
             NButton(
                 label = if (showAllServices) "收起" else "全部服务",
-                onClick = { showAllServices = !showAllServices },
+                onClick = onToggleAllServices,
                 haptic = NativeButtonHaptic.Navigation,
             )
         }
@@ -802,23 +792,26 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
             delay(120_000)
         }
     }
-    val places = linkedMapOf<String, CampusPlace>()
-    charging.forEach { charge ->
-        val group = places.getOrPut(charge.device.location) { CampusPlace(charge.device.location) }
-        if (charge.unavailable != null) {
-            group.missing++
-            group.live = false
-        } else {
-            group.free += charge.free
-            group.total += charge.total
-            group.live = group.live && charge.live
-            charge.at?.let { if (group.at == null || it < group.at!!) group.at = it }
+    val (places, sortedPlaces, liveCount, allLive, hasSamples) = remember(charging) {
+        val grouped = linkedMapOf<String, CampusPlace>()
+        charging.forEach { charge ->
+            val group = grouped.getOrPut(charge.device.location) { CampusPlace(charge.device.location) }
+            if (charge.unavailable != null) {
+                group.missing++
+                group.live = false
+            } else {
+                group.free += charge.free
+                group.total += charge.total
+                group.live = group.live && charge.live
+                charge.at?.let { if (group.at == null || it < group.at!!) group.at = it }
+            }
         }
+        val sorted = grouped.values.sortedByDescending { it.free }
+        val live = charging.count { it.live }
+        val all = charging.isNotEmpty() && live == charging.size
+        val samples = charging.any { !it.live && it.unavailable == null }
+        CampusChargingSummary(grouped, sorted, live, all, samples)
     }
-    val sortedPlaces = places.values.sortedByDescending { it.free }
-    val liveCount = charging.count { it.live }
-    val allLive = charging.isNotEmpty() && liveCount == charging.size
-    val hasSamples = charging.any { !it.live && it.unavailable == null }
     val context = LocalContext.current
 
     val utilitySectionNote = when {
@@ -1091,7 +1084,7 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
         }
     }
 
-    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s, now, active, tones.leaf) }
+    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf) }
 
     CampusSection("到桑浦山校区", icon = "pin") {
         NCard {
@@ -1213,10 +1206,18 @@ private fun CampusSkeletonGrid(count: Int, columns: Int, height: Int) {
     }
 }
 
+private data class CampusChargingSummary(
+    val places: Map<String, CampusPlace>,
+    val sortedPlaces: List<CampusPlace>,
+    val liveCount: Int,
+    val allLive: Boolean,
+    val hasSamples: Boolean,
+)
+
 @Composable
 private fun CampusBusBoard(
     store: NativeStore,
-    s: NativeState,
+    server: String,
     now: AcademicMoment,
     active: Boolean,
     leafColor: Color,
@@ -1224,7 +1225,7 @@ private fun CampusBusBoard(
     val c = LocalNativeColors.current
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf(false) }
-    LaunchedEffect(store, s.server, active) {
+    LaunchedEffect(store, server, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
@@ -1373,9 +1374,13 @@ private fun CampusEntrances(network: CampusNetworkSnapshot) {
     val context = LocalContext.current
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val groupedEntrances = remember {
+        listOf("学习", "缴费", "办事", "生活").map { group ->
+            group to campusEntrances.filter { it.group == group }
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        listOf("学习", "缴费", "办事", "生活").forEach { group ->
-            val groupEntries = campusEntrances.filter { it.group == group }
+        groupedEntrances.forEach { (group, groupEntries) ->
             val hasCampusOnly = groupEntries.any { it.campusOnly }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 NText(group, 13, bold = true, muted = true, maxLines = 1, softWrap = false)

@@ -25,6 +25,8 @@ internal class NativeSecureStorage(context: Context) {
     private val cacheDirectory by lazy {
         File(appContext.noBackupFilesDir, CACHE_DIRECTORY_NAME)
     }
+    @Volatile
+    private var cachedKey: SecretKey? = null
 
     fun read(key: String): JSONObject? = guarded("secure_storage", "安全数据读取失败") {
         if (!preferences.contains(key)) return@guarded null
@@ -100,40 +102,53 @@ internal class NativeSecureStorage(context: Context) {
     }
 
     private fun encrypt(value: JSONObject, domain: String, identity: String): String {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        // The Keystore provider generates a fresh random IV; never reuse a caller IV.
-        cipher.init(Cipher.ENCRYPT_MODE, encryptionKey(create = true))
-        cipher.updateAAD(aad(domain, identity))
-        val encrypted = cipher.doFinal(value.toString().toByteArray(Charsets.UTF_8))
-        val iv = cipher.iv
-        check(iv.size == IV_BYTES)
-        return JSONObject()
-            .put("version", FORMAT_VERSION)
-            .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
-            .put("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP))
-            .toString()
+        return try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            // The Keystore provider generates a fresh random IV; never reuse a caller IV.
+            cipher.init(Cipher.ENCRYPT_MODE, encryptionKey(create = true))
+            cipher.updateAAD(aad(domain, identity))
+            val encrypted = cipher.doFinal(value.toString().toByteArray(Charsets.UTF_8))
+            val iv = cipher.iv
+            check(iv.size == IV_BYTES)
+            JSONObject()
+                .put("version", FORMAT_VERSION)
+                .put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                .put("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .toString()
+        } catch (error: Exception) {
+            cachedKey = null
+            throw error
+        }
     }
 
     private fun decrypt(encoded: String, domain: String, identity: String): JSONObject {
-        val envelope = JSONObject(encoded)
-        check(envelope.getInt("version") == FORMAT_VERSION)
-        val iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP)
-        val encrypted = Base64.decode(envelope.getString("ciphertext"), Base64.NO_WRAP)
-        check(iv.size == IV_BYTES && encrypted.size >= TAG_BITS / 8)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, encryptionKey(create = false), GCMParameterSpec(TAG_BITS, iv))
-        cipher.updateAAD(aad(domain, identity))
-        return JSONObject(String(cipher.doFinal(encrypted), Charsets.UTF_8))
+        return try {
+            val envelope = JSONObject(encoded)
+            check(envelope.getInt("version") == FORMAT_VERSION)
+            val iv = Base64.decode(envelope.getString("iv"), Base64.NO_WRAP)
+            val encrypted = Base64.decode(envelope.getString("ciphertext"), Base64.NO_WRAP)
+            check(iv.size == IV_BYTES && encrypted.size >= TAG_BITS / 8)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, encryptionKey(create = false), GCMParameterSpec(TAG_BITS, iv))
+            cipher.updateAAD(aad(domain, identity))
+            JSONObject(String(cipher.doFinal(encrypted), Charsets.UTF_8))
+        } catch (error: Exception) {
+            cachedKey = null
+            throw error
+        }
     }
 
     private fun aad(domain: String, identity: String): ByteArray =
         "stu.native.storage.v$FORMAT_VERSION\u0000$domain\u0000$identity".toByteArray(Charsets.UTF_8)
 
     private fun encryptionKey(create: Boolean): SecretKey {
+        cachedKey?.let { return it }
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         if (keyStore.containsAlias(KEY_ALIAS)) {
-            return keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            val loaded = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
                 ?: throw IllegalStateException("Invalid storage key")
+            cachedKey = loaded
+            return loaded
         }
         // Restored ciphertext without its device-bound Keystore key must not be
         // silently replaced. The caller can explicitly remove the affected data.
@@ -148,10 +163,12 @@ internal class NativeSecureStorage(context: Context) {
             .setRandomizedEncryptionRequired(true)
             .setUserAuthenticationRequired(false)
             .build()
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).run {
+        val generated = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER).run {
             init(specification)
             generateKey()
         }
+        cachedKey = generated
+        return generated
     }
 
     private fun hasCiphertext(): Boolean {

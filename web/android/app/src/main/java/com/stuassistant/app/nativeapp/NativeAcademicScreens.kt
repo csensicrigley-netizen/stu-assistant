@@ -435,7 +435,7 @@ private fun AcademicMode(store: NativeStore, s: NativeState, onConnect: () -> Un
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     val label = academicCalmModeLabel(s)
-    LaunchedEffect(s.syncing, s.campusNetwork.checkedAtMs) {
+    LaunchedEffect(s.syncing) {
         if (s.syncing) error = null
     }
     Column(horizontalAlignment = Alignment.End) {
@@ -539,11 +539,16 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
     val next = blocks.firstOrNull { it.startMin > now.minutes }
     val later = if (current == null && next == null) AcademicTimetable.nextClass(doc, now.date, 24 * 60) else null
     val waiting = !s.sample && doc == null
-    val tasks = s.tasks.map(AcademicRecords::task)
-        .filter { it.id !in s.done && AcademicRecords.bucket(it, now.ms) in listOf("overdue", "today", "soon") }
-        .sortedBy { it.dueMs ?: 0 }
-        .take(4)
-    val notices = s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)
+    val tasks = remember(s.tasks, s.done, now.ms) {
+        s.tasks.map(AcademicRecords::task)
+            .filter { it.id !in s.done && AcademicRecords.bucket(it, now.ms) in listOf("overdue", "today", "soon") }
+            .sortedBy { it.dueMs ?: 0 }
+            .take(4)
+    }
+    val notices = remember(s.notices) {
+        s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)
+    }
+    val lastSuccessMs = remember(s.sources, s.syncedAt) { campusLastSuccessMs(s) }
     val milestones = AcademicCalendar.milestones(now.date, 2)
     var open by remember { mutableStateOf<AcademicCourseSelection?>(null) }
     var showDigest by rememberSaveable { mutableStateOf(false) }
@@ -584,14 +589,14 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
         if (!waiting && !s.sample && reconnect.isEmpty()) {
             CampusCalmCachedStrip(
                 snapshot = s.campusNetwork,
-                lastSuccessMs = campusLastSuccessMs(s),
+                lastSuccessMs = lastSuccessMs,
                 onOpenSettings = { onNavigate("me") },
             )
         }
 
         if (waiting) NCard {
             val busy = s.syncing || s.loading
-            val calmNetNote = campusCalmCachedHint(s.campusNetwork, campusLastSuccessMs(s))
+            val calmNetNote = campusCalmCachedHint(s.campusNetwork, lastSuccessMs)
             NTag(
                 when {
                     busy -> "正在本机直连读取"

@@ -7,12 +7,15 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import androidx.compose.runtime.Immutable
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,10 +35,11 @@ enum class CampusTransport {
  * Immutable snapshot of the OS default network route seen by this app.
  *
  * [revision] strictly increases process-wide whenever a routing-relevant property changes
- * (active network, transport, captive portal flag, validation state, link properties / proxy /
- * private DNS, or blocked state). [validated] is recorded only as a hint and NEVER gates
- * intranet probes.
+ * (active network, transport, captive portal flag, routing link properties / proxy / private DNS,
+ * or blocked state). [validated] is recorded only as an informational hint and NEVER triggers
+ * revision bumps or gates intranet probes.
  */
+@Immutable
 data class CampusRouteSnapshot(
     val revision: Long,
     val transport: CampusTransport,
@@ -68,7 +72,33 @@ interface CampusRouteObserver : AutoCloseable {
     }
 }
 
-/** Pure-Kotlin route fingerprint used by [CampusRouteTracker] so revision/stamp logic is JVM-testable. */
+/** Normalized routing-impacting link key; ignores IPv6 SLAAC/DHCP/MTU churn. */
+internal data class NormalizedLinkKey(
+    val httpProxy: String?,
+    val privateDnsActive: Boolean,
+    val interfaceName: String?,
+    val dnsServers: List<String>,
+)
+
+internal fun normalizeLinkKey(
+    httpProxy: String?,
+    privateDnsActive: Boolean,
+    interfaceName: String?,
+    dnsServers: List<String>,
+): NormalizedLinkKey = NormalizedLinkKey(
+    httpProxy = httpProxy?.takeIf { it.isNotBlank() },
+    privateDnsActive = privateDnsActive,
+    interfaceName = interfaceName?.takeIf { it.isNotBlank() },
+    dnsServers = dnsServers.filter { it.isNotBlank() },
+)
+
+/**
+ * Pure-Kotlin route fingerprint used by [CampusRouteTracker] so revision/stamp logic is JVM-testable.
+ *
+ * [validated] is intentionally excluded from [equals] and [hashCode]: it is kept informational on
+ * [CampusRouteSnapshot] and must never trigger a route revision bump or probe cancellation when
+ * Android flips `NET_CAPABILITY_VALIDATED` ~200-800ms after Wi-Fi/cellular attach.
+ */
 internal data class CampusRouteFingerprint(
     val networkKey: Any?,
     val transport: CampusTransport,
@@ -77,9 +107,89 @@ internal data class CampusRouteFingerprint(
     val blocked: Boolean,
     val hasHttpProxy: Boolean,
     val privateDnsActive: Boolean,
-    val validated: Boolean,
+    val validated: Boolean = false,
     val networkHandle: Long = 0L,
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CampusRouteFingerprint) return false
+        return networkKey == other.networkKey &&
+            transport == other.transport &&
+            linkKey == other.linkKey &&
+            captivePortal == other.captivePortal &&
+            blocked == other.blocked &&
+            hasHttpProxy == other.hasHttpProxy &&
+            privateDnsActive == other.privateDnsActive &&
+            networkHandle == other.networkHandle
+    }
+
+    override fun hashCode(): Int {
+        var result = networkKey?.hashCode() ?: 0
+        result = 31 * result + transport.hashCode()
+        result = 31 * result + (linkKey?.hashCode() ?: 0)
+        result = 31 * result + captivePortal.hashCode()
+        result = 31 * result + blocked.hashCode()
+        result = 31 * result + hasHttpProxy.hashCode()
+        result = 31 * result + privateDnsActive.hashCode()
+        result = 31 * result + networkHandle.hashCode()
+        return result
+    }
+}
+
+internal const val DEFAULT_LOST_OFFLINE_GRACE_MS = 300L
+
+/**
+ * Absorbs brief transient `onLost` gaps during Wi-Fi <-> Cellular handoff without delaying
+ * [CampusRouteTracker.breakStamp] for in-flight HTTP guards.
+ */
+internal class CampusLostGraceController(
+    private val scope: CoroutineScope,
+    private val tracker: CampusRouteTracker,
+    private val readRoute: () -> CampusRouteFingerprint,
+    private val graceMs: Long = DEFAULT_LOST_OFFLINE_GRACE_MS,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
+) {
+    private val lock = Any()
+    private var pendingLostJob: Job? = null
+
+    fun onLost(matchesCurrent: Boolean) {
+        if (tracker.isClosed) return
+        if (matchesCurrent) {
+            tracker.breakStamp()
+        }
+        synchronized(lock) {
+            if (tracker.isClosed) return
+            pendingLostJob?.cancel()
+            pendingLostJob = scope.launch {
+                delayFn(graceMs)
+                if (!tracker.isClosed) {
+                    tracker.capture(readRoute)
+                }
+            }
+        }
+    }
+
+    fun onImmediateChange(breakStamp: Boolean) {
+        if (tracker.isClosed) return
+        if (breakStamp) {
+            tracker.breakStamp()
+        }
+        synchronized(lock) {
+            pendingLostJob?.cancel()
+            pendingLostJob = null
+        }
+        if (!tracker.isClosed) {
+            scope.launch { tracker.capture(readRoute) }
+        }
+    }
+
+    fun cancel() {
+        synchronized(lock) {
+            pendingLostJob?.cancel()
+            pendingLostJob = null
+        }
+    }
+}
 
 /**
  * Thread-safe route revision & stamp state machine shared by [AndroidCampusRouteObserver] and JVM tests.
@@ -230,64 +340,77 @@ class AndroidCampusRouteObserver private constructor(
     @Volatile
     private var blockedNetwork: Network? = null
     private val tracker = CampusRouteTracker(onRouteChanged = onRouteChanged)
+    private val graceController = CampusLostGraceController(
+        scope = scope,
+        tracker = tracker,
+        readRoute = ::readRoute,
+    )
     override val changes: StateFlow<CampusRouteSnapshot> = tracker.changes
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            synchronized(callbackLock) {
+            val shouldBreak = synchronized(callbackLock) {
                 if (tracker.isClosed) return
-                if (tracker.currentFingerprint()?.networkKey != network) tracker.breakStamp()
+                tracker.currentFingerprint()?.networkKey != network
             }
-            invalidate()
+            graceController.onImmediateChange(breakStamp = shouldBreak)
         }
 
         override fun onLost(network: Network) {
+            val matchesCurrent: Boolean
+            val shouldSchedule: Boolean
             synchronized(callbackLock) {
                 if (tracker.isClosed) return
                 if (blockedNetwork == network) blockedNetwork = null
-                if (tracker.currentFingerprint()?.networkKey == network) tracker.breakStamp()
+                val previous = tracker.currentFingerprint()
+                matchesCurrent = previous?.networkKey == network
+                shouldSchedule = previous == null || matchesCurrent
             }
-            invalidate()
+            if (shouldSchedule) {
+                graceController.onLost(matchesCurrent = matchesCurrent)
+            }
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             var changed = false
+            var shouldBreak = false
             synchronized(callbackLock) {
                 if (tracker.isClosed) return
                 val previous = tracker.currentFingerprint()
                 if (previous != null && previous.networkKey == network) {
                     val nextTransport = classifyTransport(capabilities)
                     val nextPortal = isCaptivePortal(capabilities)
-                    val nextValidated = isValidated(capabilities)
                     if (previous.transport != nextTransport ||
-                        previous.captivePortal != nextPortal ||
-                        previous.validated != nextValidated
+                        previous.captivePortal != nextPortal
                     ) {
-                        tracker.breakStamp()
+                        shouldBreak = true
                         changed = true
                     }
                 } else {
                     changed = true
                 }
             }
-            if (changed) invalidate()
+            if (changed) graceController.onImmediateChange(breakStamp = shouldBreak)
         }
 
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
             var changed = false
+            var shouldBreak = false
+            val nextLinkKey = normalizeLinkProperties(properties)
             synchronized(callbackLock) {
                 if (tracker.isClosed) return
                 val previous = tracker.currentFingerprint()
-                if (previous == null || (previous.networkKey == network && previous.linkKey != properties)) {
-                    if (previous != null) tracker.breakStamp()
+                if (previous == null || (previous.networkKey == network && previous.linkKey != nextLinkKey)) {
+                    shouldBreak = previous != null
                     changed = true
                 }
             }
-            if (changed) invalidate()
+            if (changed) graceController.onImmediateChange(breakStamp = shouldBreak)
         }
 
         override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
             var changed = false
+            var shouldBreak = false
             synchronized(callbackLock) {
                 if (tracker.isClosed) return
                 if (blocked) {
@@ -297,11 +420,11 @@ class AndroidCampusRouteObserver private constructor(
                 }
                 val previous = tracker.currentFingerprint()
                 if (previous == null || (previous.networkKey == network && previous.blocked != blocked)) {
-                    if (previous != null) tracker.breakStamp()
+                    shouldBreak = previous != null
                     changed = true
                 }
             }
-            if (changed) invalidate()
+            if (changed) graceController.onImmediateChange(breakStamp = shouldBreak)
         }
     }
 
@@ -355,7 +478,7 @@ class AndroidCampusRouteObserver private constructor(
             CampusRouteFingerprint(
                 networkKey = network,
                 transport = classifyTransport(capabilities),
-                linkKey = link,
+                linkKey = normalizeLinkProperties(link),
                 captivePortal = isCaptivePortal(capabilities),
                 blocked = blockedNetwork == network,
                 hasHttpProxy = link?.httpProxy != null,
@@ -382,6 +505,7 @@ class AndroidCampusRouteObserver private constructor(
     )
 
     override fun close() {
+        graceController.cancel()
         if (!tracker.close()) return
         if (registered) {
             runCatching { manager?.unregisterNetworkCallback(callback) }
@@ -411,6 +535,22 @@ class AndroidCampusRouteObserver private constructor(
 
         private fun isPrivateDnsActive(properties: LinkProperties?): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && properties?.isPrivateDnsActive == true
+
+        private fun normalizeLinkProperties(properties: LinkProperties?): NormalizedLinkKey? {
+            if (properties == null) return null
+            val proxyKey = properties.httpProxy?.let { proxy ->
+                "${proxy.host.orEmpty()}:${proxy.port}:${proxy.pacFileUrl?.toString().orEmpty()}"
+            }
+            val dnsList = runCatching {
+                properties.dnsServers.mapNotNull { it.hostAddress }
+            }.getOrDefault(emptyList())
+            return normalizeLinkKey(
+                httpProxy = proxyKey,
+                privateDnsActive = isPrivateDnsActive(properties),
+                interfaceName = properties.interfaceName,
+                dnsServers = dnsList,
+            )
+        }
 
         private fun networkHandleOf(network: Network): Long =
             runCatching { network.networkHandle }.getOrDefault(0L)

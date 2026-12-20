@@ -52,7 +52,7 @@ class NativeActivity:ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        store=NativeStore(applicationContext);feedback=NativeFeedback(this)
+        store=NativeStore(applicationContext,autoStartInitRefresh=false);feedback=NativeFeedback(this)
         LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
         if(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE !=0) {
             AcademicClock.setPreviewTime(intent.getStringExtra("now"))
@@ -237,9 +237,13 @@ class NativeActivity:ComponentActivity() {
                 // from its previous animated position.
                 if(showBottomNavigation) {
                     val current=if(route=="import"||route=="medical")"me"else route.substringBefore(':')
-                    val urgent=s.tasks.map(AcademicRecords::task).count {it.id !in s.done&&AcademicRecords.bucket(it) in listOf("today","overdue")}
-                    val boundSet=s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
-                    val reconnect=s.sources.count {it.optString("state")=="need_login"&&it.optString("source") in boundSet}
+                    val urgent=remember(s.tasks,s.done,resumeEpoch) {
+                        s.tasks.map(AcademicRecords::task).count {it.id !in s.done&&AcademicRecords.bucket(it) in listOf("today","overdue")}
+                    }
+                    val reconnect=remember(s.sources,s.boundSources,s.user) {
+                        val boundSet=s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
+                        s.sources.count {it.optString("state")=="need_login"&&it.optString("source") in boundSet}
+                    }
                     val tabs=listOf(GlassNavigationTab("today","今天"),GlassNavigationTab("week","课表"),GlassNavigationTab("items","事项",urgent),GlassNavigationTab("campus","校园"),GlassNavigationTab("me","我的",reconnect))
                     val navRetract by animateFloatAsState(
                         targetValue = if (retractBottomNavigation) 1f else 0f,

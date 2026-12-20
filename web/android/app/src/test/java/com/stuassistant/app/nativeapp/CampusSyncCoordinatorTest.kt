@@ -227,6 +227,10 @@ class CampusSyncCoordinatorTest {
         assertFalse(NativeStore.sameRouteProperties(beforeBg, switchedAfterBg))
         assertFalse("Distinct Wi-Fi networkHandles must be detected as a background switch", NativeStore.sameRouteProperties(switchedAfterBg, switchedWifiAfterBg))
         assertTrue(NativeStore.sameRouteProperties(switchedAfterBg, switchedAfterBg.copy(revision = 9L)))
+        assertTrue(
+            "validated hint flip on identical Wi-Fi must not count as a route switch",
+            NativeStore.sameRouteProperties(switchedAfterBg, switchedAfterBg.copy(revision = 10L, validated = false)),
+        )
 
         val changedWhileBg = !NativeStore.sameRouteProperties(beforeBg, switchedAfterBg)
         val bgResume = NativeStore.resolveRouteTransition(

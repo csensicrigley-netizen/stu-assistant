@@ -99,14 +99,18 @@ class NativeStore internal constructor(
     )
     private val api = NativeApi()
     private val lock = Any()
+    private val routeLock = Any()
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
     private val planMutex = Mutex()
     private val calendarWriteMutex = Mutex()
     private var generation = 0L
+    @Volatile
     private var closed = false
+    @Volatile
     private var inForeground = false
     private var countedForeground = false
+    private var routeStartJob: Job? = null
     private var routeObserver: CampusRouteObserver? = null
     private var routeCollectJob: Job? = null
     private var routeRecoveryJob: Job? = null
@@ -114,7 +118,9 @@ class NativeStore internal constructor(
     private var probeJob: Deferred<CampusProbeReport?>? = null
     private var probeJobRevision: Long = -1L
     private var lastObservedRouteRevision: Long = -1L
+    private var observedObserverRevision: Long = -1L
     private var lastBackgroundedRoute: CampusRouteSnapshot? = null
+    private var lastRealRouteChangeAtMs: Long = 0L
     private var observedStorageEpoch: Long = storageMutationEpoch.get()
     private val lastFailureCheckedRevision = hashMapOf<String, Long>()
     private var raw = JSONObject()
@@ -133,46 +139,75 @@ class NativeStore internal constructor(
 
     /** Starts observing OS default network transitions while the UI is in the foreground. */
     fun startRouteMonitoring() {
-        val observer: CampusRouteObserver
-        val prevBackgroundRoute: CampusRouteSnapshot?
-        synchronized(lock) {
+        backgroundCatchUpJob.getAndSet(null)?.cancel()
+        synchronized(routeLock) {
             if (closed) return
             inForeground = true
             if (!countedForeground) {
                 countedForeground = true
                 activeForegroundCount.incrementAndGet()
             }
+            routeStartJob?.cancel()
+            routeStartJob = null
             if (state.value.preview) return
-            prevBackgroundRoute = lastBackgroundedRoute
-            lastBackgroundedRoute = null
-            val existing = routeObserver
-            observer = if (existing != null) {
-                existing
-            } else {
-                // Observe strictly via `observer.changes` flow (single subscription, zero duplicate delivery).
-                val created = routeObserverForTests ?: AndroidCampusRouteObserver(app, jobs)
-                routeObserver = created
-                created
+            routeStartJob = jobs.launch(Dispatchers.IO) {
+                startRouteMonitoringSync()
             }
         }
+    }
+
+    private fun startRouteMonitoringSync() {
+        if (closed || !inForeground || state.value.preview) return
         // Cancel any in-flight background catch-up immediately so it cannot race with foreground I/O,
         // then reconcile any disk writes made while the app was backgrounded.
         backgroundCatchUpJob.getAndSet(null)?.cancel()
         CampusSyncScheduler.cancel(app)
         jobs.launch { runCatching { awaitBackgroundCatchUpAndReload() } }
 
+        val existing = synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            routeObserver ?: routeObserverForTests
+        }
+        val observer: CampusRouteObserver = if (existing != null) {
+            existing
+        } else {
+            // Construct outside routeLock so ConnectivityManager Binder IPC never stalls Main.
+            val created = AndroidCampusRouteObserver(app, jobs)
+            val adopted = synchronized(routeLock) {
+                if (closed || !inForeground || state.value.preview) {
+                    null
+                } else {
+                    routeObserver ?: created.also { routeObserver = it }
+                }
+            }
+            if (adopted !== created) {
+                runCatching { created.close() }
+            }
+            adopted ?: return
+        }
+
+        val prevBackgroundRoute = synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            lastBackgroundedRoute.also { lastBackgroundedRoute = null }
+        }
+
         val initialSnap = runCatching { observer.capture() }.getOrNull()
         if (initialSnap != null) {
+            val sameOnResume = prevBackgroundRoute != null &&
+                prevBackgroundRoute.revision > 0L &&
+                sameRouteProperties(prevBackgroundRoute, initialSnap)
             val changedWhileBackgrounded = prevBackgroundRoute != null &&
                 !sameRouteProperties(prevBackgroundRoute, initialSnap)
             handleRouteChanged(
                 snap = initialSnap,
-                initial = !changedWhileBackgrounded && lastObservedRouteRevision < 0L,
+                initial = !changedWhileBackgrounded && synchronized(routeLock) { lastObservedRouteRevision < 0L },
                 forceRealChange = changedWhileBackgrounded,
+                preserveRouteOnNoOpResume = sameOnResume,
             )
         }
-        synchronized(lock) {
-            if (closed || !inForeground) return
+        synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            if (routeObserver !== observer && routeObserverForTests !== observer) return
             routeCollectJob?.cancel()
             routeCollectJob = jobs.launch {
                 observer.changes.collect { snap ->
@@ -184,13 +219,15 @@ class NativeStore internal constructor(
 
     /** Stops foreground route observation and cancels pending route-recovery debounces. */
     fun stopRouteMonitoring() {
-        val toClose: CampusRouteObserver? = synchronized(lock) {
+        val toClose: CampusRouteObserver? = synchronized(routeLock) {
             inForeground = false
             if (countedForeground) {
                 countedForeground = false
                 activeForegroundCount.decrementAndGet()
             }
             lastBackgroundedRoute = state.value.campusNetwork.route
+            routeStartJob?.cancel()
+            routeStartJob = null
             routeRecoveryJob?.cancel()
             routeRecoveryJob = null
             routeCollectJob?.cancel()
@@ -198,13 +235,14 @@ class NativeStore internal constructor(
             activeAutoSyncJob?.cancel()
             activeAutoSyncJob = null
             if (routeObserverForTests == null) {
-                lastObservedRouteRevision = -1L
                 routeObserver.also { routeObserver = null }
             } else {
                 null
             }
         }
-        runCatching { toClose?.close() }
+        if (toClose != null) {
+            cleanupScope.launch { runCatching { toClose.close() } }
+        }
     }
 
     /**
@@ -212,35 +250,59 @@ class NativeStore internal constructor(
      * or cancels any pending job when everything is already up-to-date.
      */
     fun onAppBackgrounded() {
-        val deferred = synchronized(lock) {
-            if (closed || state.value.preview) emptySet() else deferredStore.read()
+        if (closed) return
+        val previewSnapshot = state.value.preview
+        jobs.launch(Dispatchers.IO) {
+            if (closed || inForeground) return@launch
+            val deferred = if (previewSnapshot || state.value.preview) emptySet() else deferredStore.read()
+            if (closed || inForeground) return@launch
+            scheduleBackgroundCatchUp(app, deferred)
         }
-        scheduleBackgroundCatchUp(app, deferred)
+    }
+
+    /** Remaining settle debounce window after a live route switch (0ms on an already-settled route). */
+    internal fun routeSettleRemainingMs(): Long {
+        val changedAt = synchronized(routeLock) { lastRealRouteChangeAtMs }
+        if (changedAt <= 0L) return 0L
+        val elapsed = clockMs() - changedAt
+        return (CAMPUS_UI_AUTO_PROBE_SETTLE_MS - elapsed).coerceAtLeast(0L)
     }
 
     /** Runs an anonymous HTTPS campus/source reachability check and updates `state.campusNetwork`. */
     fun checkCampusConnection(force: Boolean = true) {
-        val owner = try {
-            session()
-        } catch (_: NativeApiError) {
-            return
-        }
-        val launched: Deferred<CampusProbeReport?> = synchronized(lock) {
-            if (closed || state.value.preview) return
-            val currentRev = state.value.campusNetwork.route.revision.takeIf { it > 0L }
+        launchCampusProbe(force = force)
+    }
+
+    private fun launchCampusProbe(
+        force: Boolean,
+        targets: Set<String> = CampusNetworkProbe.ALL_SOURCES,
+        expectedRevision: Long? = null,
+    ): Deferred<CampusProbeReport?>? {
+        val launched: Deferred<CampusProbeReport?> = synchronized(routeLock) {
+            if (closed || state.value.preview) return null
+            val currentRev = expectedRevision
+                ?: state.value.campusNetwork.route.revision.takeIf { it > 0L }
                 ?: lastObservedRouteRevision
             val existing = probeJob
-            if (!force && existing != null && existing.isActive && probeJobRevision == currentRev) {
-                return
+            if (!force && existing != null && existing.isActive &&
+                (probeJobRevision == currentRev || probeJobRevision < 0L)
+            ) {
+                return existing
             }
             existing?.cancel()
-            mutableState.value = state.value.copy(
-                campusNetwork = state.value.campusNetwork.copy(probing = true),
-            )
             var currentJob: Deferred<CampusProbeReport?>? = null
-            currentJob = jobs.async(start = CoroutineStart.LAZY) {
+            currentJob = jobs.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                var owner: NativeSession? = null
+                var setProbing = false
                 try {
-                    runCampusProbeOwned(owner, force = force, fromJob = currentJob)
+                    owner = session()
+                    runCampusProbeOwned(
+                        owner = owner,
+                        force = force,
+                        targets = targets,
+                        fromJob = currentJob,
+                        onProbingStarted = { setProbing = true },
+                    )
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: CampusRouteChangedException) {
@@ -250,7 +312,7 @@ class NativeStore internal constructor(
                     // Best-effort diagnostic; never crash or blast global error.
                     null
                 } finally {
-                    val isStillCurrent = synchronized(lock) {
+                    val isStillCurrent = synchronized(routeLock) {
                         if (probeJob === currentJob) {
                             probeJob = null
                             probeJobRevision = -1L
@@ -259,9 +321,13 @@ class NativeStore internal constructor(
                             false
                         }
                     }
-                    if (isStillCurrent) {
+                    if (isStillCurrent && setProbing && owner != null) {
                         update(owner) { current ->
-                            current.copy(campusNetwork = current.campusNetwork.copy(probing = false))
+                            if (current.campusNetwork.probing) {
+                                current.copy(campusNetwork = current.campusNetwork.copy(probing = false))
+                            } else {
+                                current
+                            }
                         }
                     }
                 }
@@ -271,6 +337,7 @@ class NativeStore internal constructor(
             currentJob
         }
         launched.start()
+        return launched
     }
 
     /**
@@ -317,12 +384,42 @@ class NativeStore internal constructor(
         force: Boolean,
         targets: Set<String> = CampusNetworkProbe.ALL_SOURCES,
         fromJob: Job? = null,
+        onProbingStarted: () -> Unit = {},
     ): CampusProbeReport? {
-        val existingObserver = synchronized(lock) { routeObserver ?: routeObserverForTests }
+        val existingObserver = synchronized(routeLock) { routeObserver ?: routeObserverForTests }
         val ephemeralObserver = if (existingObserver == null) AndroidCampusRouteObserver(app, jobs) else null
         val observer = existingObserver ?: ephemeralObserver!!
         return try {
-            val report = networkProbe.probe(observer, force = force, targets = targets)
+            val route = observer.capture()
+            val isCurrent = synchronized(routeLock) {
+                if (fromJob != null && probeJob !== fromJob) {
+                    false
+                } else {
+                    if (fromJob != null && probeJob === fromJob) {
+                        probeJobRevision = route.revision
+                    }
+                    true
+                }
+            }
+            if (!isCurrent) return null
+            // Avoid 1-frame probing flash when route short-circuits immediately (offline/blocked/portal).
+            if (route.isUsableForProbe) {
+                onProbingStarted()
+                update(owner) { current ->
+                    val stillCurrent = synchronized(routeLock) { fromJob == null || probeJob === fromJob }
+                    if (!stillCurrent || current.campusNetwork.probing) {
+                        current
+                    } else {
+                        current.copy(campusNetwork = current.campusNetwork.copy(probing = true))
+                    }
+                }
+            }
+            val report = networkProbe.probe(
+                route = route,
+                force = force,
+                targets = targets,
+                routeGuard = observer.guardFor(route.revision),
+            )
             applyProbeReport(owner, report, fromJob = fromJob)
             report
         } finally {
@@ -336,7 +433,9 @@ class NativeStore internal constructor(
         fromJob: Job? = null,
     ) {
         update(owner) { current ->
-            val activeProbe = probeJob
+            val (activeProbe, lastObsRev) = synchronized(routeLock) {
+                probeJob to lastObservedRouteRevision
+            }
             if (fromJob != null && activeProbe !== fromJob) {
                 return@update current
             }
@@ -344,25 +443,34 @@ class NativeStore internal constructor(
             val nextNet = applyProbeReportToSnapshot(
                 current = current.campusNetwork,
                 report = report,
-                lastObservedRouteRevision = lastObservedRouteRevision,
+                lastObservedRouteRevision = lastObsRev,
                 newerProbeActive = newerProbeActive,
                 deferredSources = deferredStore.read(),
                 breakerOpenReasons = reloginBreaker.openReasons(),
             )
-            if (nextNet === current.campusNetwork) current else current.copy(campusNetwork = nextNet)
+            if (nextNet === current.campusNetwork) {
+                current
+            } else {
+                synchronized(routeLock) {
+                    if (report.route.revision > lastObservedRouteRevision) {
+                        lastObservedRouteRevision = report.route.revision
+                    }
+                }
+                current.copy(campusNetwork = nextNet)
+            }
         }
     }
 
     private fun restoreRouteAfterStateReset() {
-        val shouldStartMonitoring = synchronized(lock) {
+        val shouldStartMonitoring = synchronized(routeLock) {
             if (closed || state.value.preview || !inForeground) return
             routeObserver == null
         }
         if (shouldStartMonitoring) {
-            startRouteMonitoring()
+            startRouteMonitoringSync()
             return
         }
-        val observer = synchronized(lock) {
+        val observer = synchronized(routeLock) {
             if (closed || state.value.preview || !inForeground) return
             routeObserver ?: routeObserverForTests
         } ?: return
@@ -374,35 +482,59 @@ class NativeStore internal constructor(
         snap: CampusRouteSnapshot,
         initial: Boolean,
         forceRealChange: Boolean = false,
+        preserveRouteOnNoOpResume: Boolean = false,
     ) {
         val shouldScheduleRecovery: Boolean
         val isRealRouteChange: Boolean
         synchronized(lock) {
             if (closed || state.value.preview) return
-            if (snap.revision <= lastObservedRouteRevision) return
-            val prevRev = lastObservedRouteRevision
-            lastObservedRouteRevision = snap.revision
-            val transition = resolveRouteTransition(
-                prevRevision = prevRev,
-                currentEnvironment = state.value.campusNetwork.environment,
-                snap = snap,
-                initial = initial,
-                forceRealChange = forceRealChange,
-                inForeground = inForeground,
-            )
+            var skipNoOpResume = false
+            var keepInflightProbe = false
+            val transition: RouteTransitionDecision
+            synchronized(routeLock) {
+                if (snap.revision <= observedObserverRevision) return
+                observedObserverRevision = snap.revision
+                val currentRoute = state.value.campusNetwork.route
+                if (preserveRouteOnNoOpResume && currentRoute.revision > 0L) {
+                    skipNoOpResume = true
+                    transition = RouteTransitionDecision(
+                        isRealRouteChange = false,
+                        nextEnvironment = state.value.campusNetwork.environment,
+                        shouldScheduleRecovery = false,
+                    )
+                } else {
+                    val prevRev = lastObservedRouteRevision
+                    lastObservedRouteRevision = snap.revision
+                    transition = resolveRouteTransition(
+                        prevRevision = prevRev,
+                        currentEnvironment = state.value.campusNetwork.environment,
+                        snap = snap,
+                        initial = initial,
+                        forceRealChange = forceRealChange,
+                        inForeground = inForeground,
+                    )
+                    if (transition.isRealRouteChange) {
+                        lastRealRouteChangeAtMs = clockMs()
+                        if (probeJob != null && probeJob?.isActive == true && probeJobRevision == snap.revision) {
+                            keepInflightProbe = true
+                        } else {
+                            probeJob?.cancel()
+                            probeJob = null
+                            probeJobRevision = -1L
+                        }
+                        routeRecoveryJob?.cancel()
+                        routeRecoveryJob = null
+                        activeAutoSyncJob?.cancel()
+                        activeAutoSyncJob = null
+                    }
+                }
+            }
+            if (skipNoOpResume) return
             isRealRouteChange = transition.isRealRouteChange
 
-            LocalSchoolHttp.onRouteRevisionChanged(snap.revision)
             if (isRealRouteChange) {
                 networkProbe.clearCooldowns()
                 lastFailureCheckedRevision.clear()
-                probeJob?.cancel()
-                probeJob = null
-                probeJobRevision = -1L
-                routeRecoveryJob?.cancel()
-                routeRecoveryJob = null
-                activeAutoSyncJob?.cancel()
-                activeAutoSyncJob = null
             }
 
             val currentNet = state.value.campusNetwork
@@ -414,7 +546,7 @@ class NativeStore internal constructor(
                     campusIntranetReachable = if (isRealRouteChange) null else currentNet.campusIntranetReachable,
                     sources = if (isRealRouteChange) emptyMap() else currentNet.sources,
                     checkedAtMs = if (isRealRouteChange) 0L else currentNet.checkedAtMs,
-                    probing = if (isRealRouteChange) false else currentNet.probing,
+                    probing = if (isRealRouteChange && !keepInflightProbe) false else currentNet.probing,
                     deferredSources = deferredStore.read(),
                     breakerOpenReasons = reloginBreaker.openReasons(),
                 ),
@@ -422,9 +554,15 @@ class NativeStore internal constructor(
             shouldScheduleRecovery = transition.shouldScheduleRecovery
         }
 
+        if (isRealRouteChange) {
+            jobs.launch(Dispatchers.IO) {
+                LocalSchoolHttp.onRouteRevisionChanged(snap.revision)
+            }
+        }
+
         if (shouldScheduleRecovery) {
             val expectedRevision = snap.revision
-            synchronized(lock) {
+            synchronized(routeLock) {
                 if (closed || !inForeground || lastObservedRouteRevision != expectedRevision) return
                 routeRecoveryJob?.cancel()
                 routeRecoveryJob = jobs.launch {
@@ -441,7 +579,7 @@ class NativeStore internal constructor(
         } catch (_: NativeApiError) {
             return
         }
-        val observer = synchronized(lock) {
+        val observer = synchronized(routeLock) {
             if (closed || !inForeground || state.value.preview) return
             routeObserver ?: routeObserverForTests
         } ?: return
@@ -470,7 +608,7 @@ class NativeStore internal constructor(
         }
 
         if (environment == null) {
-            val inflightProbe = synchronized(lock) {
+            val inflightProbe = synchronized(routeLock) {
                 probeJob?.takeIf { it.isActive && probeJobRevision == expectedRevision }
             }
             if (inflightProbe != null) {
@@ -497,18 +635,21 @@ class NativeStore internal constructor(
         if (environment == null) {
             val recheckedRoute = runCatching { observer.capture() }.getOrNull() ?: return
             if (recheckedRoute.revision != expectedRevision || !recheckedRoute.isUsableForProbe) return
+            // Share through launchCampusProbe so UI sees probing=true and manual taps deduplicate.
+            val recoveryProbe = launchCampusProbe(
+                force = true,
+                targets = CampusNetworkProbe.ALL_SOURCES,
+                expectedRevision = expectedRevision,
+            ) ?: return
             val report = try {
-                // Force-probe here so an earlier transient UI failure cached for 15s cannot poison recovery.
-                val probed = networkProbe.probe(observer, force = true)
-                applyProbeReport(owner, probed)
-                probed
+                recoveryProbe.await()
             } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: CampusRouteChangedException) {
+                currentCoroutineContext().ensureActive()
                 return
             } catch (_: Exception) {
                 return
-            }
+            } ?: return
+            if (report.route.revision != expectedRevision) return
             environment = report.environment
         }
 
@@ -534,7 +675,7 @@ class NativeStore internal constructor(
                 // Route recovery stays calm and silent.
             }
         }
-        synchronized(lock) {
+        synchronized(routeLock) {
             if (closed || lastObservedRouteRevision != expectedRevision) {
                 syncJob.cancel()
             } else {
@@ -544,11 +685,23 @@ class NativeStore internal constructor(
     }
 
     private fun currentRouteAndGuard(expectedRevision: Long? = null): Pair<CampusRouteSnapshot, (() -> Unit)?> {
-        val observer = synchronized(lock) { routeObserver ?: routeObserverForTests }
+        val (observer, obsRev) = synchronized(routeLock) {
+            (routeObserver ?: routeObserverForTests) to observedObserverRevision
+        }
         if (observer != null) {
             val snap = runCatching { observer.capture() }.getOrElse { state.value.campusNetwork.route }
+            val preservedRoute = state.value.campusNetwork.route
+            val effectiveSnap = if (expectedRevision == null &&
+                snap.revision == obsRev &&
+                preservedRoute.revision > 0L &&
+                sameRouteProperties(preservedRoute, snap)
+            ) {
+                snap.copy(revision = preservedRoute.revision)
+            } else {
+                snap
+            }
             val pinnedRevision = expectedRevision ?: snap.revision
-            return snap to observer.guardFor(pinnedRevision)
+            return effectiveSnap to observer.guardFor(pinnedRevision)
         }
         val fallback = state.value.campusNetwork.route
         return fallback to null
@@ -1354,13 +1507,17 @@ class NativeStore internal constructor(
     fun enterPreview() {
         synchronized(lock) {
             if (closed) return
-            probeJob?.cancel()
-            probeJob = null
-            probeJobRevision = -1L
-            routeRecoveryJob?.cancel()
-            routeRecoveryJob = null
-            activeAutoSyncJob?.cancel()
-            activeAutoSyncJob = null
+            synchronized(routeLock) {
+                routeStartJob?.cancel()
+                routeStartJob = null
+                probeJob?.cancel()
+                probeJob = null
+                probeJobRevision = -1L
+                routeRecoveryJob?.cancel()
+                routeRecoveryJob = null
+                activeAutoSyncJob?.cancel()
+                activeAutoSyncJob = null
+            }
             generation++
             val base = appearanceState(state.value.server).copy(
                 preview = true,
@@ -1383,7 +1540,12 @@ class NativeStore internal constructor(
         val shouldRestoreRoute = synchronized(lock) {
             if (closed || !state.value.preview) return
             generation++
-            lastObservedRouteRevision = -1L
+            synchronized(routeLock) {
+                lastObservedRouteRevision = -1L
+                observedObserverRevision = -1L
+                lastBackgroundedRoute = null
+                lastRealRouteChangeAtMs = 0L
+            }
             mutableState.value = loadLocalVault(state.value.server)
             inForeground
         }
@@ -1523,7 +1685,7 @@ class NativeStore internal constructor(
 
     /** Clears all on-device campus passwords, business cookies and MedJW session tokens while keeping cached timetables & items. */
     suspend fun clearCampusCredentials() = withContext(Dispatchers.IO) {
-        synchronized(lock) {
+        synchronized(routeLock) {
             if (closed) return@withContext
             routeRecoveryJob?.cancel()
             routeRecoveryJob = null
@@ -1572,8 +1734,10 @@ class NativeStore internal constructor(
 
     /** Wipes every local encrypted record (timetables, items, plans, credentials, cookies, legacy caches). */
     suspend fun resetAllLocalData() = withContext(Dispatchers.IO) {
-        synchronized(lock) {
+        synchronized(routeLock) {
             if (closed) return@withContext
+            routeStartJob?.cancel()
+            routeStartJob = null
             probeJob?.cancel()
             probeJob = null
             probeJobRevision = -1L
@@ -1608,7 +1772,12 @@ class NativeStore internal constructor(
                         try { op() } catch (err: Exception) { problem = "部分本地数据未能完全清除：${message(err)}" }
                     }
                     generation++
-                    lastObservedRouteRevision = -1L
+                    synchronized(routeLock) {
+                        lastObservedRouteRevision = -1L
+                        observedObserverRevision = -1L
+                        lastBackgroundedRoute = null
+                        lastRealRouteChangeAtMs = 0L
+                    }
                     lastFailureCheckedRevision.clear()
                     raw = JSONObject()
                     mutableState.value = appearanceState(server).copy(
@@ -1675,21 +1844,30 @@ class NativeStore internal constructor(
                 throw NativeApiError("invalid_input", 400, "未知刷新方式")
             }
             val quiet = how == "auto"
+            if (quiet && expectedRouteRevision == null) {
+                val pendingStart = synchronized(routeLock) { routeStartJob }
+                pendingStart?.join()
+            }
             awaitBackgroundCatchUpAndReload()
             refreshMutex.withLock {
                 val owner = requestedOwner
                 ensureCurrent(owner)
                 if (state.value.preview) return@withLock
-                update(owner) {
-                    it.copy(
-                        loading = true,
-                        error = if (quiet) it.error else null,
-                    )
+                // Keep silent resume refreshes calm: avoid flashing "读取中…" on top-right pills.
+                if (!quiet) {
+                    update(owner) {
+                        it.copy(
+                            loading = true,
+                            error = null,
+                        )
+                    }
                 }
                 try {
+                    val deferToRouteRecovery = quiet && expectedRouteRevision == null &&
+                        synchronized(routeLock) { routeRecoveryJob?.isActive == true }
                     val syncDirect = when (how) {
                         "sync", "force" -> true
-                        "auto" -> shouldSyncLocalSources()
+                        "auto" -> !deferToRouteRecovery && shouldSyncLocalSources()
                         else -> false
                     }
                     var firstFailure: Exception? = null
@@ -1737,7 +1915,12 @@ class NativeStore internal constructor(
                     }
                     if (!quiet) throw error
                 } finally {
-                    update(owner) { it.copy(loading = false, syncing = false) }
+                    update(owner) {
+                        it.copy(
+                            loading = if (quiet) it.loading else false,
+                            syncing = false,
+                        )
+                    }
                 }
             }
         }
@@ -2186,15 +2369,30 @@ class NativeStore internal constructor(
         val toClose: CampusRouteObserver? = synchronized(lock) {
             if (closed) return
             closed = true
-            inForeground = false
-            if (countedForeground) {
-                countedForeground = false
-                activeForegroundCount.decrementAndGet()
-            }
             generation++
-            routeObserver.also { routeObserver = null }
+            synchronized(routeLock) {
+                inForeground = false
+                if (countedForeground) {
+                    countedForeground = false
+                    activeForegroundCount.decrementAndGet()
+                }
+                routeStartJob?.cancel()
+                routeStartJob = null
+                routeRecoveryJob?.cancel()
+                routeRecoveryJob = null
+                routeCollectJob?.cancel()
+                routeCollectJob = null
+                activeAutoSyncJob?.cancel()
+                activeAutoSyncJob = null
+                probeJob?.cancel()
+                probeJob = null
+                probeJobRevision = -1L
+                routeObserver.also { routeObserver = null }
+            }
         }
-        runCatching { toClose?.close() }
+        if (toClose != null) {
+            cleanupScope.launch { runCatching { toClose.close() } }
+        }
         jobs.cancel()
         api.close()
     }
@@ -2602,6 +2800,7 @@ class NativeStore internal constructor(
         private val backgroundCatchUpJob = AtomicReference<Job?>(null)
         private val storageMutationEpoch = AtomicLong(0L)
         private val cookieSessionsLock = Any()
+        private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         internal fun currentStorageMutationEpoch(): Long = storageMutationEpoch.get()
         internal fun notifyExternalStorageMutation(): Long = storageMutationEpoch.incrementAndGet()
@@ -2612,8 +2811,7 @@ class NativeStore internal constructor(
                 a.captivePortal == b.captivePortal &&
                 a.blocked == b.blocked &&
                 a.hasHttpProxy == b.hasHttpProxy &&
-                a.privateDnsActive == b.privateDnsActive &&
-                a.validated == b.validated
+                a.privateDnsActive == b.privateDnsActive
 
         internal data class RouteTransitionDecision(
             val isRealRouteChange: Boolean,
@@ -2709,8 +2907,9 @@ class NativeStore internal constructor(
                     LocalSchoolHttp.onRouteRevisionChanged(effectiveRevision)
                     val owner = store.session()
                     store.applyProbeReport(owner, report)
-                    synchronized(store.lock) {
+                    synchronized(store.routeLock) {
                         store.routeObserver = observer
+                        store.observedObserverRevision = effectiveRevision
                     }
                     val beforeDeferred = store.deferredSources()
                     try {
@@ -2730,7 +2929,7 @@ class NativeStore internal constructor(
                     } catch (_: Exception) {
                         // Silent background catch-up swallows transient errors cleanly.
                     } finally {
-                        synchronized(store.lock) {
+                        synchronized(store.routeLock) {
                             if (store.routeObserver === observer) store.routeObserver = null
                         }
                     }

@@ -426,11 +426,21 @@ class CampusNetworkUiFormatTest {
         )
         assertFalse("Blocked route must not auto-probe", shouldAutoProbeOnScreen(blockedSnap))
 
-        val fallbackOtherSnap = CampusNetworkSnapshot(
+        val uninitializedPlaceholder = CampusNetworkSnapshot(
             environment = CampusEnvironment.UNKNOWN,
             route = CampusRouteSnapshot(revision = 0L, transport = CampusTransport.OTHER),
             checkedAtMs = 0L,
         )
-        assertTrue("Fallback OTHER route may still auto-probe when unprobed", shouldAutoProbeOnScreen(fallbackOtherSnap))
+        assertFalse(
+            "Uninitialized rev=0 placeholder must wait for initial route capture",
+            shouldAutoProbeOnScreen(uninitializedPlaceholder),
+        )
+
+        val fallbackOtherSnap = CampusNetworkSnapshot(
+            environment = CampusEnvironment.UNKNOWN,
+            route = CampusRouteSnapshot(revision = 1L, transport = CampusTransport.OTHER),
+            checkedAtMs = 0L,
+        )
+        assertTrue("Captured fallback OTHER route may still auto-probe when unprobed", shouldAutoProbeOnScreen(fallbackOtherSnap))
     }
 }

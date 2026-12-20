@@ -233,9 +233,13 @@ internal const val CAMPUS_UI_AUTO_PROBE_SETTLE_MS: Long = 350L
 /**
  * Returns `true` when a campus-network-aware screen (bind, medical, sources, or campus intranet
  * guidance) should initiate a silent anonymous probe for the current route.
+ *
+ * Requires `route.revision > 0L` so the initial uncaptured `rev=0` placeholder never starts and
+ * cancels a spurious probe before `startRouteMonitoring()` captures the live route.
  */
 internal fun shouldAutoProbeOnScreen(snapshot: CampusNetworkSnapshot): Boolean =
-    snapshot.checkedAtMs == 0L &&
+    snapshot.route.revision > 0L &&
+        snapshot.checkedAtMs == 0L &&
         snapshot.environment == CampusEnvironment.UNKNOWN &&
         snapshot.route.isUsableForProbe &&
         !snapshot.probing
@@ -249,7 +253,10 @@ internal fun CampusAutoProbeEffect(
 ) {
     LaunchedEffect(enabled, state.preview, state.campusNetwork.route.revision) {
         if (!enabled || state.preview || !shouldAutoProbeOnScreen(state.campusNetwork)) return@LaunchedEffect
-        delay(CAMPUS_UI_AUTO_PROBE_SETTLE_MS)
+        val settleMs = store.routeSettleRemainingMs()
+        if (settleMs > 0L) {
+            delay(settleMs)
+        }
         val latest = store.state.value
         if (!latest.preview && shouldAutoProbeOnScreen(latest.campusNetwork)) {
             store.checkCampusConnection(force = false)

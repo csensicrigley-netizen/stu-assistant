@@ -1,5 +1,6 @@
 package com.stuassistant.app.nativeapp.local
 
+import androidx.compose.runtime.Immutable
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -34,6 +35,7 @@ enum class SourceReachability {
 }
 
 /** Result of an anonymous reachability probe for one school source. */
+@Immutable
 data class SourceProbeOutcome(
     val source: String,
     val reachability: SourceReachability,
@@ -78,30 +80,32 @@ data class CampusProbeReport(
  * - 15s per-origin failure cooldown unless `force = true` or route revision advances.
  */
 class CampusNetworkProbe(
-    baseClient: OkHttpClient = LocalSchoolHttp.defaultClient(),
-    private val campusDns: CampusDns = (baseClient.dns as? CampusDns) ?: CampusNetworkTransport.sharedDns,
+    private val baseClient: OkHttpClient? = null,
+    private val campusDns: CampusDns = (baseClient?.dns as? CampusDns) ?: CampusNetworkTransport.sharedDns,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val cooldownMs: Long = DEFAULT_FAILURE_COOLDOWN_MS,
 ) {
-    private val probeClient: OkHttpClient = baseClient.newBuilder()
-        .cookieJar(CookieJar.NO_COOKIES)
-        .proxy(java.net.Proxy.NO_PROXY)
-        .dns(campusDns)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .retryOnConnectionFailure(false)
-        .authenticator(okhttp3.Authenticator.NONE)
-        .proxyAuthenticator(okhttp3.Authenticator.NONE)
-        .connectTimeout(PROBE_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .readTimeout(PROBE_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .writeTimeout(PROBE_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .callTimeout(PROBE_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .apply {
-            if (networkInterceptors().none { it is CampusRouteGuard }) {
-                addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+    private val probeClient: OkHttpClient by lazy {
+        (baseClient ?: LocalSchoolHttp.defaultClient()).newBuilder()
+            .cookieJar(CookieJar.NO_COOKIES)
+            .proxy(java.net.Proxy.NO_PROXY)
+            .dns(campusDns)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .authenticator(okhttp3.Authenticator.NONE)
+            .proxyAuthenticator(okhttp3.Authenticator.NONE)
+            .connectTimeout(PROBE_CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .readTimeout(PROBE_READ_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .writeTimeout(PROBE_WRITE_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .callTimeout(PROBE_CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+            .apply {
+                if (networkInterceptors().none { it is CampusRouteGuard }) {
+                    addNetworkInterceptor(CampusNetworkTransport.sharedRouteGuard)
+                }
             }
-        }
-        .build()
+            .build()
+    }
 
     private data class CachedSourceFailure(
         val routeRevision: Long,

@@ -32,8 +32,15 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
     val semester=remember { (AcademicCalendar.position()?.term?:AcademicCalendar.currentOrNext(AcademicClock.moment().date)).id }
     val scope=rememberCoroutineScope()
     val context=LocalContext.current
-    var status by remember {mutableStateOf<JSONObject?>(null)}
-    var checking by remember {mutableStateOf(true)}
+    var status by remember {
+        mutableStateOf<JSONObject?>(
+            JSONObject().apply {
+                put("linked", s.medLinked)
+                if (s.medUsername.isNotBlank()) put("username", s.medUsername)
+                if (s.medName.isNotBlank()) put("name", s.medName)
+            },
+        )
+    }
     var mode by remember {mutableStateOf("sso")}
     var username by remember {mutableStateOf("")}
     var password by remember {mutableStateOf("")}
@@ -69,13 +76,20 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
 
     CampusAutoProbeEffect(store, s)
 
-    LaunchedEffect(store,mode) {
+    LaunchedEffect(store) {
         try {
-            status=store.medStatusLocal()
-            if(status?.optBoolean("linked")!=true && mode=="local") refreshCaptcha()
-        } catch(e:CancellationException){throw e}
-        catch(_:Exception){status=JSONObject().put("linked",false)}
-        finally{checking=false}
+            status = withContext(Dispatchers.IO) { store.medStatusLocal() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            status = JSONObject().put("linked", false)
+        }
+    }
+    val isLinked = status?.optBoolean("linked") == true
+    LaunchedEffect(mode, isLinked) {
+        if (!isLinked && mode == "local" && captcha == null && !loadingImage) {
+            refreshCaptcha()
+        }
     }
 
     BackHandler {onNavigate("me")}
@@ -109,8 +123,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
                 },
             )
         }
-        if(checking) NCard {NText("正在检查本机医学院连接状态…",14,muted=true)}
-        else if(status?.optBoolean("linked")==true) NCard {
+        if(isLinked) NCard {
             NText("✓ 已经在本机连上了",18,true)
             NText(listOf(status?.optString("name").orEmpty(),status?.optString("username").orEmpty()).filter{it.isNotBlank()}.joinToString(" · "),14,muted=true)
             NText("本机 Android Keystore 仅加密保留医学院会话凭证，未保存密码。凭证过期时会提示你重新连一次。",14,muted=true)
