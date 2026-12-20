@@ -54,6 +54,13 @@ class LocalJwClient(
         studentId: String,
         password: String,
         challengeHandler: SchoolChallengeHandler? = null,
+    ): LocalJwLoginResult = login(studentId, password, routeGuard = null, challengeHandler = challengeHandler)
+
+    suspend fun login(
+        studentId: String,
+        password: String,
+        routeGuard: (() -> Unit)?,
+        challengeHandler: SchoolChallengeHandler? = null,
     ): LocalJwLoginResult {
         val result = LocalSchoolHttp.loginCas(
             service = "jw",
@@ -61,6 +68,7 @@ class LocalJwClient(
             password = password,
             challengeHandler = challengeHandler,
             baseClient = httpClient,
+            routeGuard = routeGuard,
         )
         return LocalJwLoginResult(
             sessionJson = result.sessionJson,
@@ -70,12 +78,25 @@ class LocalJwClient(
     }
 
     /** Probes whether a saved JW session is still accepted by `jw.stu.edu.cn`. */
-    suspend fun probeSession(sessionJson: JSONObject): SessionProbeStatus {
+    suspend fun probeSession(
+        sessionJson: JSONObject,
+        routeGuard: (() -> Unit)? = null,
+    ): SessionProbeStatus {
         val cookies = sessionJson.optJSONArray("cookies")
         if (cookies == null || cookies.length() == 0) return SessionProbeStatus.EXPIRED
         return try {
-            val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
-            val html = session.getText(JW_TIMETABLE_URL)
+            val session = SchoolHttpSession(
+                "jw",
+                sessionJson,
+                baseClient = httpClient,
+                allowLegacyHttp = true,
+                routeGuard = routeGuard,
+            )
+            val resp = session.get(JW_TIMETABLE_URL)
+            if (LocalSchoolHttp.isJwMaintenanceResponse(resp)) {
+                return SessionProbeStatus.MAINTENANCE
+            }
+            val html = resp.bodyText
             if (html.contains("""id="timetable"""") || jwAuthenticated(html)) {
                 SessionProbeStatus.LIVE
             } else {
@@ -83,30 +104,49 @@ class LocalJwClient(
             }
         } catch (err: CancellationException) {
             throw err
+        } catch (err: CampusRouteChangedException) {
+            throw err
         } catch (err: LocalSchoolError) {
-            when (err.code) {
-                "login_expired", "needs_login", "session_invalid" -> SessionProbeStatus.EXPIRED
-                "source_unavailable", "network_error", "request_timeout", "rate_limited" -> SessionProbeStatus.MAINTENANCE
-                else -> SessionProbeStatus.EXPIRED
+            when {
+                err.failureKind == CampusFailureKind.LOGIN_EXPIRED -> SessionProbeStatus.EXPIRED
+                err.failureKind == CampusFailureKind.SCHEMA_CHANGED -> SessionProbeStatus.MAINTENANCE
+                err.failureKind.isTransportFailure ||
+                    err.failureKind == CampusFailureKind.RATE_LIMITED ||
+                    err.failureKind == CampusFailureKind.UNAVAILABLE -> SessionProbeStatus.MAINTENANCE
+                err.code in setOf("login_expired", "needs_login", "session_invalid") -> SessionProbeStatus.EXPIRED
+                err.code in setOf("source_unavailable", "network_error", "request_timeout", "rate_limited", "schema_changed") -> SessionProbeStatus.MAINTENANCE
+                else -> SessionProbeStatus.MAINTENANCE
             }
         } catch (_: Exception) {
             SessionProbeStatus.MAINTENANCE
         }
     }
 
-    suspend fun checkSession(sessionJson: JSONObject): Boolean =
-        probeSession(sessionJson) == SessionProbeStatus.LIVE
+    suspend fun checkSession(
+        sessionJson: JSONObject,
+        routeGuard: (() -> Unit)? = null,
+    ): Boolean = probeSession(sessionJson, routeGuard = routeGuard) == SessionProbeStatus.LIVE
 
     /**
      * Fetches and parses the theoretical timetable for [semester] (or school's default selected
      * semester when blank). Output is 100% compatible with `AcademicTimetable.normalize()`.
      */
-    suspend fun fetchTimetable(sessionJson: JSONObject, semester: String = ""): JSONObject {
+    suspend fun fetchTimetable(
+        sessionJson: JSONObject,
+        semester: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject {
         val requested = semester.trim()
         if (requested.isNotEmpty() && !JW_TERM_PATTERN.matches(requested)) {
             throw LocalSchoolError("invalid_semester", "学期格式为 2026-2027-1；留空使用学校当前选定学期。", "jw")
         }
-        val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
+        val session = SchoolHttpSession(
+            "jw",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = true,
+            routeGuard = routeGuard,
+        )
         return fetchTimetableWithSession(session, requested)
     }
 
@@ -118,14 +158,31 @@ class LocalJwClient(
         sessionJson: JSONObject,
         currentSemester: String = "",
         depth: Int = 8,
+        routeGuard: (() -> Unit)? = null,
     ): JSONObject {
-        val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
+        val session = SchoolHttpSession(
+            "jw",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = true,
+            routeGuard = routeGuard,
+        )
         return fetchGradesWithSession(session, currentSemester.trim(), depth)
     }
 
     /** Fetches grades for a single semester (or `""` for school default). */
-    suspend fun fetchGradesForSemester(sessionJson: JSONObject, semester: String = ""): List<JSONObject> {
-        val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
+    suspend fun fetchGradesForSemester(
+        sessionJson: JSONObject,
+        semester: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): List<JSONObject> {
+        val session = SchoolHttpSession(
+            "jw",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = true,
+            routeGuard = routeGuard,
+        )
         val resp = session.postForm(JW_GRADE_URL, JW_GRADE_QUERY_DEFAULTS + ("kksj" to semester.trim()))
         return parseGradesHtml(resp.bodyText)
     }
@@ -134,8 +191,18 @@ class LocalJwClient(
      * Fetches exam schedule for [semester] (or the exam query page's default semester when blank).
      * Output: `{ "semester": "...", "rows": [...] }`.
      */
-    suspend fun fetchExams(sessionJson: JSONObject, semester: String = ""): JSONObject {
-        val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
+    suspend fun fetchExams(
+        sessionJson: JSONObject,
+        semester: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject {
+        val session = SchoolHttpSession(
+            "jw",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = true,
+            routeGuard = routeGuard,
+        )
         return fetchExamsWithSession(session, semester.trim())
     }
 
@@ -143,12 +210,22 @@ class LocalJwClient(
      * One-shot sync mirroring `backend/app/collectors.py:collect_jw`:
      * timetable first (required), then grades and exams (best-effort; failures become warnings).
      */
-    suspend fun syncAll(sessionJson: JSONObject, semester: String = ""): LocalJwSyncResult {
+    suspend fun syncAll(
+        sessionJson: JSONObject,
+        semester: String = "",
+        routeGuard: (() -> Unit)? = null,
+    ): LocalJwSyncResult {
         val requested = semester.trim()
         if (requested.isNotEmpty() && !JW_TERM_PATTERN.matches(requested)) {
             throw LocalSchoolError("invalid_semester", "学期格式为 2026-2027-1；留空使用学校当前选定学期。", "jw")
         }
-        val session = SchoolHttpSession("jw", sessionJson, baseClient = httpClient, allowLegacyHttp = true)
+        val session = SchoolHttpSession(
+            "jw",
+            sessionJson,
+            baseClient = httpClient,
+            allowLegacyHttp = true,
+            routeGuard = routeGuard,
+        )
         val timetable = fetchTimetableWithSession(session, requested)
         val termNow = timetable.optString("semester").ifBlank { requested }
         val warnings = mutableListOf<String>()
@@ -160,6 +237,8 @@ class LocalJwClient(
             val gradeWarn = gradeRes.optString("warning")
             if (gradeWarn.isNotBlank()) warnings.add(gradeWarn)
         } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
             throw err
         } catch (err: LocalSchoolError) {
             warnings.add("成绩：${err.detail}")
@@ -173,6 +252,8 @@ class LocalJwClient(
             val examRes = fetchExamsWithSession(session, termNow)
             examsArr = examRes.optJSONArray("rows") ?: JSONArray()
         } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
             throw err
         } catch (err: LocalSchoolError) {
             warnings.add("考试：${err.detail}")
@@ -230,6 +311,8 @@ class LocalJwClient(
                 val resp = session.postForm(JW_GRADE_URL, JW_GRADE_QUERY_DEFAULTS + ("kksj" to term))
                 parseGradesHtml(resp.bodyText)
             } catch (err: CancellationException) {
+                throw err
+            } catch (err: CampusRouteChangedException) {
                 throw err
             } catch (err: LocalSchoolError) {
                 if (err.code == "login_expired" && rows.length() == 0) throw err

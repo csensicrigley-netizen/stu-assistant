@@ -3,15 +3,19 @@ package com.stuassistant.app.nativeapp
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.nativeapp.local.MedCaptcha
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -29,8 +33,17 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
 @Composable fun NativeMedicalScreen(store:NativeStore,s:NativeState,onNavigate:(String)->Unit) {
     val semester=remember { (AcademicCalendar.position()?.term?:AcademicCalendar.currentOrNext(AcademicClock.moment().date)).id }
     val scope=rememberCoroutineScope()
-    var status by remember {mutableStateOf<JSONObject?>(null)}
-    var checking by remember {mutableStateOf(true)}
+    val context=LocalContext.current
+    val reduced=LocalLiquidGlassReducedMotion.current
+    var status by remember {
+        mutableStateOf<JSONObject?>(
+            JSONObject().apply {
+                put("linked", s.medLinked)
+                if (s.medUsername.isNotBlank()) put("username", s.medUsername)
+                if (s.medName.isNotBlank()) put("name", s.medName)
+            },
+        )
+    }
     var mode by remember {mutableStateOf("sso")}
     var username by remember {mutableStateOf("")}
     var password by remember {mutableStateOf("")}
@@ -64,20 +77,64 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
         finally{busy=null}
     }
 
-    LaunchedEffect(store,mode) {
+    CampusAutoProbeEffect(store, s)
+
+    LaunchedEffect(store) {
         try {
-            status=store.medStatusLocal()
-            if(status?.optBoolean("linked")!=true && mode=="local") refreshCaptcha()
-        } catch(e:CancellationException){throw e}
-        catch(_:Exception){status=JSONObject().put("linked",false)}
-        finally{checking=false}
+            status = withContext(Dispatchers.IO) { store.medStatusLocal() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            status = JSONObject().put("linked", false)
+        }
+    }
+    val isLinked = status?.optBoolean("linked") == true
+    LaunchedEffect(mode, isLinked) {
+        if (!isLinked && mode == "local" && captcha == null && !loadingImage) {
+            refreshCaptcha()
+        }
     }
 
     BackHandler {onNavigate("me")}
     NPage("连接医学院教务","医学院 · 本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
-        NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
-        if(checking) NCard {NText("正在检查本机医学院连接状态…",14,muted=true)}
-        else if(status?.optBoolean("linked")==true) NCard {
+        Column(Modifier.fillMaxWidth()) {
+            NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
+            AnimatedVisibility(
+                visible = shouldShowBindPreflightCard(s.campusNetwork, source = "med_jw"),
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+                    CampusNetworkPreflightBanner(
+                        snapshot = s.campusNetwork,
+                        source = "med_jw",
+                        onRecheck = { store.checkCampusConnection(force = true) },
+                        onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                        onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                        footer = {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                NText(
+                                    "暂不便直连时，可先离线导入课表",
+                                    12,
+                                    muted = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                NButton(
+                                    "手动导入",
+                                    { onNavigate("import") },
+                                    haptic = NativeButtonHaptic.Navigation,
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        if(isLinked) NCard {
             NText("✓ 已经在本机连上了",18,true)
             NText(listOf(status?.optString("name").orEmpty(),status?.optString("username").orEmpty()).filter{it.isNotBlank()}.joinToString(" · "),14,muted=true)
             NText("本机 Android Keystore 仅加密保留医学院会话凭证，未保存密码。凭证过期时会提示你重新连一次。",14,muted=true)

@@ -2,14 +2,27 @@ package com.stuassistant.app.nativeapp
 
 import android.content.Context
 import android.util.Base64
+import com.stuassistant.app.nativeapp.local.AndroidCampusRouteObserver
+import com.stuassistant.app.nativeapp.local.CampusEnvironment
+import com.stuassistant.app.nativeapp.local.CampusFailureKind
+import com.stuassistant.app.nativeapp.local.CampusNetworkProbe
+import com.stuassistant.app.nativeapp.local.CampusNetworkTransport
+import com.stuassistant.app.nativeapp.local.CampusProbeReport
+import com.stuassistant.app.nativeapp.local.CampusRouteChangedException
+import com.stuassistant.app.nativeapp.local.CampusRouteObserver
+import com.stuassistant.app.nativeapp.local.CampusRouteSnapshot
+import com.stuassistant.app.nativeapp.local.CampusTransport
 import com.stuassistant.app.nativeapp.local.LocalJwClient
 import com.stuassistant.app.nativeapp.local.LocalMedJwClient
 import com.stuassistant.app.nativeapp.local.LocalMyStuClient
 import com.stuassistant.app.nativeapp.local.LocalSchoolError
+import com.stuassistant.app.nativeapp.local.LocalSchoolHttp
 import com.stuassistant.app.nativeapp.local.LocalTimetableImporter
 import com.stuassistant.app.nativeapp.local.MedCaptcha
 import com.stuassistant.app.nativeapp.local.SchoolChallengeHandler
 import com.stuassistant.app.nativeapp.local.SessionProbeStatus
+import com.stuassistant.app.nativeapp.local.SourceProbeOutcome
+import com.stuassistant.app.nativeapp.local.SourceReachability
 import java.security.MessageDigest
 import java.time.Instant
 import java.time.LocalDate
@@ -17,14 +30,22 @@ import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,18 +78,51 @@ class NativeStore internal constructor(
     private val jwClient: LocalJwClient = LocalJwClient(),
     private val myStuClient: LocalMyStuClient = LocalMyStuClient(),
     private val medJwClient: LocalMedJwClient = LocalMedJwClient(),
+    private val routeObserverForTests: CampusRouteObserver? = null,
+    private val networkProbe: CampusNetworkProbe = CampusNetworkProbe(),
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val autoStartInitRefresh: Boolean = true,
+    private val scheduleBackgroundCatchUp: (Context, Set<String>) -> Unit = { ctx, deferred ->
+        CampusSyncScheduler.scheduleIfDeferred(ctx, deferred)
+    },
+    private val isBackgroundWorker: Boolean = false,
 ) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("stu.native.settings.v1", Context.MODE_PRIVATE)
     private val secure = NativeSecureStorage(app)
+    private val reloginBreaker = CampusAutoReloginBreaker(
+        persistence = guardedPersistence(CampusAutoReloginBreaker.STORAGE_KEY),
+        clockMs = clockMs,
+    )
+    private val deferredStore = CampusDeferredSyncStore(
+        persistence = guardedPersistence(CampusDeferredSyncStore.STORAGE_KEY),
+    )
     private val api = NativeApi()
     private val lock = Any()
+    private val routeLock = Any()
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
     private val planMutex = Mutex()
     private val calendarWriteMutex = Mutex()
     private var generation = 0L
+    @Volatile
     private var closed = false
+    @Volatile
+    private var inForeground = false
+    private var countedForeground = false
+    private var routeStartJob: Job? = null
+    private var routeObserver: CampusRouteObserver? = null
+    private var routeCollectJob: Job? = null
+    private var routeRecoveryJob: Job? = null
+    private var activeAutoSyncJob: Job? = null
+    private var probeJob: Deferred<CampusProbeReport?>? = null
+    private var probeJobRevision: Long = -1L
+    private var lastObservedRouteRevision: Long = -1L
+    private var observedObserverRevision: Long = -1L
+    private var lastBackgroundedRoute: CampusRouteSnapshot? = null
+    private var lastRealRouteChangeAtMs: Long = 0L
+    private var observedStorageEpoch: Long = storageMutationEpoch.get()
+    private val lastFailureCheckedRevision = hashMapOf<String, Long>()
     private var raw = JSONObject()
     private val mutableState = MutableStateFlow(initialState())
     val state: StateFlow<NativeState> = mutableState.asStateFlow()
@@ -79,10 +133,597 @@ class NativeStore internal constructor(
     )
 
     init {
-        if (!state.value.preview && state.value.server.isNotBlank()) {
+        if (autoStartInitRefresh && !state.value.preview && state.value.server.isNotBlank()) {
             jobs.launch { runCatching { refresh("read") } }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Campus Network Route Monitoring, Probing & Opportunistic Catch-Up
+    // -------------------------------------------------------------------------
+
+    /** Starts observing OS default network transitions while the UI is in the foreground. */
+    fun startRouteMonitoring() {
+        backgroundCatchUpJob.getAndSet(null)?.cancel()
+        synchronized(routeLock) {
+            if (closed) return
+            inForeground = true
+            if (!countedForeground) {
+                countedForeground = true
+                activeForegroundCount.incrementAndGet()
+            }
+            routeStartJob?.cancel()
+            routeStartJob = null
+            if (state.value.preview) return
+            routeStartJob = jobs.launch(Dispatchers.IO) {
+                startRouteMonitoringSync()
+            }
+        }
+    }
+
+    private fun startRouteMonitoringSync() {
+        if (closed || !inForeground || state.value.preview) return
+        // Cancel any in-flight background catch-up immediately so it cannot race with foreground I/O,
+        // then reconcile any disk writes made while the app was backgrounded.
+        backgroundCatchUpJob.getAndSet(null)?.cancel()
+        CampusSyncScheduler.cancel(app)
+        jobs.launch { runCatching { awaitBackgroundCatchUpAndReload() } }
+
+        val existing = synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            routeObserver ?: routeObserverForTests
+        }
+        val observer: CampusRouteObserver = if (existing != null) {
+            existing
+        } else {
+            // Construct outside routeLock so ConnectivityManager Binder IPC never stalls Main.
+            val created = AndroidCampusRouteObserver(app, jobs)
+            val adopted = synchronized(routeLock) {
+                if (closed || !inForeground || state.value.preview) {
+                    null
+                } else {
+                    routeObserver ?: created.also { routeObserver = it }
+                }
+            }
+            if (adopted !== created) {
+                runCatching { created.close() }
+            }
+            adopted ?: return
+        }
+
+        val prevBackgroundRoute = synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            lastBackgroundedRoute.also { lastBackgroundedRoute = null }
+        }
+
+        val initialSnap = runCatching { observer.capture() }.getOrNull()
+        if (initialSnap != null) {
+            val sameOnResume = prevBackgroundRoute != null &&
+                prevBackgroundRoute.revision > 0L &&
+                sameRouteProperties(prevBackgroundRoute, initialSnap)
+            val changedWhileBackgrounded = prevBackgroundRoute != null &&
+                !sameRouteProperties(prevBackgroundRoute, initialSnap)
+            handleRouteChanged(
+                snap = initialSnap,
+                initial = !changedWhileBackgrounded && synchronized(routeLock) { lastObservedRouteRevision < 0L },
+                forceRealChange = changedWhileBackgrounded,
+                preserveRouteOnNoOpResume = sameOnResume,
+            )
+        }
+        synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            if (routeObserver !== observer && routeObserverForTests !== observer) return
+            routeCollectJob?.cancel()
+            routeCollectJob = jobs.launch {
+                observer.changes.collect { snap ->
+                    handleRouteChanged(snap, initial = false)
+                }
+            }
+        }
+    }
+
+    /** Stops foreground route observation and cancels pending route-recovery debounces. */
+    fun stopRouteMonitoring() {
+        val toClose: CampusRouteObserver? = synchronized(routeLock) {
+            inForeground = false
+            if (countedForeground) {
+                countedForeground = false
+                activeForegroundCount.decrementAndGet()
+            }
+            lastBackgroundedRoute = state.value.campusNetwork.route
+            routeStartJob?.cancel()
+            routeStartJob = null
+            routeRecoveryJob?.cancel()
+            routeRecoveryJob = null
+            routeCollectJob?.cancel()
+            routeCollectJob = null
+            activeAutoSyncJob?.cancel()
+            activeAutoSyncJob = null
+            if (routeObserverForTests == null) {
+                routeObserver.also { routeObserver = null }
+            } else {
+                null
+            }
+        }
+        if (toClose != null) {
+            cleanupScope.launch { runCatching { toClose.close() } }
+        }
+    }
+
+    /**
+     * Schedules a single lightweight `JobScheduler` catch-up if any local source is deferred,
+     * or cancels any pending job when everything is already up-to-date.
+     */
+    fun onAppBackgrounded() {
+        if (closed) return
+        val previewSnapshot = state.value.preview
+        jobs.launch(Dispatchers.IO) {
+            if (closed || inForeground) return@launch
+            val deferred = if (previewSnapshot || state.value.preview) emptySet() else deferredStore.read()
+            if (closed || inForeground) return@launch
+            scheduleBackgroundCatchUp(app, deferred)
+        }
+    }
+
+    /** Remaining settle debounce window after a live route switch (0ms on an already-settled route). */
+    internal fun routeSettleRemainingMs(): Long {
+        val changedAt = synchronized(routeLock) { lastRealRouteChangeAtMs }
+        if (changedAt <= 0L) return 0L
+        val elapsed = clockMs() - changedAt
+        return (CAMPUS_UI_AUTO_PROBE_SETTLE_MS - elapsed).coerceAtLeast(0L)
+    }
+
+    /** Runs an anonymous HTTPS campus/source reachability check and updates `state.campusNetwork`. */
+    fun checkCampusConnection(force: Boolean = true) {
+        launchCampusProbe(force = force)
+    }
+
+    private fun launchCampusProbe(
+        force: Boolean,
+        targets: Set<String> = CampusNetworkProbe.ALL_SOURCES,
+        expectedRevision: Long? = null,
+    ): Deferred<CampusProbeReport?>? {
+        val launched: Deferred<CampusProbeReport?> = synchronized(routeLock) {
+            if (closed || state.value.preview) return null
+            val currentRev = expectedRevision
+                ?: state.value.campusNetwork.route.revision.takeIf { it > 0L }
+                ?: lastObservedRouteRevision
+            val existing = probeJob
+            if (!force && existing != null && existing.isActive &&
+                (probeJobRevision == currentRev || probeJobRevision < 0L)
+            ) {
+                return existing
+            }
+            existing?.cancel()
+            var currentJob: Deferred<CampusProbeReport?>? = null
+            currentJob = jobs.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                var owner: NativeSession? = null
+                var setProbing = false
+                try {
+                    owner = session()
+                    runCampusProbeOwned(
+                        owner = owner,
+                        force = force,
+                        targets = targets,
+                        fromJob = currentJob,
+                        onProbingStarted = { setProbing = true },
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: CampusRouteChangedException) {
+                    // A newer route callback will supersede this probe.
+                    null
+                } catch (_: Exception) {
+                    // Best-effort diagnostic; never crash or blast global error.
+                    null
+                } finally {
+                    val isStillCurrent = synchronized(routeLock) {
+                        if (probeJob === currentJob) {
+                            probeJob = null
+                            probeJobRevision = -1L
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (isStillCurrent && setProbing && owner != null) {
+                        update(owner) { current ->
+                            if (current.campusNetwork.probing) {
+                                current.copy(campusNetwork = current.campusNetwork.copy(probing = false))
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            }
+            probeJob = currentJob
+            probeJobRevision = currentRev
+            currentJob
+        }
+        launched.start()
+        return launched
+    }
+
+    /**
+     * Cancels any in-flight background catch-up, waits for the process-wide background mutex,
+     * and reloads in-memory `raw`, `reloginBreaker`, and `deferredStore` if background catch-up
+     * touched encrypted storage while this store was alive.
+     */
+    internal suspend fun awaitBackgroundCatchUpAndReload() {
+        if (isBackgroundWorker) return
+        backgroundCatchUpJob.getAndSet(null)?.cancel()
+        backgroundSyncLock.withLock {
+            synchronized(lock) {
+                reconcileFromDiskLockedIfNeeded()
+            }
+        }
+    }
+
+    private fun copyRawLocked(): JSONObject {
+        reconcileFromDiskLockedIfNeeded()
+        return copy(raw)
+    }
+
+    private fun reconcileFromDiskLockedIfNeeded() {
+        val latestEpoch = storageMutationEpoch.get()
+        if (latestEpoch == observedStorageEpoch || closed || state.value.preview) return
+        observedStorageEpoch = latestEpoch
+        reloginBreaker.reloadFromPersistence()
+        deferredStore.reloadFromPersistence()
+        val freshRaw = runCatching { secure.readCache(LOCAL_DATA_SCOPE) }.getOrNull()
+        if (freshRaw != null) {
+            raw = freshRaw
+        }
+        val nextBase = state.value.copy(
+            campusNetwork = state.value.campusNetwork.copy(
+                deferredSources = deferredStore.read(),
+                breakerOpenReasons = reloginBreaker.openReasons(),
+            ),
+        )
+        mutableState.value = withLocalCredentials(present(nextBase, raw))
+    }
+
+    private suspend fun runCampusProbeOwned(
+        owner: NativeSession,
+        force: Boolean,
+        targets: Set<String> = CampusNetworkProbe.ALL_SOURCES,
+        fromJob: Job? = null,
+        onProbingStarted: () -> Unit = {},
+    ): CampusProbeReport? {
+        val existingObserver = synchronized(routeLock) { routeObserver ?: routeObserverForTests }
+        val ephemeralObserver = if (existingObserver == null) AndroidCampusRouteObserver(app, jobs) else null
+        val observer = existingObserver ?: ephemeralObserver!!
+        return try {
+            val route = observer.capture()
+            val isCurrent = synchronized(routeLock) {
+                if (fromJob != null && probeJob !== fromJob) {
+                    false
+                } else {
+                    if (fromJob != null && probeJob === fromJob) {
+                        probeJobRevision = route.revision
+                    }
+                    true
+                }
+            }
+            if (!isCurrent) return null
+            // Avoid 1-frame probing flash when route short-circuits immediately (offline/blocked/portal).
+            if (route.isUsableForProbe) {
+                onProbingStarted()
+                update(owner) { current ->
+                    val stillCurrent = synchronized(routeLock) { fromJob == null || probeJob === fromJob }
+                    if (!stillCurrent || current.campusNetwork.probing) {
+                        current
+                    } else {
+                        current.copy(campusNetwork = current.campusNetwork.copy(probing = true))
+                    }
+                }
+            }
+            val report = networkProbe.probe(
+                route = route,
+                force = force,
+                targets = targets,
+                routeGuard = observer.guardFor(route.revision),
+            )
+            applyProbeReport(owner, report, fromJob = fromJob)
+            report
+        } finally {
+            runCatching { ephemeralObserver?.close() }
+        }
+    }
+
+    private fun applyProbeReport(
+        owner: NativeSession,
+        report: CampusProbeReport,
+        fromJob: Job? = null,
+    ) {
+        update(owner) { current ->
+            val (activeProbe, lastObsRev) = synchronized(routeLock) {
+                probeJob to lastObservedRouteRevision
+            }
+            if (fromJob != null && activeProbe !== fromJob) {
+                return@update current
+            }
+            val newerProbeActive = activeProbe != null && activeProbe.isActive && activeProbe !== fromJob
+            val nextNet = applyProbeReportToSnapshot(
+                current = current.campusNetwork,
+                report = report,
+                lastObservedRouteRevision = lastObsRev,
+                newerProbeActive = newerProbeActive,
+                deferredSources = deferredStore.read(),
+                breakerOpenReasons = reloginBreaker.openReasons(),
+            )
+            if (nextNet === current.campusNetwork) {
+                current
+            } else {
+                synchronized(routeLock) {
+                    if (report.route.revision > lastObservedRouteRevision) {
+                        lastObservedRouteRevision = report.route.revision
+                    }
+                }
+                current.copy(campusNetwork = nextNet)
+            }
+        }
+    }
+
+    private fun restoreRouteAfterStateReset() {
+        val shouldStartMonitoring = synchronized(routeLock) {
+            if (closed || state.value.preview || !inForeground) return
+            routeObserver == null
+        }
+        if (shouldStartMonitoring) {
+            startRouteMonitoringSync()
+            return
+        }
+        val observer = synchronized(routeLock) {
+            if (closed || state.value.preview || !inForeground) return
+            routeObserver ?: routeObserverForTests
+        } ?: return
+        val liveSnap = runCatching { observer.capture() }.getOrNull() ?: return
+        handleRouteChanged(snap = liveSnap, initial = true, forceRealChange = false)
+    }
+
+    private fun handleRouteChanged(
+        snap: CampusRouteSnapshot,
+        initial: Boolean,
+        forceRealChange: Boolean = false,
+        preserveRouteOnNoOpResume: Boolean = false,
+    ) {
+        val shouldScheduleRecovery: Boolean
+        val isRealRouteChange: Boolean
+        synchronized(lock) {
+            if (closed || state.value.preview) return
+            var skipNoOpResume = false
+            var keepInflightProbe = false
+            val transition: RouteTransitionDecision
+            synchronized(routeLock) {
+                if (snap.revision <= observedObserverRevision) return
+                observedObserverRevision = snap.revision
+                val currentRoute = state.value.campusNetwork.route
+                if (preserveRouteOnNoOpResume && currentRoute.revision > 0L) {
+                    skipNoOpResume = true
+                    transition = RouteTransitionDecision(
+                        isRealRouteChange = false,
+                        nextEnvironment = state.value.campusNetwork.environment,
+                        shouldScheduleRecovery = false,
+                    )
+                } else {
+                    val prevRev = lastObservedRouteRevision
+                    lastObservedRouteRevision = snap.revision
+                    transition = resolveRouteTransition(
+                        prevRevision = prevRev,
+                        currentEnvironment = state.value.campusNetwork.environment,
+                        snap = snap,
+                        initial = initial,
+                        forceRealChange = forceRealChange,
+                        inForeground = inForeground,
+                    )
+                    if (transition.isRealRouteChange) {
+                        lastRealRouteChangeAtMs = clockMs()
+                        if (probeJob != null && probeJob?.isActive == true && probeJobRevision == snap.revision) {
+                            keepInflightProbe = true
+                        } else {
+                            probeJob?.cancel()
+                            probeJob = null
+                            probeJobRevision = -1L
+                        }
+                        routeRecoveryJob?.cancel()
+                        routeRecoveryJob = null
+                        activeAutoSyncJob?.cancel()
+                        activeAutoSyncJob = null
+                    }
+                }
+            }
+            if (skipNoOpResume) return
+            isRealRouteChange = transition.isRealRouteChange
+
+            if (isRealRouteChange) {
+                networkProbe.clearCooldowns()
+                lastFailureCheckedRevision.clear()
+            }
+
+            val currentNet = state.value.campusNetwork
+            mutableState.value = state.value.copy(
+                campusNetwork = currentNet.copy(
+                    environment = transition.nextEnvironment,
+                    route = snap,
+                    fakeIpSuspected = if (isRealRouteChange) false else currentNet.fakeIpSuspected,
+                    campusIntranetReachable = if (isRealRouteChange) null else currentNet.campusIntranetReachable,
+                    sources = if (isRealRouteChange) emptyMap() else currentNet.sources,
+                    checkedAtMs = if (isRealRouteChange) 0L else currentNet.checkedAtMs,
+                    probing = if (isRealRouteChange && !keepInflightProbe) false else currentNet.probing,
+                    deferredSources = deferredStore.read(),
+                    breakerOpenReasons = reloginBreaker.openReasons(),
+                ),
+            )
+            shouldScheduleRecovery = transition.shouldScheduleRecovery
+        }
+
+        if (isRealRouteChange) {
+            jobs.launch(Dispatchers.IO) {
+                LocalSchoolHttp.onRouteRevisionChanged(snap.revision)
+            }
+        }
+
+        if (shouldScheduleRecovery) {
+            val expectedRevision = snap.revision
+            synchronized(routeLock) {
+                if (closed || !inForeground || lastObservedRouteRevision != expectedRevision) return
+                routeRecoveryJob?.cancel()
+                routeRecoveryJob = jobs.launch {
+                    delay(ROUTE_RECOVERY_DEBOUNCE_MS)
+                    runRouteRecoveryCatchUp(expectedRevision)
+                }
+            }
+        }
+    }
+
+    private suspend fun runRouteRecoveryCatchUp(expectedRevision: Long) {
+        val owner = try {
+            session()
+        } catch (_: NativeApiError) {
+            return
+        }
+        val observer = synchronized(routeLock) {
+            if (closed || !inForeground || state.value.preview) return
+            routeObserver ?: routeObserverForTests
+        } ?: return
+
+        val liveRoute = runCatching { observer.capture() }.getOrNull() ?: return
+        if (liveRoute.revision != expectedRevision || !liveRoute.isUsableForProbe) return
+
+        val deferred = deferredStore.read()
+        val hasBoundLocal = synchronized(lock) {
+            stringSet(raw.optJSONArray("boundSources")).any { it in CampusDeferredSyncStore.SYNCABLE_SOURCES }
+        }
+        if (deferred.isEmpty() && !hasBoundLocal) return
+
+        val existingNet = state.value.campusNetwork
+        var environment: CampusEnvironment? = if (
+            existingNet.route.revision == expectedRevision &&
+            existingNet.checkedAtMs > 0L &&
+            existingNet.environment in setOf(
+                CampusEnvironment.CAMPUS_DIRECT,
+                CampusEnvironment.OFF_CAMPUS_DIRECT,
+            )
+        ) {
+            existingNet.environment
+        } else {
+            null
+        }
+
+        if (environment == null) {
+            val inflightProbe = synchronized(routeLock) {
+                probeJob?.takeIf { it.isActive && probeJobRevision == expectedRevision }
+            }
+            if (inflightProbe != null) {
+                val inflightReport = try {
+                    inflightProbe.await()
+                } catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+                if (inflightReport != null &&
+                    inflightReport.route.revision == expectedRevision &&
+                    inflightReport.environment in setOf(
+                        CampusEnvironment.CAMPUS_DIRECT,
+                        CampusEnvironment.OFF_CAMPUS_DIRECT,
+                    )
+                ) {
+                    environment = inflightReport.environment
+                }
+            }
+        }
+
+        if (environment == null) {
+            val recheckedRoute = runCatching { observer.capture() }.getOrNull() ?: return
+            if (recheckedRoute.revision != expectedRevision || !recheckedRoute.isUsableForProbe) return
+            // Share through launchCampusProbe so UI sees probing=true and manual taps deduplicate.
+            val recoveryProbe = launchCampusProbe(
+                force = true,
+                targets = CampusNetworkProbe.ALL_SOURCES,
+                expectedRevision = expectedRevision,
+            ) ?: return
+            val report = try {
+                recoveryProbe.await()
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                return
+            } catch (_: Exception) {
+                return
+            } ?: return
+            if (report.route.revision != expectedRevision) return
+            environment = report.environment
+        }
+
+        if (environment in setOf(
+                CampusEnvironment.OFFLINE,
+                CampusEnvironment.CAMPUS_PRE_PORTAL,
+                CampusEnvironment.PROXY_OR_VPN_INTERFERED,
+                CampusEnvironment.LIMITED_OR_UNREACHABLE,
+            )
+        ) {
+            return
+        }
+
+        val currentDeferred = deferredStore.read()
+        if (currentDeferred.isEmpty() && !shouldSyncLocalSources()) return
+
+        val syncJob = jobs.launch {
+            try {
+                refreshOwned(owner, how = "auto", expectedRouteRevision = expectedRevision)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Route recovery stays calm and silent.
+            }
+        }
+        synchronized(routeLock) {
+            if (closed || lastObservedRouteRevision != expectedRevision) {
+                syncJob.cancel()
+            } else {
+                activeAutoSyncJob = syncJob
+            }
+        }
+    }
+
+    private fun currentRouteAndGuard(expectedRevision: Long? = null): Pair<CampusRouteSnapshot, (() -> Unit)?> {
+        val (observer, obsRev) = synchronized(routeLock) {
+            (routeObserver ?: routeObserverForTests) to observedObserverRevision
+        }
+        if (observer != null) {
+            val snap = runCatching { observer.capture() }.getOrElse { state.value.campusNetwork.route }
+            val preservedRoute = state.value.campusNetwork.route
+            val effectiveSnap = if (expectedRevision == null &&
+                snap.revision == obsRev &&
+                preservedRoute.revision > 0L &&
+                sameRouteProperties(preservedRoute, snap)
+            ) {
+                snap.copy(revision = preservedRoute.revision)
+            } else {
+                snap
+            }
+            val pinnedRevision = expectedRevision ?: snap.revision
+            return effectiveSnap to observer.guardFor(pinnedRevision)
+        }
+        val fallback = state.value.campusNetwork.route
+        return fallback to null
+    }
+
+    private fun syncCampusMetadataToState(owner: NativeSession) {
+        update(owner) { current ->
+            current.copy(
+                campusNetwork = current.campusNetwork.copy(
+                    deferredSources = deferredStore.read(),
+                    breakerOpenReasons = reloginBreaker.openReasons(),
+                ),
+            )
+        }
+    }
+
+    internal fun deferredSources(): Set<String> = deferredStore.read()
 
     /** Public-only server request. Hard-blocked for any authenticated or non-public route. */
     suspend fun request(
@@ -275,10 +916,11 @@ class NativeStore internal constructor(
         planMutex.withLock {
             synchronized(lock) {
                 if (state.value.preview) return@synchronized emptyList()
+                reconcileFromDiskLockedIfNeeded()
                 val all = rows(raw, "plans")
                 val summary = computeLocalPlanSummary(all)
                 if (raw.optJSONObject("planSummary")?.toString() != summary.toString()) {
-                    val next = copy(raw).put("planSummary", summary)
+                    val next = copyRawLocked().put("planSummary", summary)
                     commit(session(), next)
                 }
                 all.filter { row ->
@@ -290,6 +932,7 @@ class NativeStore internal constructor(
     }
 
     suspend fun createPlan(fields: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         planMutex.withLock {
             if (state.value.preview) throw NativeApiError("preview_read_only", 0, "体验模式不能保存个人计划")
             val title = fields.optString("title").trim()
@@ -299,12 +942,13 @@ class NativeStore internal constructor(
             }
             synchronized(lock) {
                 val owner = session()
+                reconcileFromDiskLockedIfNeeded()
                 val existing = rows(raw, "plans")
                 val nextSort = (existing.filter { it.optString("date") == date }
                     .maxOfOrNull { it.optInt("sort", 0) } ?: -1) + 1
                 val row = normalizeLocalPlanRow(fields, defaultSort = nextSort)
                 val updated = existing + row
-                val next = copy(raw)
+                val next = copyRawLocked()
                     .put("plans", JSONArray(updated))
                     .put("planSummary", computeLocalPlanSummary(updated))
                 commit(owner, next, error = null)
@@ -314,11 +958,13 @@ class NativeStore internal constructor(
     }
 
     suspend fun updatePlan(id: String, fields: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         planMutex.withLock {
             if (state.value.preview) throw NativeApiError("preview_read_only", 0, "体验模式不能保存个人计划")
             if (id.isBlank()) throw NativeApiError("invalid_input", 400, "计划标识无效")
             synchronized(lock) {
                 val owner = session()
+                reconcileFromDiskLockedIfNeeded()
                 val existing = rows(raw, "plans")
                 var updatedRow: JSONObject? = null
                 val nextRows = existing.map { row ->
@@ -336,7 +982,7 @@ class NativeStore internal constructor(
                     } else row
                 }
                 val result = updatedRow ?: throw NativeApiError("plan_not_found", 404, "这条计划已经不在了")
-                val next = copy(raw)
+                val next = copyRawLocked()
                     .put("plans", JSONArray(nextRows))
                     .put("planSummary", computeLocalPlanSummary(nextRows))
                 commit(owner, next, error = null)
@@ -346,10 +992,12 @@ class NativeStore internal constructor(
     }
 
     suspend fun togglePlan(id: String, done: Boolean) = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         planMutex.withLock {
             if (state.value.preview) throw NativeApiError("preview_read_only", 0, "体验模式不能保存个人计划")
             synchronized(lock) {
                 val owner = session()
+                reconcileFromDiskLockedIfNeeded()
                 val existing = rows(raw, "plans")
                 var found = false
                 val nextRows = existing.map { row ->
@@ -359,7 +1007,7 @@ class NativeStore internal constructor(
                     } else row
                 }
                 if (!found) throw NativeApiError("plan_not_found", 404, "这条计划已经不在了")
-                val next = copy(raw)
+                val next = copyRawLocked()
                     .put("plans", JSONArray(nextRows))
                     .put("planSummary", computeLocalPlanSummary(nextRows))
                 commit(owner, next, error = null)
@@ -368,13 +1016,15 @@ class NativeStore internal constructor(
     }
 
     suspend fun removePlan(id: String) = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         planMutex.withLock {
             if (state.value.preview) throw NativeApiError("preview_read_only", 0, "体验模式不能保存个人计划")
             synchronized(lock) {
                 val owner = session()
+                reconcileFromDiskLockedIfNeeded()
                 val existing = rows(raw, "plans")
                 val nextRows = existing.filterNot { it.optString("id") == id }
-                val next = copy(raw)
+                val next = copyRawLocked()
                     .put("plans", JSONArray(nextRows))
                     .put("planSummary", computeLocalPlanSummary(nextRows))
                 commit(owner, next, error = null)
@@ -383,10 +1033,12 @@ class NativeStore internal constructor(
     }
 
     suspend fun reorderPlans(date: String, ids: List<String>) = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         planMutex.withLock {
             if (state.value.preview) throw NativeApiError("preview_read_only", 0, "体验模式不能保存个人计划")
             synchronized(lock) {
                 val owner = session()
+                reconcileFromDiskLockedIfNeeded()
                 val order = ids.withIndex().associate { it.value to it.index }
                 val nextRows = rows(raw, "plans").map { row ->
                     if (row.optString("date") == date && row.optString("id") in order) {
@@ -394,7 +1046,7 @@ class NativeStore internal constructor(
                             .put("updated_at", System.currentTimeMillis())
                     } else row
                 }
-                val next = copy(raw)
+                val next = copyRawLocked()
                     .put("plans", JSONArray(nextRows))
                     .put("planSummary", computeLocalPlanSummary(nextRows))
                 commit(owner, next, error = null)
@@ -421,75 +1073,109 @@ class NativeStore internal constructor(
             .ifEmpty { listOf("jw", "mystu") }
 
         if (state.value.preview) exitPreview()
-        val owner = session()
+        awaitBackgroundCatchUpAndReload()
+        refreshMutex.withLock {
+            val owner = session()
 
-        val boundNow = mutableListOf<String>()
-        val errors = linkedMapOf<String, NativeApiError>()
-        val sessions = readCookieSessions()
-
-        if ("jw" in targetServices) {
-            try {
-                val loginRes = jwClient.login(cleanId, password, onChallenge)
-                sessions.put("jw", loginRes.sessionJson)
-                writeCookieSessions(sessions)
-                boundNow += "jw"
-                runCatching {
-                    val sync = jwClient.syncAll(loginRes.sessionJson)
-                    sessions.put("jw", sync.updatedSessionJson)
-                    writeCookieSessions(sessions)
-                    applyJwSyncResult(owner, sync)
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    recordSourceStatus(owner, "jw", stateFromError(err), codeFromError(err))
+            val boundNow = mutableListOf<String>()
+            val errors = linkedMapOf<String, NativeApiError>()
+            val (initialRoute, initialGuard) = currentRouteAndGuard()
+            var activeRoute = initialRoute
+            var activeGuard = initialGuard
+            val dynamicGuard: () -> Unit = { activeGuard?.invoke() }
+            val guardedChallenge = onChallenge?.let { delegate ->
+                SchoolChallengeHandler { challenge ->
+                    val answer = delegate.onChallenge(challenge)
+                    if (answer != null) {
+                        val (resumedRoute, resumedGuard) = currentRouteAndGuard()
+                        if (sameRouteProperties(activeRoute, resumedRoute)) {
+                            activeRoute = resumedRoute
+                            activeGuard = resumedGuard
+                        }
+                    }
+                    answer
                 }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                errors["jw"] = toApiError(err)
             }
-        }
 
-        if ("mystu" in targetServices) {
-            try {
-                val loginRes = myStuClient.login(cleanId, password, onChallenge)
-                sessions.put("mystu", loginRes.sessionJson)
-                writeCookieSessions(sessions)
-                boundNow += "mystu"
-                runCatching {
-                    val sync = myStuClient.fetchTasksAndCourses(loginRes.sessionJson)
-                    sessions.put("mystu", sync.updatedSessionJson)
-                    writeCookieSessions(sessions)
-                    applyMyStuSyncResult(owner, sync)
-                }.onFailure { err ->
-                    if (err is CancellationException) throw err
-                    recordSourceStatus(owner, "mystu", stateFromError(err), codeFromError(err))
+            if ("jw" in targetServices) {
+                try {
+                    val loginRes = jwClient.login(cleanId, password, routeGuard = dynamicGuard, challengeHandler = guardedChallenge)
+                    reloginBreaker.resetOnManualLogin("jw")
+                    deferredStore.remove("jw")
+                    updateCookieSession("jw", loginRes.sessionJson)
+                    boundNow += "jw"
+                    runCatching {
+                        val sync = jwClient.syncAll(loginRes.sessionJson, routeGuard = dynamicGuard)
+                        updateCookieSession("jw", sync.updatedSessionJson)
+                        applyJwSyncResult(owner, sync)
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (err is CampusRouteChangedException) {
+                            deferredStore.add("jw")
+                        } else {
+                            val kind = resolveCampusFailureKind(err, LocalSchoolHttp.JW_HOST)
+                            val st = stateFromError(err)
+                            recordSourceStatus(owner, "jw", st, codeFromError(err), failureKind = kind.name, reachability = reachabilityForFailure(kind, st).name)
+                            if (st == "maintenance") deferredStore.add("jw")
+                        }
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    errors["jw"] = toApiError(err)
                 }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                errors["mystu"] = toApiError(err)
             }
-        }
 
-        if (boundNow.isEmpty()) {
-            val first = errors.values.firstOrNull() ?: NativeApiError("login_failed", 401, "未能连接学校系统，请检查学号和密码。")
-            throw first
-        }
+            if ("mystu" in targetServices) {
+                try {
+                    val loginRes = myStuClient.login(cleanId, password, routeGuard = dynamicGuard, challengeHandler = guardedChallenge)
+                    reloginBreaker.resetOnManualLogin("mystu")
+                    deferredStore.remove("mystu")
+                    updateCookieSession("mystu", loginRes.sessionJson)
+                    boundNow += "mystu"
+                    runCatching {
+                        val sync = myStuClient.fetchTasksAndCourses(loginRes.sessionJson, routeGuard = dynamicGuard)
+                        updateCookieSession("mystu", sync.updatedSessionJson)
+                        applyMyStuSyncResult(owner, sync)
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        if (err is CampusRouteChangedException) {
+                            deferredStore.add("mystu")
+                        } else {
+                            val kind = resolveCampusFailureKind(err, LocalSchoolHttp.MYSTU_HOST)
+                            val st = stateFromError(err)
+                            recordSourceStatus(owner, "mystu", st, codeFromError(err), failureKind = kind.name, reachability = reachabilityForFailure(kind, st).name)
+                            if (st == "maintenance") deferredStore.add("mystu")
+                        }
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    errors["mystu"] = toApiError(err)
+                }
+            }
 
-        rememberSchool(cleanId, password, remember)
-        synchronized(lock) {
-            ensureCurrent(owner)
-            val next = copy(raw)
-            val boundSet = (stringSet(next.optJSONArray("boundSources")) + boundNow).toMutableSet()
-            next.put("boundSources", JSONArray(boundSet.toList()))
-            next.put("onboarded", true)
-            next.put("syncedAt", System.currentTimeMillis())
-            commit(owner, next, error = null, mode = "live")
-        }
-        // Best-effort public notices fetch after connecting.
-        jobs.launch { runCatching { refreshPublicNotices(owner) } }
+            if (boundNow.isEmpty()) {
+                val first = errors.values.firstOrNull() ?: NativeApiError("login_failed", 401, "未能连接学校系统，请检查学号和密码。")
+                throw first
+            }
 
-        LocalCampusBindResult(bound = boundNow, errors = errors)
+            rememberSchool(cleanId, password, remember)
+            synchronized(lock) {
+                ensureCurrent(owner)
+                val next = copyRawLocked()
+                val boundSet = (stringSet(next.optJSONArray("boundSources")) + boundNow).toMutableSet()
+                next.put("boundSources", JSONArray(boundSet.toList()))
+                next.put("onboarded", true)
+                next.put("syncedAt", clockMs())
+                commit(owner, next, error = null, mode = "live")
+            }
+            syncCampusMetadataToState(owner)
+            // Best-effort public notices fetch after connecting.
+            jobs.launch { runCatching { refreshPublicNotices(owner) } }
+
+            LocalCampusBindResult(bound = boundNow, errors = errors)
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -529,46 +1215,88 @@ class NativeStore internal constructor(
         semester: String = "",
     ): JSONObject = withContext(Dispatchers.IO) {
         if (state.value.preview) exitPreview()
-        val owner = session()
-        val cleanUser = username.trim()
-        val result = try {
-            if (mode == "local") {
-                medJwClient.loginLocal(cleanUser, password, verifyCode.trim(), yzmCode.trim())
-            } else {
-                medJwClient.loginCas(cleanUser, password)
+        awaitBackgroundCatchUpAndReload()
+        refreshMutex.withLock {
+            val owner = session()
+            val cleanUser = username.trim()
+            val (_, routeGuard) = currentRouteAndGuard()
+            val result = try {
+                if (mode == "local") {
+                    medJwClient.loginLocal(cleanUser, password, verifyCode.trim(), yzmCode.trim(), routeGuard = routeGuard)
+                } else {
+                    medJwClient.loginCas(cleanUser, password, routeGuard = routeGuard)
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
+                throw toApiError(err)
             }
-        } catch (err: CancellationException) {
-            throw err
-        } catch (err: Exception) {
-            throw toApiError(err)
+            val sessionObj = JSONObject()
+                .put("token", result.token)
+                .put("username", result.user.account.ifBlank { cleanUser })
+                .put("name", result.user.name)
+                .put("mode", mode)
+                .put("savedAt", clockMs())
+            secure.write(LOCAL_MED_SESSION_KEY, sessionObj)
+            deferredStore.remove("med")
+            reloginBreaker.resetOnManualLogin("med")
+            synchronized(lock) {
+                ensureCurrent(owner)
+                val next = copyRawLocked()
+                val boundSet = stringSet(next.optJSONArray("boundSources")) + "med"
+                next.put("boundSources", JSONArray(boundSet.toList()))
+                next.put("onboarded", true)
+                commit(owner, next, error = null)
+            }
+            syncCampusMetadataToState(owner)
+            val summary = if (semester.isNotBlank()) syncMedLocalInternal(semester = semester) else JSONObject().put("ok", true)
+            JSONObject()
+                .put("ok", true)
+                .put("linked", true)
+                .put("username", sessionObj.optString("username"))
+                .put("name", sessionObj.optString("name"))
+                .put("summary", summary)
         }
-        val sessionObj = JSONObject()
-            .put("token", result.token)
-            .put("username", result.user.account.ifBlank { cleanUser })
-            .put("name", result.user.name)
-            .put("mode", mode)
-            .put("savedAt", System.currentTimeMillis())
-        secure.write(LOCAL_MED_SESSION_KEY, sessionObj)
-        synchronized(lock) {
-            ensureCurrent(owner)
-            val next = copy(raw)
-            val boundSet = stringSet(next.optJSONArray("boundSources")) + "med"
-            next.put("boundSources", JSONArray(boundSet.toList()))
-            next.put("onboarded", true)
-            commit(owner, next, error = null)
-        }
-        val summary = if (semester.isNotBlank()) syncMedLocal(semester) else JSONObject().put("ok", true)
-        JSONObject()
-            .put("ok", true)
-            .put("linked", true)
-            .put("username", sessionObj.optString("username"))
-            .put("name", sessionObj.optString("name"))
-            .put("summary", summary)
     }
 
-    suspend fun syncMedLocal(semester: String = ""): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun syncMedLocal(semester: String = ""): JSONObject {
+        awaitBackgroundCatchUpAndReload()
+        return refreshMutex.withLock {
+            syncMedLocalInternal(semester = semester, route = null, routeGuard = null)
+        }
+    }
+
+    private suspend fun syncMedLocalInternal(
+        semester: String = "",
+        route: CampusRouteSnapshot? = null,
+        routeGuard: (() -> Unit)? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
         if (state.value.preview) throw NativeApiError("preview", 0, "请先退出示例模式再同步医学院教务。")
         val owner = session()
+        val (activeRoute, activeGuard) = if (route != null) route to routeGuard else currentRouteAndGuard()
+        activeGuard?.invoke()
+        if (activeRoute.transport == CampusTransport.OFFLINE || activeRoute.blocked) {
+            synchronized(lock) { lastFailureCheckedRevision["med"] = activeRoute.revision }
+            recordSourceStatus(
+                owner, "med", "maintenance", 2,
+                failureKind = CampusFailureKind.OFFLINE.name,
+                reachability = SourceReachability.UNREACHABLE.name,
+            )
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw NativeApiError("offline", 0, "当前设备未联网，已缓存的课表仍可离线查看。")
+        }
+        if (activeRoute.captivePortal) {
+            synchronized(lock) { lastFailureCheckedRevision["med"] = activeRoute.revision }
+            recordSourceStatus(
+                owner, "med", "maintenance", 2,
+                failureKind = CampusFailureKind.CAPTIVE_PORTAL.name,
+                reachability = SourceReachability.UNREACHABLE.name,
+            )
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw NativeApiError("captive_portal", 0, "当前校园 Wi-Fi 尚未完成上网认证，请先完成入网认证。")
+        }
         val saved = secure.read(LOCAL_MED_SESSION_KEY)
         val token = saved?.optString("token")?.takeIf { it.isNotBlank() }
             ?: throw NativeApiError("not_linked", 400, "还没连过医学院账号，先把账号密码填上。")
@@ -576,47 +1304,108 @@ class NativeStore internal constructor(
             (AcademicCalendar.position()?.term ?: AcademicCalendar.currentOrNext(AcademicClock.moment().date)).id
         }
         val doc = try {
-            medJwClient.fetchTimetable(token, resolvedTerm)
+            medJwClient.fetchTimetable(token, resolvedTerm, routeGuard = activeGuard)
         } catch (err: CancellationException) {
             throw err
+        } catch (err: CampusRouteChangedException) {
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw err
         } catch (err: Exception) {
+            synchronized(lock) { lastFailureCheckedRevision["med"] = activeRoute.revision }
+            val kind = resolveCampusFailureKind(err, LocalMedJwClient.MED_HOST)
             val mapped = toApiError(err)
-            if (mapped.code == "med_expired") {
-                recordSourceStatus(owner, "med", "need_login", 3)
+            if (mapped.code == "med_expired" || kind == CampusFailureKind.LOGIN_EXPIRED) {
+                recordSourceStatus(
+                    owner, "med", "need_login", 3,
+                    failureKind = CampusFailureKind.LOGIN_EXPIRED.name,
+                    reachability = SourceReachability.REACHABLE.name,
+                )
+                deferredStore.remove("med")
             } else {
-                recordSourceStatus(owner, "med", "failed", 1)
+                val st = if (kind.isTransportFailure || kind == CampusFailureKind.UNAVAILABLE || kind == CampusFailureKind.RATE_LIMITED) {
+                    "maintenance"
+                } else {
+                    "failed"
+                }
+                recordSourceStatus(
+                    owner, "med", st, codeFromState(st),
+                    failureKind = kind.name,
+                    reachability = reachabilityForFailure(kind, st).name,
+                )
+                if (st == "maintenance") deferredStore.add("med")
             }
+            syncCampusMetadataToState(owner)
             throw mapped
         }
-        val gradesResult = runCatching { medJwClient.fetchGrades(token) }.getOrNull()
-        val examsResult = runCatching { medJwClient.fetchExams(token) }.getOrNull()
+        val gradesResult = try {
+            medJwClient.fetchGrades(token, routeGuard = activeGuard)
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw err
+        } catch (_: Exception) {
+            null
+        }
+        val examsResult = try {
+            medJwClient.fetchExams(token, routeGuard = activeGuard)
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: CampusRouteChangedException) {
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw err
+        } catch (_: Exception) {
+            null
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+            activeGuard?.invoke()
+            assertBackgroundWriteAllowed()
+        } catch (err: CampusRouteChangedException) {
+            deferredStore.add("med")
+            syncCampusMetadataToState(owner)
+            throw err
+        }
+        deferredStore.remove("med")
         synchronized(lock) {
+            lastFailureCheckedRevision.remove("med")
+            reconcileFromDiskLockedIfNeeded()
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             putSourceTimetable(next, "med", doc, prefer = true)
             gradesResult?.optJSONArray("rows")?.let { if (it.length() > 0) next.put("grades", it) }
             examsResult?.optJSONArray("rows")?.let { if (it.length() > 0) next.put("exams", it) }
             val boundSet = stringSet(next.optJSONArray("boundSources")) + "med"
             next.put("boundSources", JSONArray(boundSet.toList()))
-            updateSourceEntry(next, "med", "ok", 0)
+            updateSourceEntry(next, "med", "ok", 0, failureKind = "", reachability = SourceReachability.REACHABLE.name)
             next.put("onboarded", true)
-            next.put("syncedAt", System.currentTimeMillis())
+            next.put("syncedAt", clockMs())
             commit(owner, next, error = null, mode = "live")
         }
+        syncCampusMetadataToState(owner)
         LocalMedJwClient.syncSummary(doc)
     }
 
     suspend fun unlinkMedLocal() = withContext(Dispatchers.IO) {
-        val owner = session()
-        secure.remove(LOCAL_MED_SESSION_KEY)
-        synchronized(lock) {
-            ensureCurrent(owner)
-            val next = copy(raw)
-            val boundSet = stringSet(next.optJSONArray("boundSources")) - "med"
-            next.put("boundSources", JSONArray(boundSet.toList()))
-            val sources = rows(next, "sources").filterNot { it.optString("source") == "med" }
-            next.put("sources", JSONArray(sources))
-            commit(owner, next, error = null)
+        awaitBackgroundCatchUpAndReload()
+        refreshMutex.withLock {
+            val owner = session()
+            secure.remove(LOCAL_MED_SESSION_KEY)
+            deferredStore.remove("med")
+            reloginBreaker.resetOnManualLogin("med")
+            synchronized(lock) {
+                ensureCurrent(owner)
+                val next = copyRawLocked()
+                val boundSet = stringSet(next.optJSONArray("boundSources")) - "med"
+                next.put("boundSources", JSONArray(boundSet.toList()))
+                val sources = rows(next, "sources").filterNot { it.optString("source") == "med" }
+                next.put("sources", JSONArray(sources))
+                commit(owner, next, error = null)
+            }
+            syncCampusMetadataToState(owner)
         }
     }
 
@@ -638,6 +1427,7 @@ class NativeStore internal constructor(
         note: String = "",
     ): JSONObject = withContext(Dispatchers.IO) {
         if (state.value.preview) exitPreview()
+        awaitBackgroundCatchUpAndReload()
         val owner = session()
         val campus = when (school?.lowercase(Locale.ROOT)) {
             "med" -> "med"
@@ -652,7 +1442,7 @@ class NativeStore internal constructor(
         val resolvedSemester = canonicalDoc.optString("semester")
         synchronized(lock) {
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             putSourceTimetable(next, "manual", canonicalDoc, prefer = true)
             next.put(
                 "manualMeta",
@@ -676,10 +1466,11 @@ class NativeStore internal constructor(
     }
 
     suspend fun clearManualTimetableLocal() = withContext(Dispatchers.IO) {
+        awaitBackgroundCatchUpAndReload()
         val owner = session()
         synchronized(lock) {
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             val map = next.optJSONObject("timetables")?.let(::copy) ?: JSONObject()
             map.remove("manual")
             next.put("timetables", map)
@@ -700,7 +1491,7 @@ class NativeStore internal constructor(
         synchronized(lock) {
             if (closed || state.value.preview) return
             val owner = session()
-            val next = copy(raw).put("preferredTimetableSource", source)
+            val next = copyRawLocked().put("preferredTimetableSource", source)
             commit(owner, next)
         }
     }
@@ -713,7 +1504,7 @@ class NativeStore internal constructor(
         synchronized(lock) {
             if (closed || state.value.preview || state.value.onboarded) return
             val owner = session()
-            val next = copy(raw).put("onboarded", true)
+            val next = copyRawLocked().put("onboarded", true)
             commit(owner, next)
         }
     }
@@ -721,6 +1512,17 @@ class NativeStore internal constructor(
     fun enterPreview() {
         synchronized(lock) {
             if (closed) return
+            synchronized(routeLock) {
+                routeStartJob?.cancel()
+                routeStartJob = null
+                probeJob?.cancel()
+                probeJob = null
+                probeJobRevision = -1L
+                routeRecoveryJob?.cancel()
+                routeRecoveryJob = null
+                activeAutoSyncJob?.cancel()
+                activeAutoSyncJob = null
+            }
             generation++
             val base = appearanceState(state.value.server).copy(
                 preview = true,
@@ -740,10 +1542,20 @@ class NativeStore internal constructor(
     }
 
     fun exitPreview() {
-        synchronized(lock) {
+        val shouldRestoreRoute = synchronized(lock) {
             if (closed || !state.value.preview) return
             generation++
+            synchronized(routeLock) {
+                lastObservedRouteRevision = -1L
+                observedObserverRevision = -1L
+                lastBackgroundedRoute = null
+                lastRealRouteChangeAtMs = 0L
+            }
             mutableState.value = loadLocalVault(state.value.server)
+            inForeground
+        }
+        if (shouldRestoreRoute) {
+            restoreRouteAfterStateReset()
         }
     }
 
@@ -815,6 +1627,7 @@ class NativeStore internal constructor(
                         LOCAL_SCHOOL_KEY,
                         JSONObject().put("id", cleanId).put("password", password).put("remember", true),
                     )
+                    reloginBreaker.resetAll()
                 } else {
                     if (cleanId.isNotBlank()) {
                         secure.write(
@@ -824,8 +1637,15 @@ class NativeStore internal constructor(
                     } else {
                         secure.remove(LOCAL_SCHOOL_KEY)
                     }
+                    reloginBreaker.resetAll()
                 }
-                mutableState.value = state.value.copy(schoolId = cleanId, rememberSchool = remember)
+                mutableState.value = state.value.copy(
+                    schoolId = cleanId,
+                    rememberSchool = remember,
+                    campusNetwork = state.value.campusNetwork.copy(
+                        breakerOpenReasons = reloginBreaker.openReasons(),
+                    ),
+                )
             } catch (error: Exception) {
                 setError(message(error))
             }
@@ -855,7 +1675,13 @@ class NativeStore internal constructor(
                 } else {
                     secure.remove(LOCAL_SCHOOL_KEY)
                 }
-                mutableState.value = state.value.copy(rememberSchool = false)
+                reloginBreaker.resetAll()
+                mutableState.value = state.value.copy(
+                    rememberSchool = false,
+                    campusNetwork = state.value.campusNetwork.copy(
+                        breakerOpenReasons = reloginBreaker.openReasons(),
+                    ),
+                )
             } catch (error: Exception) {
                 setError(message(error))
             }
@@ -864,64 +1690,112 @@ class NativeStore internal constructor(
 
     /** Clears all on-device campus passwords, business cookies and MedJW session tokens while keeping cached timetables & items. */
     suspend fun clearCampusCredentials() = withContext(Dispatchers.IO) {
-        synchronized(lock) {
-            if (closed) return@synchronized
-            val owner = session()
-            val ops = listOf<() -> Unit>(
-                { secure.remove(LOCAL_SCHOOL_KEY) },
-                { secure.remove(LOCAL_COOKIES_KEY) },
-                { secure.remove(LOCAL_MED_SESSION_KEY) },
-                { secure.clearPrefix("school:") },
-                { secure.clearPrefix("session:") },
-            )
-            var problem: String? = null
-            ops.forEach { op ->
-                try { op() } catch (err: Exception) { problem = "部分本机凭据未能清除：${message(err)}" }
+        synchronized(routeLock) {
+            if (closed) return@withContext
+            routeRecoveryJob?.cancel()
+            routeRecoveryJob = null
+            activeAutoSyncJob?.cancel()
+            activeAutoSyncJob = null
+        }
+        awaitBackgroundCatchUpAndReload()
+        refreshMutex.withLock {
+            synchronized(lock) {
+                if (closed) return@synchronized
+                val owner = session()
+                val ops = listOf<() -> Unit>(
+                    { secure.remove(LOCAL_SCHOOL_KEY) },
+                    { clearCookieSessionsLocked() },
+                    { secure.remove(LOCAL_MED_SESSION_KEY) },
+                    { reloginBreaker.resetAll() },
+                    { deferredStore.clear() },
+                    { CampusSyncScheduler.cancel(app) },
+                    { secure.clearPrefix("school:") },
+                    { secure.clearPrefix("session:") },
+                )
+                var problem: String? = null
+                ops.forEach { op ->
+                    try { op() } catch (err: Exception) { problem = "部分本机凭据未能清除：${message(err)}" }
+                }
+                val next = copyRawLocked()
+                val keptSources = stringSet(next.optJSONArray("boundSources")).filter { it == "manual" }
+                next.put("boundSources", JSONArray(keptSources))
+                val sources = rows(next, "sources").filter { it.optString("source") in setOf("public", "manual") }
+                next.put("sources", JSONArray(sources))
+                commit(owner, next, error = problem)
+                mutableState.value = mutableState.value.copy(
+                    schoolId = "",
+                    rememberSchool = false,
+                    medLinked = false,
+                    medUsername = "",
+                    medName = "",
+                    campusNetwork = mutableState.value.campusNetwork.copy(
+                        deferredSources = emptySet(),
+                        breakerOpenReasons = emptyMap(),
+                    ),
+                )
             }
-            val next = copy(raw)
-            val keptSources = stringSet(next.optJSONArray("boundSources")).filter { it == "manual" }
-            next.put("boundSources", JSONArray(keptSources))
-            val sources = rows(next, "sources").filter { it.optString("source") in setOf("public", "manual") }
-            next.put("sources", JSONArray(sources))
-            commit(owner, next, error = problem)
-            mutableState.value = mutableState.value.copy(
-                schoolId = "",
-                rememberSchool = false,
-                medLinked = false,
-                medUsername = "",
-                medName = "",
-            )
         }
     }
 
     /** Wipes every local encrypted record (timetables, items, plans, credentials, cookies, legacy caches). */
     suspend fun resetAllLocalData() = withContext(Dispatchers.IO) {
-        synchronized(lock) {
-            if (closed) return@synchronized
-            val server = state.value.server
-            var problem: String? = null
-            val ops = listOf<() -> Unit>(
-                { secure.remove(LOCAL_SCHOOL_KEY) },
-                { secure.remove(LOCAL_COOKIES_KEY) },
-                { secure.remove(LOCAL_MED_SESSION_KEY) },
-                { secure.removeCache(LOCAL_DATA_SCOPE) },
-                { secure.removeCache(LOCAL_CALENDAR_KEY) },
-                { secure.clearPrefix("school:") },
-                { secure.clearPrefix("session:") },
-                { secure.clearPrefix("server-archive:") },
-                { secure.clearPrefix("legacy-retained:") },
-                { secure.remove("legacy.pending") },
-            )
-            ops.forEach { op ->
-                try { op() } catch (err: Exception) { problem = "部分本地数据未能完全清除：${message(err)}" }
+        synchronized(routeLock) {
+            if (closed) return@withContext
+            routeStartJob?.cancel()
+            routeStartJob = null
+            probeJob?.cancel()
+            probeJob = null
+            probeJobRevision = -1L
+            routeRecoveryJob?.cancel()
+            routeRecoveryJob = null
+            activeAutoSyncJob?.cancel()
+            activeAutoSyncJob = null
+        }
+        awaitBackgroundCatchUpAndReload()
+        val shouldRestoreRoute = refreshMutex.withLock {
+            planMutex.withLock {
+                synchronized(lock) {
+                    if (closed) return@synchronized false
+                    val server = state.value.server
+                    var problem: String? = null
+                    val ops = listOf<() -> Unit>(
+                        { secure.remove(LOCAL_SCHOOL_KEY) },
+                        { clearCookieSessionsLocked() },
+                        { secure.remove(LOCAL_MED_SESSION_KEY) },
+                        { reloginBreaker.resetAll() },
+                        { deferredStore.clear() },
+                        { CampusSyncScheduler.cancel(app) },
+                        { secure.removeCache(LOCAL_DATA_SCOPE) },
+                        { secure.removeCache(LOCAL_CALENDAR_KEY) },
+                        { secure.clearPrefix("school:") },
+                        { secure.clearPrefix("session:") },
+                        { secure.clearPrefix("server-archive:") },
+                        { secure.clearPrefix("legacy-retained:") },
+                        { secure.remove("legacy.pending") },
+                    )
+                    ops.forEach { op ->
+                        try { op() } catch (err: Exception) { problem = "部分本地数据未能完全清除：${message(err)}" }
+                    }
+                    generation++
+                    synchronized(routeLock) {
+                        lastObservedRouteRevision = -1L
+                        observedObserverRevision = -1L
+                        lastBackgroundedRoute = null
+                        lastRealRouteChangeAtMs = 0L
+                    }
+                    lastFailureCheckedRevision.clear()
+                    raw = JSONObject()
+                    mutableState.value = appearanceState(server).copy(
+                        user = localUserObject(emptySet()),
+                        onboarded = false,
+                        error = problem,
+                    )
+                    inForeground
+                }
             }
-            generation++
-            raw = JSONObject()
-            mutableState.value = appearanceState(server).copy(
-                user = localUserObject(emptySet()),
-                onboarded = false,
-                error = problem,
-            )
+        }
+        if (shouldRestoreRoute) {
+            restoreRouteAfterStateReset()
         }
     }
 
@@ -937,7 +1811,7 @@ class NativeStore internal constructor(
             if (isDone == wasDone) return
             val owner = session()
             val done = if (isDone) state.value.done + id else state.value.done - id
-            val next = copy(raw).put("done", JSONArray(done.toList()))
+            val next = copyRawLocked().put("done", JSONArray(done.toList()))
             commit(owner, next)
         }
     }
@@ -965,20 +1839,40 @@ class NativeStore internal constructor(
         }
     }
 
-    private suspend fun refreshOwned(requestedOwner: NativeSession, how: String) {
+    private suspend fun refreshOwned(
+        requestedOwner: NativeSession,
+        how: String,
+        expectedRouteRevision: Long? = null,
+    ) {
         withContext(Dispatchers.IO) {
             if (how !in setOf("read", "auto", "sync", "force")) {
                 throw NativeApiError("invalid_input", 400, "未知刷新方式")
             }
+            val quiet = how == "auto"
+            if (quiet && expectedRouteRevision == null) {
+                val pendingStart = synchronized(routeLock) { routeStartJob }
+                pendingStart?.join()
+            }
+            awaitBackgroundCatchUpAndReload()
             refreshMutex.withLock {
                 val owner = requestedOwner
                 ensureCurrent(owner)
                 if (state.value.preview) return@withLock
-                update(owner) { it.copy(loading = true, error = null) }
+                // Keep silent resume refreshes calm: avoid flashing "读取中…" on top-right pills.
+                if (!quiet) {
+                    update(owner) {
+                        it.copy(
+                            loading = true,
+                            error = null,
+                        )
+                    }
+                }
                 try {
+                    val deferToRouteRecovery = quiet && expectedRouteRevision == null &&
+                        synchronized(routeLock) { routeRecoveryJob?.isActive == true }
                     val syncDirect = when (how) {
                         "sync", "force" -> true
-                        "auto" -> shouldSyncLocalSources()
+                        "auto" -> !deferToRouteRecovery && shouldSyncLocalSources()
                         else -> false
                     }
                     var firstFailure: Exception? = null
@@ -991,25 +1885,47 @@ class NativeStore internal constructor(
                         val localJob = if (syncDirect) {
                             async {
                                 update(owner) { it.copy(syncing = true) }
-                                try { synchronizeLocalSources(owner, force = how == "force") }
-                                catch (e: CancellationException) { throw e }
-                                catch (e: Exception) { firstFailure = firstFailure ?: e }
+                                try {
+                                    synchronizeLocalSources(
+                                        owner = owner,
+                                        force = how == "force",
+                                        quiet = quiet,
+                                        expectedRouteRevision = expectedRouteRevision,
+                                    )
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: CampusRouteChangedException) {
+                                    // Route changed mid-flight: drop stale work silently.
+                                    if (!quiet) firstFailure = firstFailure ?: e
+                                } catch (e: Exception) {
+                                    firstFailure = firstFailure ?: e
+                                }
                             }
                         } else null
                         publicJob.await()
                         localJob?.await()
                     }
-                    firstFailure?.let { err ->
-                        update(owner) { current -> current.copy(error = message(err)) }
-                        if (how == "sync" || how == "force") throw err
+                    val failure = firstFailure
+                    if (failure != null && !quiet) {
+                        if (failure !is CampusRouteChangedException) {
+                            update(owner) { current -> current.copy(error = message(failure)) }
+                        }
+                        if (how == "sync" || how == "force") throw failure
                     }
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    update(owner) { it.copy(error = message(error)) }
-                    throw error
+                    if (!quiet && error !is CampusRouteChangedException) {
+                        update(owner) { it.copy(error = message(error)) }
+                    }
+                    if (!quiet) throw error
                 } finally {
-                    update(owner) { it.copy(loading = false, syncing = false) }
+                    update(owner) {
+                        it.copy(
+                            loading = if (quiet) it.loading else false,
+                            syncing = false,
+                        )
+                    }
                 }
             }
         }
@@ -1022,207 +1938,265 @@ class NativeStore internal constructor(
         val flat = flattenFeed(items, notice = true)
         synchronized(lock) {
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             next.put("notices", JSONArray(flat))
-            updateSourceEntry(next, "public", "ok", 0)
-            if (next.optLong("syncedAt", 0L) <= 0L) next.put("syncedAt", System.currentTimeMillis())
+            updateSourceEntry(next, "public", "ok", 0, failureKind = "", reachability = SourceReachability.REACHABLE.name)
+            if (next.optLong("syncedAt", 0L) <= 0L) next.put("syncedAt", clockMs())
             commit(owner, next, error = null, mode = "live")
         }
     }
 
-    private suspend fun synchronizeLocalSources(owner: NativeSession, force: Boolean) {
+    private suspend fun synchronizeLocalSources(
+        owner: NativeSession,
+        force: Boolean,
+        quiet: Boolean = false,
+        expectedRouteRevision: Long? = null,
+        onlySources: Set<String>? = null,
+    ) {
         val bound = synchronized(lock) { stringSet(raw.optJSONArray("boundSources")) }
-        val nowMs = System.currentTimeMillis()
+        val nowMs = clockMs()
+        val (route, routeGuard) = currentRouteAndGuard(expectedRouteRevision)
         var firstError: Exception? = null
 
-        if ("jw" in bound && (force || sourceNeedsSync("jw", nowMs))) {
-            try { syncJwWithAutoRelogin(owner) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { firstError = firstError ?: toApiError(e) }
-        }
-        if ("mystu" in bound && (force || sourceNeedsSync("mystu", nowMs))) {
-            try { syncMyStuWithAutoRelogin(owner) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { firstError = firstError ?: toApiError(e) }
-        }
-        if ("med" in bound && (force || sourceNeedsSync("med", nowMs))) {
-            try { syncMedLocal() }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { firstError = firstError ?: toApiError(e) }
+        fun shouldRun(source: String): Boolean {
+            if (source !in bound) return false
+            if (onlySources != null && source !in onlySources) return false
+            if (force) return true
+            val failedOnCurrentRev = synchronized(lock) { lastFailureCheckedRevision[source] == route.revision }
+            if (quiet && failedOnCurrentRev && sourceWasCheckedRecently(source, nowMs)) {
+                return false
+            }
+            return sourceNeedsSync(source, nowMs)
         }
 
-        if (firstError != null) throw firstError!!
+        if (shouldRun("jw")) {
+            try {
+                syncJwWithAutoRelogin(owner, route, routeGuard, force = force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CampusRouteChangedException) {
+                throw e
+            } catch (e: Exception) {
+                firstError = firstError ?: toApiError(e)
+            }
+        }
+        if (shouldRun("mystu")) {
+            try {
+                syncMyStuWithAutoRelogin(owner, route, routeGuard, force = force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CampusRouteChangedException) {
+                throw e
+            } catch (e: Exception) {
+                firstError = firstError ?: toApiError(e)
+            }
+        }
+        if (shouldRun("med")) {
+            try {
+                syncMedLocalInternal(route = route, routeGuard = routeGuard)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CampusRouteChangedException) {
+                throw e
+            } catch (e: Exception) {
+                firstError = firstError ?: toApiError(e)
+            }
+        }
+
+        val err = firstError
+        if (err != null && !quiet) throw err
     }
 
-    private suspend fun syncJwWithAutoRelogin(owner: NativeSession) {
-        val sessions = readCookieSessions()
-        var jwSession = sessions.optJSONObject("jw")
-        if (jwSession == null || jwClient.probeSession(jwSession) == SessionProbeStatus.EXPIRED) {
-            val savedId = state.value.schoolId
-            val savedPassword = savedSchoolPassword()
-            if (savedId.isNotBlank() && savedPassword != null) {
-                val relogin = try {
-                    jwClient.login(savedId, savedPassword, challengeHandler = null)
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (err: Exception) {
-                    recordSourceStatus(owner, "jw", stateFromError(err), codeFromError(err))
-                    throw toApiError(err)
-                }
-                jwSession = relogin.sessionJson
-                sessions.put("jw", jwSession)
-                writeCookieSessions(sessions)
-            } else {
-                recordSourceStatus(owner, "jw", "need_login", 3)
-                throw NativeApiError("login_expired", 401, "教务本机登录会话已过期，请重新连接。")
-            }
+    private fun isCoreVerifiedReachableOnRoute(
+        net: CampusNetworkSnapshot,
+        routeRevision: Long,
+        source: String,
+    ): Boolean {
+        if (net.route.revision != routeRevision) return false
+        if (net.environment != CampusEnvironment.CAMPUS_DIRECT &&
+            net.environment != CampusEnvironment.OFF_CAMPUS_DIRECT
+        ) {
+            return false
         }
-        val sync = try {
-            jwClient.syncAll(jwSession)
-        } catch (err: LocalSchoolError) {
-            if (err.code in setOf("login_expired", "needs_login", "session_invalid")) {
-                val savedId = state.value.schoolId
-                val savedPassword = savedSchoolPassword()
-                if (savedId.isNotBlank() && savedPassword != null) {
-                    val relogin = try {
-                        jwClient.login(savedId, savedPassword, challengeHandler = null)
-                    } catch (reloginErr: CancellationException) {
-                        throw reloginErr
-                    } catch (reloginErr: Exception) {
-                        recordSourceStatus(owner, "jw", stateFromError(reloginErr), codeFromError(reloginErr))
-                        throw toApiError(reloginErr)
-                    }
-                    sessions.put("jw", relogin.sessionJson)
-                    writeCookieSessions(sessions)
-                    try {
-                        jwClient.syncAll(relogin.sessionJson)
-                    } catch (syncErr: CancellationException) {
-                        throw syncErr
-                    } catch (syncErr: Exception) {
-                        recordSourceStatus(owner, "jw", stateFromError(syncErr), codeFromError(syncErr))
-                        throw toApiError(syncErr)
-                    }
-                } else {
-                    recordSourceStatus(owner, "jw", "need_login", 3)
-                    throw toApiError(err)
-                }
-            } else {
-                recordSourceStatus(owner, "jw", stateFromError(err), codeFromError(err))
-                throw toApiError(err)
-            }
-        }
-        sessions.put("jw", sync.updatedSessionJson)
-        writeCookieSessions(sessions)
-        applyJwSyncResult(owner, sync)
+        val ssoOutcome = net.outcomeFor(CampusProbeReport.SOURCE_SSO)
+        val sourceOutcome = net.outcomeFor(source)
+        val ssoOk = ssoOutcome == null || ssoOutcome.reachability == SourceReachability.REACHABLE
+        val sourceOk = sourceOutcome == null || sourceOutcome.reachability == SourceReachability.REACHABLE
+        val anyVerified = ssoOutcome?.reachability == SourceReachability.REACHABLE ||
+            sourceOutcome?.reachability == SourceReachability.REACHABLE
+        return ssoOk && sourceOk && anyVerified
     }
 
-    private suspend fun syncMyStuWithAutoRelogin(owner: NativeSession) {
-        val sessions = readCookieSessions()
-        var msSession = sessions.optJSONObject("mystu")
-        if (msSession == null || myStuClient.probeSession(msSession) == SessionProbeStatus.EXPIRED) {
-            val savedId = state.value.schoolId
-            val savedPassword = savedSchoolPassword()
-            if (savedId.isNotBlank() && savedPassword != null) {
-                val relogin = try {
-                    myStuClient.login(savedId, savedPassword, challengeHandler = null)
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (err: Exception) {
-                    recordSourceStatus(owner, "mystu", stateFromError(err), codeFromError(err))
-                    throw toApiError(err)
-                }
-                msSession = relogin.sessionJson
-                sessions.put("mystu", msSession)
-                writeCookieSessions(sessions)
-            } else {
-                recordSourceStatus(owner, "mystu", "need_login", 3)
-                throw NativeApiError("login_expired", 401, "MySTU 本机登录会话已过期，请重新连接。")
-            }
+    private fun freshKnownProbeOutcome(
+        net: CampusNetworkSnapshot,
+        source: String,
+        force: Boolean,
+    ): SourceProbeOutcome? {
+        if (force) return null
+        val outcome = net.outcomeFor(source) ?: return null
+        if (outcome.checkedAtMs > 0L && clockMs() - outcome.checkedAtMs > KNOWN_PROBE_TTL_MS) {
+            return null
         }
-        val sync = try {
-            myStuClient.fetchTasksAndCourses(msSession)
-        } catch (err: LocalSchoolError) {
-            if (err.code in setOf("login_expired", "needs_login", "session_invalid", "access_denied")) {
-                val savedId = state.value.schoolId
-                val savedPassword = savedSchoolPassword()
-                if (savedId.isNotBlank() && savedPassword != null) {
-                    val relogin = try {
-                        myStuClient.login(savedId, savedPassword, challengeHandler = null)
-                    } catch (reloginErr: CancellationException) {
-                        throw reloginErr
-                    } catch (reloginErr: Exception) {
-                        recordSourceStatus(owner, "mystu", stateFromError(reloginErr), codeFromError(reloginErr))
-                        throw toApiError(reloginErr)
-                    }
-                    sessions.put("mystu", relogin.sessionJson)
-                    writeCookieSessions(sessions)
-                    try {
-                        myStuClient.fetchTasksAndCourses(relogin.sessionJson)
-                    } catch (syncErr: CancellationException) {
-                        throw syncErr
-                    } catch (syncErr: Exception) {
-                        recordSourceStatus(owner, "mystu", stateFromError(syncErr), codeFromError(syncErr))
-                        throw toApiError(syncErr)
-                    }
-                } else {
-                    recordSourceStatus(owner, "mystu", "need_login", 3)
-                    throw toApiError(err)
-                }
-            } else {
-                recordSourceStatus(owner, "mystu", stateFromError(err), codeFromError(err))
-                throw toApiError(err)
-            }
+        return outcome
+    }
+
+    private suspend fun syncJwWithAutoRelogin(
+        owner: NativeSession,
+        route: CampusRouteSnapshot,
+        routeGuard: (() -> Unit)?,
+        force: Boolean = false,
+    ) {
+        val savedId = state.value.schoolId
+        val savedPassword = savedSchoolPassword()
+        val creds = if (savedId.isNotBlank() && savedPassword != null) savedId to savedPassword else null
+        val net = state.value.campusNetwork
+        val coreReachable = isCoreVerifiedReachableOnRoute(net, route.revision, "jw")
+        val fakeIp = net.fakeIpSuspected ||
+            CampusNetworkTransport.isFakeIpSuspected(LocalSchoolHttp.JW_HOST) ||
+            CampusNetworkTransport.isFakeIpSuspected(LocalSchoolHttp.SSO_HOST)
+
+        val outcome = executeBreakerGuardedSourceSync(
+            source = "jw",
+            host = LocalSchoolHttp.JW_HOST,
+            route = route,
+            routeGuard = routeGuard,
+            breaker = reloginBreaker,
+            fakeIpSuspected = fakeIp,
+            coreReachableOnRoute = coreReachable,
+            knownProbeOutcome = freshKnownProbeOutcome(net, "jw", force),
+            initialSession = readCookieSession("jw"),
+            savedCredentials = creds,
+            probeSession = { sessionJson, guard -> jwClient.probeSession(sessionJson, routeGuard = guard) },
+            login = { id, pw, guard -> jwClient.login(id, pw, routeGuard = guard, challengeHandler = null).sessionJson },
+            sync = { sessionJson, guard ->
+                val result = jwClient.syncAll(sessionJson, routeGuard = guard)
+                result.updatedSessionJson to result
+            },
+            persistSession = { updated ->
+                updateCookieSession("jw", updated)
+            },
+            onSynced = { result -> applyJwSyncResult(owner, result) },
+            isExpiredError = { err -> err.code in setOf("login_expired", "needs_login", "session_invalid") },
+        )
+        applySourceSyncOutcome(owner, "jw", route.revision, outcome)
+    }
+
+    private suspend fun syncMyStuWithAutoRelogin(
+        owner: NativeSession,
+        route: CampusRouteSnapshot,
+        routeGuard: (() -> Unit)?,
+        force: Boolean = false,
+    ) {
+        val savedId = state.value.schoolId
+        val savedPassword = savedSchoolPassword()
+        val creds = if (savedId.isNotBlank() && savedPassword != null) savedId to savedPassword else null
+        val net = state.value.campusNetwork
+        val coreReachable = isCoreVerifiedReachableOnRoute(net, route.revision, "mystu")
+        val fakeIp = net.fakeIpSuspected ||
+            CampusNetworkTransport.isFakeIpSuspected(LocalSchoolHttp.MYSTU_HOST) ||
+            CampusNetworkTransport.isFakeIpSuspected(LocalSchoolHttp.SSO_HOST)
+
+        val outcome = executeBreakerGuardedSourceSync(
+            source = "mystu",
+            host = LocalSchoolHttp.MYSTU_HOST,
+            route = route,
+            routeGuard = routeGuard,
+            breaker = reloginBreaker,
+            fakeIpSuspected = fakeIp,
+            coreReachableOnRoute = coreReachable,
+            knownProbeOutcome = freshKnownProbeOutcome(net, "mystu", force),
+            initialSession = readCookieSession("mystu"),
+            savedCredentials = creds,
+            probeSession = { sessionJson, guard -> myStuClient.probeSession(sessionJson, routeGuard = guard) },
+            login = { id, pw, guard -> myStuClient.login(id, pw, routeGuard = guard, challengeHandler = null).sessionJson },
+            sync = { sessionJson, guard ->
+                val result = myStuClient.fetchTasksAndCourses(sessionJson, routeGuard = guard)
+                result.updatedSessionJson to result
+            },
+            persistSession = { updated ->
+                updateCookieSession("mystu", updated)
+            },
+            onSynced = { result -> applyMyStuSyncResult(owner, result) },
+            isExpiredError = { err -> err.code in setOf("login_expired", "needs_login", "session_invalid", "access_denied") },
+        )
+        applySourceSyncOutcome(owner, "mystu", route.revision, outcome)
+    }
+
+    private fun applySourceSyncOutcome(
+        owner: NativeSession,
+        source: String,
+        routeRevision: Long,
+        outcome: SourceSyncExecutionOutcome,
+    ) {
+        if (outcome.routeChanged) {
+            deferredStore.add(source)
+            syncCampusMetadataToState(owner)
+            throw CampusRouteChangedException()
         }
-        sessions.put("mystu", sync.updatedSessionJson)
-        writeCookieSessions(sessions)
-        applyMyStuSyncResult(owner, sync)
+        if (outcome.synced) {
+            synchronized(lock) { lastFailureCheckedRevision.remove(source) }
+            deferredStore.remove(source)
+            syncCampusMetadataToState(owner)
+            return
+        }
+        synchronized(lock) { lastFailureCheckedRevision[source] = routeRevision }
+        if (outcome.deferred) {
+            deferredStore.add(source)
+        } else {
+            deferredStore.remove(source)
+        }
+        outcome.recordedState?.let { recordedState ->
+            recordSourceStatus(
+                owner = owner,
+                source = source,
+                state = recordedState,
+                code = outcome.recordedCode,
+                failureKind = outcome.failureKind.name,
+                reachability = outcome.reachability.name,
+            )
+        }
+        syncCampusMetadataToState(owner)
+        outcome.error?.let { throw toApiError(it) }
     }
 
     private fun applyJwSyncResult(owner: NativeSession, sync: com.stuassistant.app.nativeapp.local.LocalJwSyncResult) {
         synchronized(lock) {
+            reconcileFromDiskLockedIfNeeded()
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             putSourceTimetable(next, "jw", sync.timetable, prefer = !next.has("preferredTimetableSource"))
             if (sync.grades.length() > 0 || !next.has("grades")) next.put("grades", sync.grades)
             if (sync.exams.length() > 0 || !next.has("exams")) next.put("exams", sync.exams)
-            updateSourceEntry(next, "jw", "ok", 0)
-            next.put("syncedAt", System.currentTimeMillis())
+            updateSourceEntry(next, "jw", "ok", 0, failureKind = "", reachability = SourceReachability.REACHABLE.name)
+            next.put("syncedAt", clockMs())
             commit(owner, next, error = null, mode = "live")
         }
     }
 
     private fun applyMyStuSyncResult(owner: NativeSession, sync: com.stuassistant.app.nativeapp.local.LocalMyStuSyncResult) {
         synchronized(lock) {
+            reconcileFromDiskLockedIfNeeded()
             ensureCurrent(owner)
-            val next = copy(raw)
+            val next = copyRawLocked()
             next.put("tasks", sync.tasks)
-            updateSourceEntry(next, "mystu", "ok", 0)
-            next.put("syncedAt", System.currentTimeMillis())
+            updateSourceEntry(next, "mystu", "ok", 0, failureKind = "", reachability = SourceReachability.REACHABLE.name)
+            next.put("syncedAt", clockMs())
             commit(owner, next, error = null, mode = "live")
         }
     }
 
     private fun sourceNeedsSync(source: String, nowMs: Long): Boolean = synchronized(lock) {
-        val entry = rows(raw, "sources").firstOrNull { it.optString("source") == source } ?: return@synchronized true
-        val atSec = entry.optDouble("at", Double.NaN)
-        if (!atSec.isFinite() || atSec <= 0.0) return@synchronized true
-        nowMs - (atSec * 1000.0).toLong() > 60_000L
+        sourceNeedsSyncByTimestamps(raw, source, nowMs, deferredStore.read())
+    }
+
+    private fun sourceWasCheckedRecently(source: String, nowMs: Long): Boolean = synchronized(lock) {
+        val entry = rows(raw, "sources").firstOrNull { it.optString("source") == source } ?: return@synchronized false
+        val checkedAt = StatusSource.fromJson(entry).lastCheckedAt ?: return@synchronized false
+        nowMs - (checkedAt * 1000.0).toLong() < 60_000L
     }
 
     private fun shouldSyncLocalSources(): Boolean = synchronized(lock) {
-        val bound = stringSet(raw.optJSONArray("boundSources")).filter { it in setOf("jw", "mystu", "med") }
-        if (bound.isEmpty()) return@synchronized false
-        val timetables = raw.optJSONObject("timetables")
-        if ("jw" in bound && (timetables?.optJSONObject("jw")?.optJSONArray("courses")?.length() ?: 0) == 0) {
-            return@synchronized true
-        }
-        val bySource = rows(raw, "sources").associateBy { it.optString("source") }
-        val nowMs = System.currentTimeMillis()
-        bound.any { src ->
-            val entry = bySource[src] ?: return@any true
-            val atSec = entry.optDouble("at", Double.NaN)
-            !atSec.isFinite() || atSec <= 0.0 || nowMs - (atSec * 1000.0).toLong() > 30 * 60_000L
-        }
+        shouldAutoSyncLocalSources(raw, clockMs(), deferredStore.read())
     }
 
     // -------------------------------------------------------------------------
@@ -1397,7 +2371,33 @@ class NativeStore internal constructor(
     }
 
     fun close() {
-        synchronized(lock) { if (closed) return; closed = true; generation++ }
+        val toClose: CampusRouteObserver? = synchronized(lock) {
+            if (closed) return
+            closed = true
+            generation++
+            synchronized(routeLock) {
+                inForeground = false
+                if (countedForeground) {
+                    countedForeground = false
+                    activeForegroundCount.decrementAndGet()
+                }
+                routeStartJob?.cancel()
+                routeStartJob = null
+                routeRecoveryJob?.cancel()
+                routeRecoveryJob = null
+                routeCollectJob?.cancel()
+                routeCollectJob = null
+                activeAutoSyncJob?.cancel()
+                activeAutoSyncJob = null
+                probeJob?.cancel()
+                probeJob = null
+                probeJobRevision = -1L
+                routeObserver.also { routeObserver = null }
+            }
+        }
+        if (toClose != null) {
+            cleanupScope.launch { runCatching { toClose.close() } }
+        }
         updater.close()
         jobs.cancel()
         api.close()
@@ -1448,7 +2448,12 @@ class NativeStore internal constructor(
 
     private fun loadLocalVault(server: String): NativeState {
         raw = JSONObject()
-        val base = appearanceState(server)
+        val base = appearanceState(server).copy(
+            campusNetwork = CampusNetworkSnapshot(
+                deferredSources = deferredStore.read(),
+                breakerOpenReasons = reloginBreaker.openReasons(),
+            ),
+        )
         return try {
             raw = secure.readCache(LOCAL_DATA_SCOPE) ?: JSONObject()
             withLocalCredentials(present(base, raw))
@@ -1567,8 +2572,13 @@ class NativeStore internal constructor(
         if (next.toString() == raw.toString() && error == state.value.error && mode == state.value.mode) return
         var problem = error
         if (!state.value.preview) {
-            try { secure.writeCache(LOCAL_DATA_SCOPE, next) }
-            catch (failure: Exception) { problem = "本机加密数据未能保存：${message(failure)}" }
+            assertBackgroundWriteAllowed()
+            try {
+                secure.writeCache(LOCAL_DATA_SCOPE, next)
+                markBackgroundStorageMutation()
+            } catch (failure: Exception) {
+                problem = "本机加密数据未能保存：${message(failure)}"
+            }
         }
         raw = next
         mutableState.value = withLocalCredentials(present(state.value.copy(mode = mode, error = problem), raw))
@@ -1586,32 +2596,88 @@ class NativeStore internal constructor(
         }
     }
 
-    private fun updateSourceEntry(doc: JSONObject, source: String, state: String, code: Int) {
-        val existing = rows(doc, "sources").filterNot { it.optString("source") == source }.toMutableList()
-        existing.add(
-            JSONObject()
-                .put("source", source)
-                .put("state", state)
-                .put("code", code)
-                .put("at", System.currentTimeMillis() / 1000.0),
+    private fun updateSourceEntry(
+        doc: JSONObject,
+        source: String,
+        state: String,
+        code: Int,
+        failureKind: String = "",
+        reachability: String = "",
+    ) {
+        upsertSourceStatusEntry(
+            doc = doc,
+            source = source,
+            state = state,
+            code = code,
+            nowSec = clockMs() / 1000.0,
+            failureKind = failureKind,
+            reachability = reachability,
         )
-        doc.put("sources", JSONArray(existing))
     }
 
-    private fun recordSourceStatus(owner: NativeSession, source: String, state: String, code: Int) {
+    private fun recordSourceStatus(
+        owner: NativeSession,
+        source: String,
+        state: String,
+        code: Int,
+        failureKind: String = "",
+        reachability: String = "",
+    ) {
         synchronized(lock) {
             if (!isCurrent(owner)) return
-            val next = copy(raw)
-            updateSourceEntry(next, source, state, code)
+            val next = copyRawLocked()
+            updateSourceEntry(next, source, state, code, failureKind = failureKind, reachability = reachability)
             commit(owner, next)
         }
     }
 
-    private fun readCookieSessions(): JSONObject =
+    private fun guardedPersistence(key: String): CampusJsonPersistence {
+        val base = SecureStorageJsonPersistence(secure, key)
+        if (!isBackgroundWorker) return base
+        return object : CampusJsonPersistence {
+            override fun read(): JSONObject? = base.read()
+            override fun write(value: JSONObject) {
+                assertBackgroundWriteAllowed()
+                base.write(value)
+                markBackgroundStorageMutation()
+            }
+            override fun remove() {
+                assertBackgroundWriteAllowed()
+                base.remove()
+                markBackgroundStorageMutation()
+            }
+        }
+    }
+
+    private fun assertBackgroundWriteAllowed() {
+        if (isBackgroundWorker && activeForegroundCount.get() > 0) {
+            throw CancellationException("Foreground active; aborting background storage write")
+        }
+    }
+
+    private fun markBackgroundStorageMutation() {
+        if (isBackgroundWorker) {
+            storageMutationEpoch.incrementAndGet()
+        }
+    }
+
+    private fun readCookieSessionsLocked(): JSONObject =
         runCatching { secure.read(LOCAL_COOKIES_KEY) }.getOrNull() ?: JSONObject()
 
-    private fun writeCookieSessions(sessions: JSONObject) {
-        secure.write(LOCAL_COOKIES_KEY, sessions)
+    private fun readCookieSession(service: String): JSONObject? = synchronized(cookieSessionsLock) {
+        readCookieSessionsLocked().optJSONObject(service)?.let(::copy)
+    }
+
+    private fun updateCookieSession(service: String, sessionJson: JSONObject) = synchronized(cookieSessionsLock) {
+        assertBackgroundWriteAllowed()
+        val current = readCookieSessionsLocked()
+        current.put(service, copy(sessionJson))
+        secure.write(LOCAL_COOKIES_KEY, current)
+        markBackgroundStorageMutation()
+    }
+
+    private fun clearCookieSessionsLocked() = synchronized(cookieSessionsLock) {
+        secure.remove(LOCAL_COOKIES_KEY)
     }
 
     private fun session(): NativeSession = synchronized(lock) {
@@ -1651,20 +2717,51 @@ class NativeStore internal constructor(
 
     private fun toApiError(error: Throwable): NativeApiError = when (error) {
         is NativeApiError -> error
-        is LocalSchoolError -> NativeApiError(error.code, error.httpStatus, error.detail)
-        else -> NativeApiError("network", 0, formatLocalError(error))
+        is CampusRouteChangedException -> NativeApiError(
+            code = "route_changed",
+            status = 0,
+            detail = "网络刚刚切换，已安全中止旧连接，请稍后重试。",
+            failureKind = CampusFailureKind.UNKNOWN,
+            cause = error,
+        )
+        is LocalSchoolError -> NativeApiError(
+            code = error.code,
+            status = error.httpStatus,
+            detail = error.detail,
+            failureKind = error.failureKind,
+            cause = error,
+        )
+        else -> NativeApiError(
+            code = "network",
+            status = 0,
+            detail = formatLocalError(error),
+            failureKind = CampusNetworkTransport.inferFailureKind("", 0, error),
+            cause = error,
+        )
     }
 
-    private fun stateFromError(error: Throwable): String = when ((error as? LocalSchoolError)?.code ?: (error as? NativeApiError)?.code) {
-        "login_expired", "needs_login", "session_invalid", "med_expired",
-        "invalid_credentials", "bad_credentials", "login_rejected",
-        "captcha_required", "totp_required", "interaction_required", "cas_captcha" -> "need_login"
-        "source_unavailable", "request_timeout", "request_deadline",
-        "network_error", "network", "timeout", "med_unreachable" -> "maintenance"
-        else -> "failed"
+    private fun stateFromError(error: Throwable): String {
+        if (error is LocalSchoolError &&
+            error.failureKind != CampusFailureKind.UNKNOWN &&
+            error.failureKind != CampusFailureKind.NONE
+        ) {
+            return stateForFailureKind(error.failureKind, error.code)
+        }
+        return when ((error as? LocalSchoolError)?.code ?: (error as? NativeApiError)?.code) {
+            "login_expired", "needs_login", "session_invalid", "med_expired",
+            "invalid_credentials", "bad_credentials", "login_rejected",
+            "captcha_required", "totp_required", "interaction_required", "cas_captcha",
+            "circuit_open", "authentication_identity_mismatch" -> "need_login"
+            "source_unavailable", "request_timeout", "request_deadline",
+            "network_error", "network", "timeout", "med_unreachable",
+            "offline", "captive_portal", "fake_ip_proxy", "dns_error", "tls_error", "rate_limited" -> "maintenance"
+            else -> "failed"
+        }
     }
 
-    private fun codeFromError(error: Throwable): Int = when (stateFromError(error)) {
+    private fun codeFromError(error: Throwable): Int = codeFromState(stateFromError(error))
+
+    private fun codeFromState(state: String): Int = when (state) {
         "need_login" -> 3
         "maintenance" -> 2
         else -> 1
@@ -1693,13 +2790,694 @@ class NativeStore internal constructor(
     private fun emptySummary() = JSONObject().put("today_total", 0).put("today_done", 0).put("today_open", 0).put("overdue", 0).put("upcoming", JSONArray())
 
     companion object {
+        const val DIRECT_PROXY_RULE = "DOMAIN-SUFFIX,stu.edu.cn,DIRECT"
+        const val WEBVPN_URL = "https://webvpn.stu.edu.cn/"
+
         internal const val LOCAL_DATA_SCOPE = "local-v1:data"
         internal const val LOCAL_CALENDAR_KEY = "calendar-v1:local"
         internal const val LOCAL_SCHOOL_KEY = "local:school"
         internal const val LOCAL_COOKIES_KEY = "local:cookies"
         internal const val LOCAL_MED_SESSION_KEY = "local:med"
+        private const val ROUTE_RECOVERY_DEBOUNCE_MS = 2_000L
+        private const val KNOWN_PROBE_TTL_MS = 120_000L
         private val PLAN_MUTABLE_KEYS = listOf("date", "title", "note", "start", "end", "done", "priority", "sort")
+        private val activeForegroundCount = AtomicInteger(0)
+        private val backgroundSyncLock = Mutex()
+        private val backgroundCatchUpJob = AtomicReference<Job?>(null)
+        private val storageMutationEpoch = AtomicLong(0L)
+        private val cookieSessionsLock = Any()
+        private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        internal fun currentStorageMutationEpoch(): Long = storageMutationEpoch.get()
+        internal fun notifyExternalStorageMutation(): Long = storageMutationEpoch.incrementAndGet()
+
+        internal fun sameRouteProperties(a: CampusRouteSnapshot, b: CampusRouteSnapshot): Boolean =
+            a.transport == b.transport &&
+                a.networkHandle == b.networkHandle &&
+                a.captivePortal == b.captivePortal &&
+                a.blocked == b.blocked &&
+                a.hasHttpProxy == b.hasHttpProxy &&
+                a.privateDnsActive == b.privateDnsActive
+
+        internal data class RouteTransitionDecision(
+            val isRealRouteChange: Boolean,
+            val nextEnvironment: CampusEnvironment,
+            val shouldScheduleRecovery: Boolean,
+        )
+
+        internal fun resolveRouteTransition(
+            prevRevision: Long,
+            currentEnvironment: CampusEnvironment,
+            snap: CampusRouteSnapshot,
+            initial: Boolean,
+            forceRealChange: Boolean,
+            inForeground: Boolean,
+        ): RouteTransitionDecision {
+            val isRealChange = forceRealChange || (prevRevision >= 0L && !initial)
+            val nextEnv = when {
+                snap.transport == CampusTransport.OFFLINE || snap.blocked -> CampusEnvironment.OFFLINE
+                snap.captivePortal -> CampusEnvironment.CAMPUS_PRE_PORTAL
+                isRealChange -> CampusEnvironment.UNKNOWN
+                else -> currentEnvironment
+            }
+            return RouteTransitionDecision(
+                isRealRouteChange = isRealChange,
+                nextEnvironment = nextEnv,
+                shouldScheduleRecovery = isRealChange && inForeground && snap.isUsableForProbe,
+            )
+        }
+
+        /**
+         * Bounded, zero-notification opportunistic catch-up invoked by [CampusSyncJobService].
+         *
+         * Coordinates with any live foreground [NativeStore] via [activeForegroundCount],
+         * [backgroundSyncLock], [backgroundCatchUpJob], and [storageMutationEpoch] so foreground
+         * resume cancels in-flight background work and reloads any persisted mutations before writing.
+         */
+        suspend fun runBackgroundCatchUp(context: Context): Boolean = withContext(Dispatchers.IO) {
+            if (activeForegroundCount.get() > 0) return@withContext false
+            val currentJob = currentCoroutineContext()[Job]
+            backgroundSyncLock.withLock {
+                if (activeForegroundCount.get() > 0) return@withLock false
+                backgroundCatchUpJob.set(currentJob)
+                val app = context.applicationContext
+                val store = NativeStore(app, autoStartInitRefresh = false, isBackgroundWorker = true)
+                val observer = AndroidCampusRouteObserver(app)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val deferred = store.deferredSources()
+                    if (deferred.isEmpty()) {
+                        CampusSyncScheduler.cancel(app)
+                        return@withLock false
+                    }
+                    val eligible = CampusSyncScheduler.filterSourcesForBackgroundCatchUp(deferred, store.clockMs())
+                    if (eligible.isEmpty()) return@withLock false
+
+                    val route = observer.capture()
+                    if (!route.isUsableForProbe) return@withLock false
+                    LocalSchoolHttp.onRouteRevisionChanged(route.revision)
+
+                    val probeTargets = eligible.mapTo(linkedSetOf()) { src ->
+                        if (src == "med") CampusProbeReport.SOURCE_MED_JW else src
+                    }
+                    val report = try {
+                        store.networkProbe.probe(observer, force = false, targets = probeTargets)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: CampusRouteChangedException) {
+                        return@withLock false
+                    } catch (_: Exception) {
+                        return@withLock false
+                    }
+
+                    currentCoroutineContext().ensureActive()
+                    if (activeForegroundCount.get() > 0) return@withLock false
+
+                    if (report.environment in setOf(
+                            CampusEnvironment.OFFLINE,
+                            CampusEnvironment.CAMPUS_PRE_PORTAL,
+                            CampusEnvironment.PROXY_OR_VPN_INTERFERED,
+                            CampusEnvironment.LIMITED_OR_UNREACHABLE,
+                        )
+                    ) {
+                        return@withLock false
+                    }
+
+                    val reachableTargets = eligible.filterTo(linkedSetOf()) { src ->
+                        val reach = report.outcomeFor(src)?.reachability
+                        reach == null || reach == SourceReachability.REACHABLE || reach == SourceReachability.UNKNOWN
+                    }
+                    if (reachableTargets.isEmpty()) return@withLock false
+
+                    val effectiveRevision = report.route.revision
+                    LocalSchoolHttp.onRouteRevisionChanged(effectiveRevision)
+                    val owner = store.session()
+                    store.applyProbeReport(owner, report)
+                    synchronized(store.routeLock) {
+                        store.routeObserver = observer
+                        store.observedObserverRevision = effectiveRevision
+                    }
+                    val beforeDeferred = store.deferredSources()
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        if (activeForegroundCount.get() > 0) return@withLock false
+                        store.synchronizeLocalSources(
+                            owner = owner,
+                            force = false,
+                            quiet = true,
+                            expectedRouteRevision = effectiveRevision,
+                            onlySources = reachableTargets,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: CampusRouteChangedException) {
+                        return@withLock false
+                    } catch (_: Exception) {
+                        // Silent background catch-up swallows transient errors cleanly.
+                    } finally {
+                        synchronized(store.routeLock) {
+                            if (store.routeObserver === observer) store.routeObserver = null
+                        }
+                    }
+                    val afterDeferred = store.deferredSources()
+                    if (afterDeferred.isEmpty()) {
+                        CampusSyncScheduler.cancel(app)
+                    }
+                    afterDeferred.size < beforeDeferred.size
+                } finally {
+                    backgroundCatchUpJob.compareAndSet(currentJob, null)
+                    runCatching { observer.close() }
+                    store.close()
+                }
+            }
+        }
     }
+}
+
+/** Pure helper: merges a finished [CampusProbeReport] unless superseded by a newer route revision. */
+internal fun applyProbeReportToSnapshot(
+    current: CampusNetworkSnapshot,
+    report: CampusProbeReport,
+    lastObservedRouteRevision: Long,
+    newerProbeActive: Boolean,
+    deferredSources: Set<String>,
+    breakerOpenReasons: Map<String, String>,
+): CampusNetworkSnapshot {
+    if (report.route.revision < lastObservedRouteRevision) {
+        return current
+    }
+    return current.copy(
+        environment = report.environment,
+        route = report.route,
+        fakeIpSuspected = report.fakeIpSuspected,
+        campusIntranetReachable = report.campusIntranetReachable,
+        sources = report.sources,
+        checkedAtMs = report.checkedAtMs,
+        probing = newerProbeActive,
+        deferredSources = deferredSources,
+        breakerOpenReasons = breakerOpenReasons,
+    )
+}
+
+/** Pure helper: updates a `sources[]` entry while preserving `lastSuccessAt` (and `at`) across failures. */
+internal fun upsertSourceStatusEntry(
+    doc: JSONObject,
+    source: String,
+    state: String,
+    code: Int,
+    nowSec: Double = System.currentTimeMillis() / 1000.0,
+    failureKind: String = "",
+    reachability: String = "",
+) {
+    val existingRows = doc.optJSONArray("sources")?.let { arr ->
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+    } ?: emptyList()
+    val previous = existingRows.firstOrNull { it.optString("source") == source }
+    val prevSuccessAt = previous?.let { prev ->
+        val explicit = prev.optDouble("lastSuccessAt", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+        if (explicit != null) {
+            explicit
+        } else if (prev.optInt("code", -1) == 0 || prev.optString("state") == "ok") {
+            prev.optDouble("at", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+        } else {
+            null
+        }
+    }
+    val nextSuccessAt = if (code == 0) nowSec else prevSuccessAt
+    val resolvedFailureKind = if (code == 0) "" else failureKind
+    val resolvedReachability = when {
+        reachability.isNotBlank() -> reachability
+        code == 0 -> SourceReachability.REACHABLE.name
+        state == "need_login" -> SourceReachability.REACHABLE.name
+        resolvedFailureKind == CampusFailureKind.UNAVAILABLE.name -> SourceReachability.MAINTENANCE.name
+        resolvedFailureKind in setOf(
+            CampusFailureKind.OFFLINE.name,
+            CampusFailureKind.CAPTIVE_PORTAL.name,
+            CampusFailureKind.FAKE_IP_PROXY.name,
+            CampusFailureKind.DNS.name,
+            CampusFailureKind.TLS.name,
+            CampusFailureKind.CONNECTION.name,
+            CampusFailureKind.TIMEOUT.name,
+        ) -> SourceReachability.UNREACHABLE.name
+        else -> previous?.optString("reachability", "").orEmpty()
+    }
+    val updated = StatusSource(
+        source = source,
+        state = state,
+        code = code,
+        at = nextSuccessAt,
+        lastSuccessAt = nextSuccessAt,
+        lastCheckedAt = nowSec,
+        failureKind = resolvedFailureKind,
+        reachability = resolvedReachability,
+    ).toJson()
+
+    val kept = existingRows.filterNot { it.optString("source") == source }.toMutableList()
+    kept.add(updated)
+    doc.put("sources", JSONArray(kept))
+}
+
+/** Pure helper: determines whether [source] needs syncing based on `lastSuccessAt` and deferred queue. */
+internal fun sourceNeedsSyncByTimestamps(
+    doc: JSONObject,
+    source: String,
+    nowMs: Long,
+    deferredSources: Set<String> = emptySet(),
+    minSuccessAgeMs: Long = 60_000L,
+): Boolean {
+    if (source in deferredSources) return true
+    val entry = doc.optJSONArray("sources")?.let { arr ->
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+            .firstOrNull { it.optString("source") == source }
+    } ?: return true
+    val successSec = StatusSource.fromJson(entry).lastSuccessAt ?: return true
+    return nowMs - (successSec * 1000.0).toLong() > minSuccessAgeMs
+}
+
+/** Pure helper: determines whether automatic resume sync should touch bound local school sources. */
+internal fun shouldAutoSyncLocalSources(
+    doc: JSONObject,
+    nowMs: Long,
+    deferredSources: Set<String> = emptySet(),
+    staleThresholdMs: Long = 30 * 60_000L,
+): Boolean {
+    val boundArr = doc.optJSONArray("boundSources")
+    val bound = if (boundArr == null) {
+        emptyList()
+    } else {
+        (0 until boundArr.length())
+            .mapNotNull { boundArr.optString(it).takeIf { s -> s.isNotBlank() } }
+            .filter { it in CampusDeferredSyncStore.SYNCABLE_SOURCES }
+    }
+    if (bound.isEmpty()) return false
+    if (bound.any { it in deferredSources }) return true
+    val timetables = doc.optJSONObject("timetables")
+    if ("jw" in bound && (timetables?.optJSONObject("jw")?.optJSONArray("courses")?.length() ?: 0) == 0) {
+        return true
+    }
+    val bySource = (doc.optJSONArray("sources")?.let { arr ->
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+    } ?: emptyList()).associateBy { it.optString("source") }
+    return bound.any { src ->
+        val entry = bySource[src] ?: return@any true
+        val successSec = StatusSource.fromJson(entry).lastSuccessAt
+        successSec == null || nowMs - (successSec * 1000.0).toLong() > staleThresholdMs
+    }
+}
+
+/** Outcome of executing a single breaker-guarded local source sync (`jw` or `mystu`). */
+internal data class SourceSyncExecutionOutcome(
+    val synced: Boolean,
+    val deferred: Boolean,
+    val routeChanged: Boolean = false,
+    val recordedState: String? = null,
+    val recordedCode: Int = 0,
+    val failureKind: CampusFailureKind = CampusFailureKind.NONE,
+    val reachability: SourceReachability = SourceReachability.UNKNOWN,
+    val error: Exception? = null,
+)
+
+/**
+ * Pure coordination logic shared by `NativeStore.syncJwWithAutoRelogin` and
+ * `NativeStore.syncMyStuWithAutoRelogin`:
+ * - Short-circuits immediately on `OFFLINE` / `blocked` / `captivePortal` routes.
+ * - Short-circuits immediately when `probeSession` returns [SessionProbeStatus.MAINTENANCE]
+ *   (no double-hit into full sync and no auto-relogin).
+ * - Guards auto-relogin with [CampusAutoReloginBreaker].
+ * - Discards stale work cleanly when [CampusRouteChangedException] is thrown mid-flight without
+ *   overwriting local state or tripping the circuit breaker.
+ */
+internal suspend fun <T> executeBreakerGuardedSourceSync(
+    source: String,
+    host: String,
+    route: CampusRouteSnapshot,
+    routeGuard: (() -> Unit)?,
+    breaker: CampusAutoReloginBreaker,
+    fakeIpSuspected: Boolean,
+    knownProbeOutcome: SourceProbeOutcome?,
+    initialSession: JSONObject?,
+    savedCredentials: Pair<String, String>?,
+    probeSession: suspend (JSONObject, (() -> Unit)?) -> SessionProbeStatus,
+    login: suspend (String, String, (() -> Unit)?) -> JSONObject,
+    sync: suspend (JSONObject, (() -> Unit)?) -> Pair<JSONObject, T>,
+    persistSession: (JSONObject) -> Unit,
+    onSynced: (T) -> Unit,
+    isExpiredError: (LocalSchoolError) -> Boolean,
+    coreReachableOnRoute: Boolean = false,
+): SourceSyncExecutionOutcome {
+    try {
+        routeGuard?.invoke()
+    } catch (_: CampusRouteChangedException) {
+        return SourceSyncExecutionOutcome(synced = false, deferred = true, routeChanged = true)
+    }
+
+    if (route.transport == CampusTransport.OFFLINE || route.blocked) {
+        val detail = if (route.blocked) "当前系统网络受限，稍后自动重试。" else "当前设备未联网，已缓存的课表仍可离线查看。"
+        return SourceSyncExecutionOutcome(
+            synced = false,
+            deferred = true,
+            recordedState = "maintenance",
+            recordedCode = 2,
+            failureKind = CampusFailureKind.OFFLINE,
+            reachability = SourceReachability.UNREACHABLE,
+            error = LocalSchoolError("offline", detail, source, failureKind = CampusFailureKind.OFFLINE),
+        )
+    }
+    if (route.captivePortal) {
+        return SourceSyncExecutionOutcome(
+            synced = false,
+            deferred = true,
+            recordedState = "maintenance",
+            recordedCode = 2,
+            failureKind = CampusFailureKind.CAPTIVE_PORTAL,
+            reachability = SourceReachability.UNREACHABLE,
+            error = LocalSchoolError(
+                "captive_portal",
+                "当前校园 Wi-Fi 尚未完成上网认证，请先完成入网认证。",
+                source,
+                failureKind = CampusFailureKind.CAPTIVE_PORTAL,
+            ),
+        )
+    }
+
+    // Short-circuit immediately when an anonymous probe on the exact same route revision already
+    // observed this source in MAINTENANCE (e.g. JW `test.htmlx` closure), avoiding unnecessary
+    // session probes, auto-relogin attempts, or breaker trips.
+    if (knownProbeOutcome != null &&
+        knownProbeOutcome.routeRevision == route.revision &&
+        knownProbeOutcome.reachability == SourceReachability.MAINTENANCE
+    ) {
+        val kind = knownProbeOutcome.failureKind.takeIf { it != CampusFailureKind.NONE }
+            ?: CampusFailureKind.UNAVAILABLE
+        val detail = knownProbeOutcome.detail.takeIf { it.isNotBlank() }
+            ?: "学校系统暂时维护中，已缓存的数据仍可离线查看。"
+        return SourceSyncExecutionOutcome(
+            synced = false,
+            deferred = true,
+            recordedState = "maintenance",
+            recordedCode = 2,
+            failureKind = kind,
+            reachability = SourceReachability.MAINTENANCE,
+            error = LocalSchoolError(errorCodeForFailureKind(kind), detail, source, failureKind = kind),
+        )
+    }
+
+    suspend fun attemptRelogin(): Pair<JSONObject?, SourceSyncExecutionOutcome?> {
+        if (savedCredentials == null || savedCredentials.first.isBlank() || savedCredentials.second.isEmpty()) {
+            val label = if (source == "jw") "教务" else "MySTU"
+            return null to SourceSyncExecutionOutcome(
+                synced = false,
+                deferred = false,
+                recordedState = "need_login",
+                recordedCode = 3,
+                failureKind = CampusFailureKind.LOGIN_EXPIRED,
+                reachability = SourceReachability.REACHABLE,
+                error = NativeApiError("login_expired", 401, "${label}本机登录会话已过期，请重新连接。"),
+            )
+        }
+        val decision = breaker.canAttempt(
+            source = source,
+            route = route,
+            fakeIpSuspected = fakeIpSuspected,
+            coreReachableOnRoute = coreReachableOnRoute,
+        )
+        if (!decision.allowed) {
+            return null to blockedReloginOutcome(source, decision, breaker.stateOf(source))
+        }
+        breaker.recordAttempt(source, route.revision)
+        return try {
+            val freshSession = login(savedCredentials.first, savedCredentials.second, routeGuard)
+            currentCoroutineContext().ensureActive()
+            routeGuard?.invoke()
+            breaker.recordSuccess(source)
+            persistSession(freshSession)
+            freshSession to null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: CampusRouteChangedException) {
+            null to SourceSyncExecutionOutcome(synced = false, deferred = true, routeChanged = true)
+        } catch (err: Exception) {
+            val kind = resolveCampusFailureKind(err, host, fakeIpSuspected)
+            val errCode = (err as? LocalSchoolError)?.code ?: (err as? NativeApiError)?.code ?: ""
+            breaker.recordFailure(source, route.revision, kind, errCode)
+            val isNeedLogin = kind == CampusFailureKind.LOGIN_EXPIRED ||
+                CampusAutoReloginBreaker.shouldTripOpen(kind, errCode)
+            val st = if (isNeedLogin) "need_login" else stateForFailureKind(kind, errCode)
+            val deferred = !isNeedLogin &&
+                (kind.isTransportFailure || kind == CampusFailureKind.UNAVAILABLE || kind == CampusFailureKind.RATE_LIMITED)
+            null to SourceSyncExecutionOutcome(
+                synced = false,
+                deferred = deferred,
+                recordedState = st,
+                recordedCode = when (st) { "need_login" -> 3; "maintenance" -> 2; else -> 1 },
+                failureKind = kind,
+                reachability = reachabilityForFailure(kind, st),
+                error = err,
+            )
+        }
+    }
+
+    var activeSession = initialSession
+    var reloggedIn = false
+    val probeStatus = if (activeSession == null) {
+        SessionProbeStatus.EXPIRED
+    } else {
+        try {
+            probeSession(activeSession, routeGuard)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: CampusRouteChangedException) {
+            return SourceSyncExecutionOutcome(synced = false, deferred = true, routeChanged = true)
+        }
+    }
+
+    // Critical: when probeSession sees MAINTENANCE / transport unavailability, short-circuit
+    // immediately without falling through to full sync or attempting auto-relogin.
+    if (probeStatus == SessionProbeStatus.MAINTENANCE) {
+        val kind = when {
+            knownProbeOutcome != null &&
+                knownProbeOutcome.routeRevision == route.revision &&
+                knownProbeOutcome.reachability == SourceReachability.MAINTENANCE ->
+                knownProbeOutcome.failureKind.takeIf { it != CampusFailureKind.NONE } ?: CampusFailureKind.UNAVAILABLE
+            !coreReachableOnRoute && (fakeIpSuspected || CampusNetworkTransport.isFakeIpSuspected(host)) ->
+                CampusFailureKind.FAKE_IP_PROXY
+            knownProbeOutcome != null &&
+                knownProbeOutcome.routeRevision == route.revision &&
+                knownProbeOutcome.failureKind != CampusFailureKind.NONE ->
+                knownProbeOutcome.failureKind
+            else -> CampusFailureKind.UNAVAILABLE
+        }
+        val reach = if (kind == CampusFailureKind.UNAVAILABLE) {
+            SourceReachability.MAINTENANCE
+        } else {
+            SourceReachability.UNREACHABLE
+        }
+        val errCode = errorCodeForFailureKind(kind)
+        val detail = knownProbeOutcome?.detail?.takeIf { it.isNotBlank() }
+            ?: "学校系统暂时不可达，已缓存的数据仍可离线查看。"
+        return SourceSyncExecutionOutcome(
+            synced = false,
+            deferred = true,
+            recordedState = "maintenance",
+            recordedCode = 2,
+            failureKind = kind,
+            reachability = reach,
+            error = LocalSchoolError(errCode, detail, source, failureKind = kind),
+        )
+    }
+
+    if (probeStatus == SessionProbeStatus.EXPIRED) {
+        val (fresh, failure) = attemptRelogin()
+        if (failure != null) return failure
+        activeSession = fresh
+        reloggedIn = true
+    }
+
+    suspend fun runSyncOnce(sessionToUse: JSONObject): SourceSyncExecutionOutcome {
+        val (updatedSession, payload) = sync(sessionToUse, routeGuard)
+        currentCoroutineContext().ensureActive()
+        routeGuard?.invoke()
+        persistSession(updatedSession)
+        onSynced(payload)
+        breaker.recordSuccess(source)
+        return SourceSyncExecutionOutcome(
+            synced = true,
+            deferred = false,
+            recordedState = "ok",
+            recordedCode = 0,
+            failureKind = CampusFailureKind.NONE,
+            reachability = SourceReachability.REACHABLE,
+        )
+    }
+
+    val initialForSync = activeSession ?: return SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = false,
+        recordedState = "need_login",
+        recordedCode = 3,
+        failureKind = CampusFailureKind.LOGIN_EXPIRED,
+        reachability = SourceReachability.REACHABLE,
+    )
+
+    return try {
+        runSyncOnce(initialForSync)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: CampusRouteChangedException) {
+        SourceSyncExecutionOutcome(synced = false, deferred = true, routeChanged = true)
+    } catch (err: LocalSchoolError) {
+        if (!reloggedIn && isExpiredError(err)) {
+            val (fresh, failure) = attemptRelogin()
+            if (failure != null) return failure
+            val reloggedSession = fresh ?: return SourceSyncExecutionOutcome(
+                synced = false,
+                deferred = false,
+                recordedState = "need_login",
+                recordedCode = 3,
+                failureKind = CampusFailureKind.LOGIN_EXPIRED,
+                reachability = SourceReachability.REACHABLE,
+            )
+            try {
+                runSyncOnce(reloggedSession)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: CampusRouteChangedException) {
+                SourceSyncExecutionOutcome(synced = false, deferred = true, routeChanged = true)
+            } catch (retryErr: Exception) {
+                failureOutcomeFromException(source, host, fakeIpSuspected, retryErr)
+            }
+        } else {
+            failureOutcomeFromException(source, host, fakeIpSuspected, err)
+        }
+    } catch (err: Exception) {
+        failureOutcomeFromException(source, host, fakeIpSuspected, err)
+    }
+}
+
+private fun blockedReloginOutcome(
+    source: String,
+    decision: CampusAutoReloginBreaker.Decision,
+    circuitState: CampusAutoReloginBreaker.SourceCircuitState,
+): SourceSyncExecutionOutcome = when (decision.blockReason) {
+    CampusAutoReloginBreaker.BlockReason.CIRCUIT_OPEN -> {
+        val kind = runCatching { CampusFailureKind.valueOf(circuitState.lastFailureKind) }
+            .getOrDefault(CampusFailureKind.LOGIN_REJECTED)
+        SourceSyncExecutionOutcome(
+            synced = false,
+            deferred = false,
+            recordedState = "need_login",
+            recordedCode = 3,
+            failureKind = kind,
+            reachability = SourceReachability.REACHABLE,
+            error = LocalSchoolError("circuit_open", decision.detail, source, failureKind = kind),
+        )
+    }
+    CampusAutoReloginBreaker.BlockReason.OFFLINE,
+    CampusAutoReloginBreaker.BlockReason.ROUTE_BLOCKED,
+    -> SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = true,
+        recordedState = "maintenance",
+        recordedCode = 2,
+        failureKind = CampusFailureKind.OFFLINE,
+        reachability = SourceReachability.UNREACHABLE,
+        error = LocalSchoolError("offline", decision.detail, source, failureKind = CampusFailureKind.OFFLINE),
+    )
+    CampusAutoReloginBreaker.BlockReason.CAPTIVE_PORTAL -> SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = true,
+        recordedState = "maintenance",
+        recordedCode = 2,
+        failureKind = CampusFailureKind.CAPTIVE_PORTAL,
+        reachability = SourceReachability.UNREACHABLE,
+        error = LocalSchoolError("captive_portal", decision.detail, source, failureKind = CampusFailureKind.CAPTIVE_PORTAL),
+    )
+    CampusAutoReloginBreaker.BlockReason.FAKE_IP_SUSPECTED -> SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = true,
+        recordedState = "maintenance",
+        recordedCode = 2,
+        failureKind = CampusFailureKind.FAKE_IP_PROXY,
+        reachability = SourceReachability.UNREACHABLE,
+        error = LocalSchoolError("fake_ip_proxy", decision.detail, source, failureKind = CampusFailureKind.FAKE_IP_PROXY),
+    )
+    else -> SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = true,
+        recordedState = "maintenance",
+        recordedCode = 2,
+        failureKind = CampusFailureKind.UNAVAILABLE,
+        reachability = SourceReachability.UNKNOWN,
+        error = LocalSchoolError("source_unavailable", decision.detail, source, failureKind = CampusFailureKind.UNAVAILABLE),
+    )
+}
+
+private fun failureOutcomeFromException(
+    source: String,
+    host: String,
+    fakeIpSuspected: Boolean,
+    err: Exception,
+): SourceSyncExecutionOutcome {
+    val kind = resolveCampusFailureKind(err, host, fakeIpSuspected)
+    val code = (err as? LocalSchoolError)?.code ?: (err as? NativeApiError)?.code ?: ""
+    val st = stateForFailureKind(kind, code)
+    val deferred = st == "maintenance" ||
+        kind.isTransportFailure ||
+        kind == CampusFailureKind.UNAVAILABLE ||
+        kind == CampusFailureKind.RATE_LIMITED
+    return SourceSyncExecutionOutcome(
+        synced = false,
+        deferred = deferred,
+        recordedState = st,
+        recordedCode = when (st) { "need_login" -> 3; "maintenance" -> 2; else -> 1 },
+        failureKind = kind,
+        reachability = reachabilityForFailure(kind, st),
+        error = err,
+    )
+}
+
+private fun resolveCampusFailureKind(
+    error: Throwable,
+    host: String = "",
+    fakeIpSuspected: Boolean = false,
+): CampusFailureKind {
+    val raw = when (error) {
+        is LocalSchoolError -> error.failureKind
+        is NativeApiError -> CampusNetworkTransport.inferFailureKind(error.code, error.status, error.cause)
+        else -> CampusNetworkTransport.inferFailureKind("", 0, error)
+    }
+    val fakeIp = fakeIpSuspected || (host.isNotBlank() && CampusNetworkTransport.isFakeIpSuspected(host))
+    return if (fakeIp && raw.isTransportFailure) CampusFailureKind.FAKE_IP_PROXY else raw
+}
+
+private fun stateForFailureKind(kind: CampusFailureKind, code: String): String = when {
+    kind == CampusFailureKind.LOGIN_EXPIRED ||
+        kind == CampusFailureKind.LOGIN_REJECTED ||
+        kind == CampusFailureKind.INTERACTION_REQUIRED ||
+        code in setOf("circuit_open", "authentication_identity_mismatch", "identity_mismatch") -> "need_login"
+    kind.isTransportFailure ||
+        kind == CampusFailureKind.UNAVAILABLE ||
+        kind == CampusFailureKind.RATE_LIMITED -> "maintenance"
+    else -> "failed"
+}
+
+private fun reachabilityForFailure(kind: CampusFailureKind, state: String): SourceReachability = when {
+    state == "need_login" -> SourceReachability.REACHABLE
+    kind == CampusFailureKind.UNAVAILABLE -> SourceReachability.MAINTENANCE
+    kind.isTransportFailure -> SourceReachability.UNREACHABLE
+    else -> SourceReachability.UNKNOWN
+}
+
+private fun errorCodeForFailureKind(kind: CampusFailureKind): String = when (kind) {
+    CampusFailureKind.OFFLINE -> "offline"
+    CampusFailureKind.CAPTIVE_PORTAL -> "captive_portal"
+    CampusFailureKind.FAKE_IP_PROXY -> "fake_ip_proxy"
+    CampusFailureKind.DNS -> "dns_error"
+    CampusFailureKind.TLS -> "tls_error"
+    CampusFailureKind.TIMEOUT -> "request_timeout"
+    CampusFailureKind.CONNECTION -> "network_error"
+    CampusFailureKind.RATE_LIMITED -> "rate_limited"
+    else -> "source_unavailable"
 }
 
 /** Pure helper: selects the active timetable from multi-source local vault (`manual`, `med`, `jw`). */

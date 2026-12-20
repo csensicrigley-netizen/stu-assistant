@@ -5,6 +5,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.expandVertically
@@ -49,9 +51,9 @@ import com.stuassistant.app.glass.liquidGlassThemeProgress
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 /** Pure-local Me screen: local source management, appearance, privacy disclosure and local reset. */
 @Composable
@@ -62,22 +64,44 @@ fun NativeMeScreen(
     onConnect: () -> Unit,
     onSignOut: () -> Unit,
     onNavigate: (String) -> Unit = {},
+    initialPanel: String = "main",
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toggleFeedback = nHapticFeedback("toggle")
+    val validPanels = setOf("main", "sources", "appearance", "about")
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
-    var panel by rememberSaveable { mutableStateOf("main") }
+    var panel by rememberSaveable {
+        mutableStateOf(initialPanel.takeIf { it in validPanels } ?: "main")
+    }
+    LaunchedEffect(initialPanel) {
+        panel = initialPanel.takeIf { it in validPanels } ?: "main"
+    }
+    fun returnToMainPanel() {
+        panel = "main"
+        if (initialPanel != "main") {
+            onNavigate("me")
+        }
+    }
+    val foregroundActive = campusForeground()
+    var sourcesNowMs by remember { mutableLongStateOf(AcademicClock.nowMillis()) }
+    LaunchedEffect(panel, foregroundActive) {
+        if (panel != "sources" || !foregroundActive) return@LaunchedEffect
+        while (true) {
+            sourcesNowMs = AcademicClock.nowMillis()
+            delay(60_000)
+        }
+    }
     var exportingToday by remember { mutableStateOf(false) }
     var exportTodayError by remember { mutableStateOf<String?>(null) }
     var todayFallbackTicket by remember { mutableStateOf<NativeTodayExportTicket?>(null) }
     var privacyExpanded by rememberSaveable { mutableStateOf(false) }
-    val reduced = LocalLiquidGlassReducedMotion.current
     val updateState by store.updater.state.collectAsState()
     val appVersion = remember(store.updater) { store.updater.currentVersion().first }
     val hasUpdate = updateState.release != null &&
@@ -87,6 +111,7 @@ fun NativeMeScreen(
     val bound = remember(s.boundSources, s.user) {
         s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
     }
+    val statusSources = remember(s.sources) { s.statusSources }
     val sourceNames = mapOf(
         "public" to "官网通知",
         "jw" to "本部教务",
@@ -94,20 +119,18 @@ fun NativeMeScreen(
         "med" to "医学院教务",
         "manual" to "手动课表",
     )
+    val sourceOriginLabels = mapOf(
+        "public" to "公开",
+        "jw" to "本机直连",
+        "mystu" to "本机直连",
+        "med" to "本机直连",
+        "manual" to "本机",
+    )
     val shortSourceNames = mapOf(
         "jw" to "教务",
         "mystu" to "MySTU",
         "med" to "医学院",
         "manual" to "手动课表",
-    )
-    val sourceStates = mapOf(
-        "ok" to "正常",
-        "maintenance" to "暂不可达",
-        "need_login" to "登录已过期",
-        "failed" to "读取失败",
-        "running" to "正在同步",
-        "never" to "未同步",
-        "unknown" to "未同步",
     )
     val hasTimetable = !s.preview && !s.sample && (s.timetable?.optJSONArray("courses")?.length() ?: 0) > 0
     val connected = !s.preview && (bound.any { it in setOf("jw", "mystu", "med", "manual") } || hasTimetable)
@@ -133,8 +156,10 @@ fun NativeMeScreen(
         }
     }
 
+    CampusAutoProbeEffect(store, s, enabled = panel == "sources")
+
     BackHandler(enabled = panel != "main") {
-        panel = "main"
+        returnToMainPanel()
     }
 
     val pageTitle = when (panel) {
@@ -151,7 +176,7 @@ fun NativeMeScreen(
             {
                 NButton(
                     label = "返回",
-                    onClick = { panel = "main" },
+                    onClick = { returnToMainPanel() },
                     haptic = NativeButtonHaptic.Navigation,
                 )
             }
@@ -203,7 +228,7 @@ fun NativeMeScreen(
                 },
                 onExitPreview = {
                     action {
-                        store.exitPreview()
+                        withContext(Dispatchers.IO) { store.exitPreview() }
                         onSignOut()
                     }
                 },
@@ -348,6 +373,15 @@ fun NativeMeScreen(
                         }
                     }
 
+                    CampusNetworkDiagCard(
+                        snapshot = s.campusNetwork,
+                        sources = statusSources,
+                        onRecheck = { store.checkCampusConnection(force = true) },
+                        onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                        onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                        nowMs = sourcesNowMs,
+                    )
+
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Row(
                             Modifier.fillMaxWidth(),
@@ -372,7 +406,7 @@ fun NativeMeScreen(
                                 haptic = NativeButtonHaptic.Submit,
                             )
                         }
-                        s.syncedAt?.let { NText("${AcademicClock.ago(it)}更新", 13, muted = true, tabularNums = true) }
+                        s.syncedAt?.let { NText("${AcademicClock.ago(it, sourcesNowMs)}更新", 13, muted = true, tabularNums = true) }
                         message?.let { NText(it, 13, muted = true) }
                         NError(actionError ?: s.error)
                         NCard {
@@ -380,44 +414,110 @@ fun NativeMeScreen(
                                 add("public")
                                 listOf("jw", "mystu", "med", "manual").forEach { if (it in bound) add(it) }
                             }
-                            val bySource = s.sources.associateBy { it.optString("source") }
+                            val bySource = remember(statusSources) { statusSources.associateBy { it.source } }
                             val rows = watched.map { key ->
-                                bySource[key] ?: JSONObject().put("source", key).put("state", if (key == "manual") "ok" else "never")
+                                bySource[key] ?: StatusSource(
+                                    source = key,
+                                    state = if (key == "manual") "ok" else "never",
+                                )
                             }
-                            rows.forEachIndexed { index, source ->
+                            rows.forEachIndexed { index, statusSource ->
                                 if (index > 0) NDivider()
-                                val stateCode = source.optString("state")
-                                val status = sourceStates[stateCode] ?: stateCode
-                                val at = source.optDouble("at", Double.NaN)
-                                Row(
-                                    Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                val stateCode = statusSource.state
+                                val shortStatus = campusSourceShortStatus(statusSource, s.campusNetwork)
+                                val detailLine = campusSourceStatusDetail(statusSource, s.campusNetwork, sourcesNowMs)
+                                var lastDetailLine by remember(statusSource.source) { mutableStateOf<String?>(null) }
+                                if (!detailLine.isNullOrBlank()) lastDetailLine = detailLine
+                                val lastSuccessMs = statusSource.lastSuccessAt
+                                    ?.takeIf { it.isFinite() && it > 0.0 }
+                                    ?.let { (it * 1000.0).toLong() }
+                                val trailingText = if (stateCode == "ok" && lastSuccessMs != null) {
+                                    "$shortStatus · ${AcademicClock.ago(lastSuccessMs, sourcesNowMs)}"
+                                } else {
+                                    shortStatus
+                                }
+                                val targetDotColor = when (stateCode) {
+                                    "ok" -> tones.leaf
+                                    "running" -> c.brand
+                                    "need_login" -> c.danger
+                                    "maintenance", "failed" -> tones.amber
+                                    else -> c.muted
+                                }
+                                val dotColor by animateColorAsState(
+                                    targetValue = targetDotColor,
+                                    animationSpec = if (reduced) snap() else NativeMotion.select(),
+                                    label = "source-dot-${statusSource.source}",
+                                )
+                                val dotAlpha = rememberSubtlePulseAlpha(
+                                    active = stateCode == "running",
+                                    reduced = reduced,
+                                    label = "source-running-${statusSource.source}",
+                                )
+                                val targetStatusColor = when (stateCode) {
+                                    "running" -> c.brand
+                                    "need_login" -> c.danger
+                                    "maintenance", "failed" -> tones.amber
+                                    else -> c.muted
+                                }
+                                val statusColor by animateColorAsState(
+                                    targetValue = targetStatusColor,
+                                    animationSpec = if (reduced) snap() else NativeMotion.select(),
+                                    label = "source-status-${statusSource.source}",
+                                )
+                                val originLabel = sourceOriginLabels[statusSource.source]
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.expand())
+                                        .padding(vertical = 4.dp),
                                 ) {
-                                    val dotColor = when (stateCode) {
-                                        "ok" -> tones.leaf
-                                        "need_login", "failed" -> c.danger
-                                        else -> c.muted
-                                    }
-                                    Box(Modifier.size(8.dp).background(dotColor, CircleShape))
-                                    Box(Modifier.weight(1f)) {
+                                    Row(
+                                        Modifier.fillMaxWidth().heightIn(min = 38.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(8.dp)
+                                                .graphicsLayer { alpha = dotAlpha }
+                                                .background(dotColor, CircleShape),
+                                        )
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                            NText(
+                                                sourceNames[statusSource.source] ?: statusSource.source,
+                                                15,
+                                                bold = true,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                            if (originLabel != null) {
+                                                NText(originLabel, 11, muted = true, maxLines = 1, softWrap = false)
+                                            }
+                                        }
                                         NText(
-                                            sourceNames[source.optString("source")] ?: source.optString("source"),
-                                            15,
-                                            bold = true,
+                                            text = trailingText,
+                                            size = 13,
+                                            color = statusColor,
                                             maxLines = 1,
                                             softWrap = false,
+                                            tabularNums = true,
                                         )
                                     }
-                                    NText(
-                                        text = status + if (at.isFinite() && at > 0) " · ${AcademicClock.ago((at * 1000).toLong())}" else "",
-                                        size = 13,
-                                        muted = stateCode == "ok" || stateCode == "never" || stateCode == "unknown",
-                                        color = if (stateCode in setOf("need_login", "failed")) c.danger else null,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        tabularNums = true,
-                                    )
+                                    AnimatedVisibility(
+                                        visible = !detailLine.isNullOrBlank(),
+                                        enter = campusExpandEnter(reduced),
+                                        exit = campusCollapseExit(reduced),
+                                    ) {
+                                        val shownDetail = detailLine ?: lastDetailLine.orEmpty()
+                                        if (shownDetail.isNotEmpty()) {
+                                            NText(
+                                                text = shownDetail,
+                                                size = 12,
+                                                muted = true,
+                                                modifier = Modifier.padding(start = 18.dp, top = 4.dp),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -583,6 +683,12 @@ fun NativeMeScreen(
                                 title = "直连学校官方域名",
                                 subtitle = "个人课表与学业数据均由本机直连学校域名：https://sso.stu.edu.cn、http://jw.stu.edu.cn、https://my.stu.edu.cn、https://sso.med.stu.edu.cn、https://jwgl.med.stu.edu.cn。因本部教务 CAS 回调固定使用 HTTP，仅对 jw.stu.edu.cn 单域放行明文（不含子域），Cookie 按域隔离，密码仅经 HTTPS 提交。",
                                 leadingIcon = "campus",
+                            )
+                            NDivider()
+                            NRow(
+                                title = "匿名连通性检测与轻量补拉",
+                                subtitle = "为区分校内直连、校外网络、校园网待认证或代理干扰，本机会向学校公开入口（含 https://repair.stu.edu.cn 与 https://dorm.stu.edu.cn）发起无凭据匿名 HTTPS 检测，不携带任何账号、密码或 Cookie。有源暂未同步时，仅注册系统轻量 JobScheduler 在网络恢复后静默补拉，无常驻前台服务。",
+                                leadingIcon = "refresh",
                             )
                             NDivider()
                             NRow(

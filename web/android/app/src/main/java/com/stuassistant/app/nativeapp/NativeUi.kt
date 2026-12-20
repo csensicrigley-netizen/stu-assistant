@@ -274,15 +274,25 @@ fun NPage(
     title: String,
     eyebrow: String = "",
     actions: (@Composable RowScope.() -> Unit)? = null,
+    contentKey: Any? = null,
+    contentForward: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    NPageScaffold(
-        title = title,
-        eyebrow = eyebrow,
-        actions = actions,
-        scrollResetKey = null,
-        content = content,
-    )
+    if (contentKey == null) {
+        NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = null) {
+            content()
+        }
+    } else {
+        NPage(
+            title = title,
+            eyebrow = eyebrow,
+            actions = actions,
+            contentKey = contentKey,
+            contentForward = contentForward,
+        ) { _ ->
+            content()
+        }
+    }
 }
 
 @Composable
@@ -296,40 +306,37 @@ fun <T : Any> NPage(
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
     val forward by rememberUpdatedState(contentForward)
-    NPageScaffold(
-        title = title,
-        eyebrow = eyebrow,
-        actions = actions,
-        scrollResetKey = contentKey,
-    ) {
+    NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = contentKey) {
         AnimatedContent(
             targetState = contentKey,
             transitionSpec = {
                 if (reduced) {
-                    EnterTransition.None togetherWith ExitTransition.None
+                    (EnterTransition.None togetherWith ExitTransition.None).using(null)
                 } else {
                     val dir = if (forward) 1 else -1
                     (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
                         NativeMotion.fadeIn(190)).togetherWith(
                         slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
-                            NativeMotion.fadeOut(130)
+                            NativeMotion.fadeOut(130),
                     ).using(SizeTransform(clip = false))
                 }
             },
             label = "npage-subcontent",
         ) { state ->
-            Column(
-                Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
-            ) {
-                content(state)
+            key(state) {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    content(state)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun NPageScaffold(
+private fun NPageShell(
     title: String,
     eyebrow: String,
     actions: (@Composable RowScope.() -> Unit)?,

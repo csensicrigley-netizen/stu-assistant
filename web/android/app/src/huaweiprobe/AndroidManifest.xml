@@ -2,6 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" tools:node="remove" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
     <uses-permission android:name="android.permission.VIBRATE" tools:node="remove" />
@@ -10,6 +11,7 @@
         <activity-alias android:name=".LauncherSystem" tools:node="remove" />
         <activity-alias android:name=".LauncherLight" tools:node="remove" />
         <activity-alias android:name=".LauncherDark" tools:node="remove" />
+        <service android:name=".nativeapp.CampusSyncJobService" tools:node="remove" />
         <activity
             android:name=".liveprobe.LiveProbeActivity"
             android:label="@string/live_probe_title"

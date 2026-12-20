@@ -2,7 +2,9 @@ package com.stuassistant.app.nativeapp
 
 import android.view.View
 import android.view.ViewTreeObserver
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -47,6 +49,7 @@ import com.kyant.shapes.Capsule
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.glass.liquidGlassThemeProgress
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
+import com.stuassistant.app.nativeapp.local.CampusEnvironment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -66,9 +69,11 @@ fun NativeCampusScreen(
     var section by rememberSaveable {
         mutableStateOf(initialSection.takeIf { it in sectionOrder } ?: "home")
     }
+    var showAllServices by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(initialSection) {
         section = initialSection.takeIf { it in sectionOrder } ?: "home"
     }
+    CampusAutoProbeEffect(store, s, enabled = section == "life" || (section == "home" && showAllServices))
     val active = campusForeground()
     val now = campusNow(active)
     val currentIdx = sectionOrder.indexOf(section).coerceAtLeast(0)
@@ -171,6 +176,8 @@ fun NativeCampusScreen(
                         "home" -> CampusHome(
                             s = s,
                             now = now,
+                            showAllServices = showAllServices,
+                            onToggleAllServices = { showAllServices = !showAllServices },
                             onSelectSection = ::selectSection,
                         )
                         "life" -> CampusLife(store, s, now, active)
@@ -187,12 +194,14 @@ fun NativeCampusScreen(
 private fun CampusHome(
     s: NativeState,
     now: AcademicMoment,
+    showAllServices: Boolean,
+    onToggleAllServices: () -> Unit,
     onSelectSection: (String) -> Unit,
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
     val context = LocalContext.current
-    var showAllServices by rememberSaveable { mutableStateOf(false) }
 
     val quickServices = listOf(
         Triple("图书馆", "book") { onSelectSection("life") },
@@ -210,47 +219,55 @@ private fun CampusHome(
             NText("常用服务", 19, bold = true)
             NButton(
                 label = if (showAllServices) "收起" else "全部服务",
-                onClick = { showAllServices = !showAllServices },
+                onClick = onToggleAllServices,
                 haptic = NativeButtonHaptic.Navigation,
             )
         }
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            quickServices.forEach { (label, icon, action) ->
-                val tileInteraction = remember { MutableInteractionSource() }
-                val tilePressed by tileInteraction.collectIsPressedAsState()
-                val tileScale = rememberPressScale(tilePressed, NativeMotion.PressCell)
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .nativeScale(tileScale)
-                        .clip(RoundedCornerShape(16.dp))
-                        .clickable(
-                            interactionSource = tileInteraction,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = action,
-                        )
-                        .padding(vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                quickServices.forEach { (label, icon, action) ->
+                    val tileInteraction = remember { MutableInteractionSource() }
+                    val tilePressed by tileInteraction.collectIsPressedAsState()
+                    val tileScale = rememberPressScale(tilePressed, NativeMotion.PressCell, enabled = !reduced)
+                    Column(
                         Modifier
-                            .size(56.dp)
-                            .nativeGlassCard(18, elevated = false),
-                        contentAlignment = Alignment.Center,
+                            .weight(1f)
+                            .nativeScale(tileScale)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(
+                                interactionSource = tileInteraction,
+                                indication = null,
+                                role = Role.Button,
+                                onClick = action,
+                            )
+                            .padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        NativeIcon(icon, c.brand, size = 24.dp, strokeWidth = 1.95f)
+                        Box(
+                            Modifier
+                                .size(56.dp)
+                                .nativeGlassCard(18, elevated = false),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            NativeIcon(icon, c.brand, size = 24.dp, strokeWidth = 1.95f)
+                        }
+                        NText(label, 13, bold = true, maxLines = 1, softWrap = false)
                     }
-                    NText(label, 13, bold = true, maxLines = 1, softWrap = false)
                 }
             }
-        }
-        if (showAllServices) {
-            CampusEntrances()
+            AnimatedVisibility(
+                visible = showAllServices,
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 14.dp)) {
+                    CampusEntrances(s.campusNetwork)
+                }
+            }
         }
     }
 
@@ -388,7 +405,7 @@ private fun CampusHome(
 
 /** Native equivalent of the visible-page polling guard; no background network timer. */
 @Composable
-private fun campusForeground(): Boolean {
+internal fun campusForeground(): Boolean {
     val view = LocalView.current
     var foreground by remember(view) { mutableStateOf(view.isShown && view.hasWindowFocus()) }
     DisposableEffect(view) {
@@ -426,32 +443,34 @@ private fun CampusModePill(
     onError: (String?) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing, reduced, "campus-mode-sync")
     val busy = s.loading || s.syncing
-    val label = when {
-        s.syncing -> "同步中"
-        s.loading -> "读取中"
-        s.sample -> "示例数据 ›"
-        s.mode == "cached" -> s.syncedAt?.let { "离线 · " + AcademicClock.ago(it) } ?: "未连接"
-        else -> s.syncedAt?.let { AcademicClock.ago(it) + "更新" } ?: "已更新"
-    }
-    NButton(
-        label = label,
-        onClick = {
-            if (s.sample) onConnect()
-            else scope.launch {
-                onError(null)
-                try {
-                    store.refresh("sync")
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (err: Exception) {
-                    onError(formatLocalError(err))
+    val label = academicCalmModeLabel(s)
+    Box(
+        Modifier
+            .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.select())
+            .graphicsLayer { alpha = pulseAlpha },
+    ) {
+        NButton(
+            label = label,
+            onClick = {
+                if (s.sample) onConnect()
+                else scope.launch {
+                    onError(null)
+                    try {
+                        store.refresh("sync")
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (err: Exception) {
+                        onError(formatLocalError(err))
+                    }
                 }
-            }
-        },
-        enabled = !busy,
-        haptic = if (s.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
-    )
+            },
+            enabled = !busy,
+            haptic = if (s.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
+        )
+    }
 }
 
 @Composable
@@ -459,9 +478,16 @@ private fun CampusSection(
     title: String,
     note: String = "",
     icon: String? = null,
+    noteColor: Color? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val c = LocalNativeColors.current
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val animatedNoteColor by animateColorAsState(
+        targetValue = noteColor ?: c.muted,
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "campus-section-note-color",
+    )
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -475,7 +501,7 @@ private fun CampusSection(
                 NText(title, 19, bold = true, maxLines = 1, softWrap = false)
             }
             if (note.isNotEmpty()) {
-                NTag(note, color = c.muted)
+                NTag(note, color = animatedNoteColor)
             }
         }
         content()
@@ -793,41 +819,96 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
             delay(120_000)
         }
     }
-    val places = linkedMapOf<String, CampusPlace>()
-    charging.forEach { charge ->
-        val group = places.getOrPut(charge.device.location) { CampusPlace(charge.device.location) }
-        if (charge.unavailable != null) {
-            group.missing++
-            group.live = false
-        } else {
-            group.free += charge.free
-            group.total += charge.total
-            group.live = group.live && charge.live
-            charge.at?.let { if (group.at == null || it < group.at!!) group.at = it }
+    val (places, sortedPlaces, liveCount, allLive, hasSamples) = remember(charging) {
+        val grouped = linkedMapOf<String, CampusPlace>()
+        charging.forEach { charge ->
+            val group = grouped.getOrPut(charge.device.location) { CampusPlace(charge.device.location) }
+            if (charge.unavailable != null) {
+                group.missing++
+                group.live = false
+            } else {
+                group.free += charge.free
+                group.total += charge.total
+                group.live = group.live && charge.live
+                charge.at?.let { if (group.at == null || it < group.at!!) group.at = it }
+            }
         }
+        val sorted = grouped.values.sortedByDescending { it.free }
+        val live = charging.count { it.live }
+        val all = charging.isNotEmpty() && live == charging.size
+        val samples = charging.any { !it.live && it.unavailable == null }
+        CampusChargingSummary(grouped, sorted, live, all, samples)
     }
-    val sortedPlaces = places.values.sortedByDescending { it.free }
-    val liveCount = charging.count { it.live }
-    val allLive = charging.isNotEmpty() && liveCount == charging.size
-    val hasSamples = charging.any { !it.live && it.unavailable == null }
     val context = LocalContext.current
 
-    CampusSection("宿舍水电", "需校园网", icon = "bolt") {
-        NCard {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                NIconBadge("bolt")
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    NText("查电费、看读数、自助缴费", 16, bold = true)
-                    NText("校园网直连，校外先登录 WebVPN", 12, muted = true, maxLines = 1, softWrap = false)
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val (utilitySectionNote, utilitySectionNoteColor) = when {
+        s.campusNetwork.isCampusDirect -> "校内" to tones.leaf
+        s.campusNetwork.isOffCampusDirect -> "校外" to tones.amber
+        s.campusNetwork.isCaptivePortal -> "待认证" to tones.amber
+        s.campusNetwork.isProxyInterfered -> "代理干扰" to tones.amber
+        s.campusNetwork.isOffline -> "离线" to c.muted
+        s.campusNetwork.environment == CampusEnvironment.LIMITED_OR_UNREACHABLE -> "暂未连通" to tones.amber
+        else -> "校内网" to c.muted
+    }
+    val preferWebVpn = s.campusNetwork.isOffCampusDirect ||
+        s.campusNetwork.isProxyInterfered ||
+        s.campusNetwork.environment == CampusEnvironment.LIMITED_OR_UNREACHABLE
+    val showWebVpnRow = !s.campusNetwork.isCampusDirect &&
+        !s.campusNetwork.isOffline &&
+        !s.campusNetwork.isCaptivePortal
+    val primaryDirectQuery = !preferWebVpn && !s.campusNetwork.isOffline && !s.campusNetwork.isCaptivePortal
+    CampusSection("宿舍水电", utilitySectionNote, icon = "bolt", noteColor = utilitySectionNoteColor) {
+        NCard(
+            modifier = Modifier.animateContentSize(
+                animationSpec = if (reduced) snap() else NativeMotion.expand(),
+            ),
+        ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NIconBadge("bolt", sizeDp = 38, iconDp = 19)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    NText("水电查询与缴费", 16, bold = true, maxLines = 1, softWrap = false)
+                    CampusIntranetHintLabel(s.campusNetwork)
                 }
             }
-            NText("学校的水电系统只在校园网内开放。在宿舍或教学区连上校园 Wi-Fi 可直接打开；在校外，先登录 WebVPN，再从 WebVPN 门户进入。", 14, muted = true)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, primary = true, haptic = NativeButtonHaptic.Navigation)
-                NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
-                NButton("WebVPN", { nativeOpenLink(context, campusWebVpn) }, haptic = NativeButtonHaptic.Navigation)
+            // Keep Row 1 fixed so thumbs are never tap-jacked when a background probe settles;
+            // animate WebVPN cleanly in Row 2 with emphasis transitioning smoothly.
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    NButton(
+                        label = "水电查询",
+                        onClick = { nativeOpenLink(context, "http://power.stu.edu.cn/") },
+                        primary = primaryDirectQuery,
+                        modifier = Modifier.weight(1f),
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                    NButton(
+                        label = "缴费平台",
+                        onClick = { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") },
+                        modifier = Modifier.weight(1f),
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showWebVpnRow,
+                    enter = campusExpandEnter(reduced),
+                    exit = campusCollapseExit(reduced),
+                ) {
+                    Box(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                        NButton(
+                            label = if (preferWebVpn) "经 WebVPN 访问" else "WebVPN 入口",
+                            onClick = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                            primary = preferWebVpn,
+                            modifier = Modifier.fillMaxWidth(),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
+                }
             }
-            NText("两个页面都是学校的 HTTP 地址，登录时注意确认地址栏。助手只帮你打开入口，不读取账单，也不会代你付款。", 12, muted = true)
         }
     }
 
@@ -1026,7 +1107,7 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
         }
     }
 
-    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s, now, active, tones.leaf) }
+    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf) }
 
     CampusSection("到桑浦山校区", icon = "pin") {
         NCard {
@@ -1069,7 +1150,7 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
         CampusFootnote("线路来自学校 2023 年来访交通指引（仅供参考）。助手不提供实时到站：唯一找到的实时数据源不允许第三方转用。")
     }
 
-    CampusSection("常用入口", icon = "grid") { CampusEntrances() }
+    CampusSection("常用入口", icon = "grid") { CampusEntrances(s.campusNetwork) }
 }
 
 @Composable
@@ -1148,10 +1229,18 @@ private fun CampusSkeletonGrid(count: Int, columns: Int, height: Int) {
     }
 }
 
+private data class CampusChargingSummary(
+    val places: Map<String, CampusPlace>,
+    val sortedPlaces: List<CampusPlace>,
+    val liveCount: Int,
+    val allLive: Boolean,
+    val hasSamples: Boolean,
+)
+
 @Composable
 private fun CampusBusBoard(
     store: NativeStore,
-    s: NativeState,
+    server: String,
     now: AcademicMoment,
     active: Boolean,
     leafColor: Color,
@@ -1159,7 +1248,7 @@ private fun CampusBusBoard(
     val c = LocalNativeColors.current
     var data by remember { mutableStateOf<JSONObject?>(null) }
     var error by remember { mutableStateOf(false) }
-    LaunchedEffect(store, s.server, active) {
+    LaunchedEffect(store, server, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
@@ -1304,26 +1393,86 @@ private fun campusNumber(value: Double): String = if (value % 1 == 0.0) value.to
 private data class CampusEntrance(val name: String, val hint: String, val url: String, val group: String, val insecure: Boolean = false, val campusOnly: Boolean = false)
 
 @Composable
-private fun CampusEntrances() {
+@OptIn(ExperimentalLayoutApi::class)
+private fun CampusEntrances(network: CampusNetworkSnapshot) {
     val context = LocalContext.current
     val c = LocalNativeColors.current
+    val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val groupedEntrances = remember {
+        listOf("学习", "缴费", "办事", "生活").map { group ->
+            group to campusEntrances.filter { it.group == group }
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        listOf("学习", "缴费", "办事", "生活").forEach { group ->
-            NText(group, 13, bold = true, muted = true, maxLines = 1, softWrap = false)
-            campusEntrances.filter { it.group == group }.chunked(2).forEach { pair ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        groupedEntrances.forEach { (group, groupEntries) ->
+            val hasCampusOnly = groupEntries.any { it.campusOnly }
+            val showWebVpnHandoff = hasCampusOnly && (
+                network.isOffCampusDirect ||
+                    network.isProxyInterfered ||
+                    network.environment == CampusEnvironment.LIMITED_OR_UNREACHABLE
+                )
+            val displayedEntries = if (showWebVpnHandoff) {
+                groupEntries.filterNot { it.url == NativeStore.WEBVPN_URL }
+            } else {
+                groupEntries
+            }
+            Column(Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    NText(group, 13, bold = true, muted = true, maxLines = 1, softWrap = false)
+                    if (hasCampusOnly) {
+                        CampusIntranetHintLabel(network)
+                    }
+                }
+                AnimatedVisibility(
+                    visible = showWebVpnHandoff,
+                    enter = campusExpandEnter(reduced),
+                    exit = campusCollapseExit(reduced),
+                ) {
+                    val handoffShape = RoundedRectangle(16.dp)
+                    Box(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .nativeCardAction(
+                                    onClick = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                                    haptic = NativeButtonHaptic.Navigation,
+                                    shape = handoffShape,
+                                )
+                                .nativeGlassCard(16, tint = tones.soft, elevated = false)
+                                .border(0.75.dp, c.brand.copy(alpha = 0.22f), handoffShape)
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            NIconBadge("campus", tint = c.brand, sizeDp = 32, iconDp = 16)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                NText("打开学校 WebVPN", 14, bold = true, maxLines = 1, softWrap = false)
+                                NText("校外访问宿舍水电与 hpao 缴费平台请先登录 WebVPN", 12, muted = true, maxLines = 2)
+                            }
+                            NativeIcon("external", c.brand, size = 15.dp)
+                        }
+                    }
+                }
+            }
+            displayedEntries.chunked(2).forEach { pair ->
+                Row(
+                    Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     pair.forEach { entry ->
                         val shape = RoundedRectangle(18.dp)
                         Column(
                             Modifier
                                 .weight(1f)
+                                .fillMaxHeight()
                                 .heightIn(min = 84.dp)
-                                .nativeGlassCard(18)
                                 .nativeCardAction(
                                     onClick = { nativeOpenLink(context, entry.url) },
                                     haptic = NativeButtonHaptic.Navigation,
                                     shape = shape,
                                 )
+                                .nativeGlassCard(18)
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
@@ -1339,8 +1488,28 @@ private fun CampusEntrances() {
                             }
                             NText(entry.hint, 12, muted = true, maxLines = 2)
                             if (entry.campusOnly || entry.insecure) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                    if (entry.campusOnly) NTag("校内", c.muted)
+                                Spacer(Modifier.weight(1f))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    if (entry.campusOnly) {
+                                        val (tagText, targetTagTone) = when {
+                                            network.isCampusDirect -> "校内可用" to tones.leaf
+                                            network.isOffCampusDirect ||
+                                                network.isProxyInterfered ||
+                                                network.environment == CampusEnvironment.LIMITED_OR_UNREACHABLE ->
+                                                "需 WebVPN" to tones.amber
+                                            network.isCaptivePortal -> "待认证" to tones.amber
+                                            else -> "校内" to c.muted
+                                        }
+                                        val animatedTagTone by animateColorAsState(
+                                            targetValue = targetTagTone,
+                                            animationSpec = if (reduced) snap() else NativeMotion.select(),
+                                            label = "entrance-tag-tone",
+                                        )
+                                        NTag(tagText, animatedTagTone)
+                                    }
                                     if (entry.insecure) NTag("HTTP", c.muted)
                                 }
                             }
@@ -1739,8 +1908,6 @@ private fun campusPhaseColor(kind: String, tones: NativeSemanticTones): Color = 
     else -> LocalNativeColors.current.brand
 }
 
-private const val campusWebVpn = "https://webvpn.stu.edu.cn/"
-
 internal val campusDevices = listOf(
     CampusDevice("4GR00008492", "思源书院左一", "思源书院", 20, true),
     CampusDevice("4GR00008485", "思源书院左二", "思源书院", 20, true),
@@ -1766,7 +1933,7 @@ private val campusEntrances = listOf(
     CampusEntrance("宿舍水电", "电费读数、历史账单、自助缴费", "http://power.stu.edu.cn/", "缴费", true, true),
     CampusEntrance("水电缴费平台", "hpao 缴费入口", "http://192.168.48.49:8080/hpao/main", "缴费", true, true),
     CampusEntrance("一卡通", "余额与流水", "http://smartcard.stu.edu.cn/homeLogin.action", "缴费", true, false),
-    CampusEntrance("WebVPN", "校外访问校内系统", "https://webvpn.stu.edu.cn/", "缴费", false, false),
+    CampusEntrance("WebVPN", "校外访问校内系统", NativeStore.WEBVPN_URL, "缴费", false, false),
     CampusEntrance("一网通办", "事项目录与办理", "https://service.stu.edu.cn/fe/", "办事", false, false),
     CampusEntrance("综合报修", "两校区设施、网络故障", "https://r.stu.edu.cn/", "办事", false, false),
     CampusEntrance("宿舍报修", "桑浦山学生社区", "https://repair.stu.edu.cn/", "办事", false, false),

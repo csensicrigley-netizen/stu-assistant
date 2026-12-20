@@ -55,7 +55,7 @@ class NativeActivity:ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        store=NativeStore(applicationContext);feedback=NativeFeedback(this)
+        store=NativeStore(applicationContext,autoStartInitRefresh=false);feedback=NativeFeedback(this)
         LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
         if(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE !=0) {
             AcademicClock.setPreviewTime(intent.getStringExtra("now"))
@@ -68,11 +68,21 @@ class NativeActivity:ComponentActivity() {
         if(store.state.value.preview)return
         work.launch {try{store.refresh(how)}catch(e:CancellationException){throw e}catch(_:Exception){}}
     }
+    override fun onStart() {
+        super.onStart()
+        if (::store.isInitialized) {
+            store.startRouteMonitoring()
+        }
+    }
     override fun onResume() {super.onResume();resumeEpoch++;if(ready)refresh("auto")}
     override fun onPause() {feedback.cancel();super.onPause()}
     override fun onStop() {
-        if(!isChangingConfigurations&&::store.isInitialized) {
-            LauncherThemeSync.syncLauncherAliasOnStop(applicationContext,store.state.value.theme)
+        if(::store.isInitialized) {
+            store.stopRouteMonitoring()
+            if(!isChangingConfigurations) {
+                store.onAppBackgrounded()
+                LauncherThemeSync.syncLauncherAliasOnStop(applicationContext,store.state.value.theme)
+            }
         }
         super.onStop()
     }
@@ -219,7 +229,14 @@ class NativeActivity:ComponentActivity() {
                                 NativeCalendarItemsScreen(store, s, onConnect, route = snapshot.route)
                             }
                             snapshot.route.startsWith("campus")->NativeCampusScreen(store,s,snapshot.campusView,onConnect,{campusView=it})
-                            snapshot.route=="me"->NativeMeScreen(store,s,onConnect,{gateStart="hello";gateCancelable=false;connect=false;route="today"},navigate)
+                            snapshot.route=="me" || snapshot.route.startsWith("me:") -> NativeMeScreen(
+                                store = store,
+                                s = s,
+                                onConnect = onConnect,
+                                onSignOut = { gateStart = "hello"; gateCancelable = false; connect = false; route = "today" },
+                                onNavigate = navigate,
+                                initialPanel = snapshot.route.substringAfter(':', "main").ifBlank { "main" },
+                            )
                             snapshot.route=="medical"->NativeMedicalScreen(store,s,navigate)
                             snapshot.route=="import"->NativeImportScreen(store,s,navigate)
                             else->NativeTodayScreen(store,s,navigate,onConnect)
@@ -239,9 +256,13 @@ class NativeActivity:ComponentActivity() {
                 )
                 if(showBottomNavigation) {
                     val current=if(route=="import"||route=="medical")"me"else route.substringBefore(':')
-                    val urgent=s.tasks.map(AcademicRecords::task).count {it.id !in s.done&&AcademicRecords.bucket(it) in listOf("today","overdue")}
-                    val boundSet=s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
-                    val reconnect=s.sources.count {it.optString("state")=="need_login"&&it.optString("source") in boundSet}
+                    val urgent=remember(s.tasks,s.done,resumeEpoch) {
+                        s.tasks.map(AcademicRecords::task).count {it.id !in s.done&&AcademicRecords.bucket(it) in listOf("today","overdue")}
+                    }
+                    val reconnect=remember(s.sources,s.boundSources,s.user) {
+                        val boundSet=s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
+                        s.sources.count {it.optString("state")=="need_login"&&it.optString("source") in boundSet}
+                    }
                     val tabs=listOf(GlassNavigationTab("today","今天"),GlassNavigationTab("week","课表"),GlassNavigationTab("items","事项",urgent),GlassNavigationTab("campus","校园"),GlassNavigationTab("me","我的",reconnect))
                     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height((104+bottom).dp)
                         .graphicsLayer {
@@ -255,7 +276,7 @@ class NativeActivity:ComponentActivity() {
                             // Also reject a selection queued before the sheet opened.
                             if(sheets.entries.isEmpty()&&!calendarOpen&&!retractBottomNavigation) {
                                 if(next!=current){feedback.play("navigation",s.hapticStrength);route=next}
-                                else if(route=="import"||route=="medical"){route="me"}
+                                else if(route=="import"||route=="medical"||route.startsWith("me:")){route="me"}
                             }
                         }
                     }

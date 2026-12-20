@@ -1,7 +1,108 @@
 package com.stuassistant.app.nativeapp
 
+import androidx.compose.runtime.Immutable
+import com.stuassistant.app.nativeapp.local.CampusEnvironment
+import com.stuassistant.app.nativeapp.local.CampusFailureKind
+import com.stuassistant.app.nativeapp.local.CampusProbeReport
+import com.stuassistant.app.nativeapp.local.CampusRouteChangedException
+import com.stuassistant.app.nativeapp.local.CampusRouteSnapshot
+import com.stuassistant.app.nativeapp.local.CampusTransport
 import com.stuassistant.app.nativeapp.local.LocalSchoolError
+import com.stuassistant.app.nativeapp.local.SourceProbeOutcome
 import org.json.JSONObject
+
+/** Immutable UI-ready summary of OS default route, campus probe status, deferred syncs, and breaker state. */
+@Immutable
+data class CampusNetworkSnapshot(
+    val environment: CampusEnvironment = CampusEnvironment.UNKNOWN,
+    val route: CampusRouteSnapshot = CampusRouteSnapshot(0L, CampusTransport.OTHER),
+    val fakeIpSuspected: Boolean = false,
+    val campusIntranetReachable: Boolean? = null,
+    val sources: Map<String, SourceProbeOutcome> = emptyMap(),
+    val checkedAtMs: Long = 0L,
+    val probing: Boolean = false,
+    val deferredSources: Set<String> = emptySet(),
+    val breakerOpenReasons: Map<String, String> = emptyMap(),
+) {
+    val isCampusDirect: Boolean
+        get() = environment == CampusEnvironment.CAMPUS_DIRECT
+
+    val isOffCampusDirect: Boolean
+        get() = environment == CampusEnvironment.OFF_CAMPUS_DIRECT
+
+    val isCaptivePortal: Boolean
+        get() = environment == CampusEnvironment.CAMPUS_PRE_PORTAL || route.captivePortal
+
+    val isProxyInterfered: Boolean
+        get() = environment == CampusEnvironment.PROXY_OR_VPN_INTERFERED ||
+            (fakeIpSuspected &&
+                environment != CampusEnvironment.CAMPUS_DIRECT &&
+                environment != CampusEnvironment.OFF_CAMPUS_DIRECT)
+
+    val isOffline: Boolean
+        get() = environment == CampusEnvironment.OFFLINE ||
+            route.transport == CampusTransport.OFFLINE ||
+            route.blocked
+
+    fun outcomeFor(source: String): SourceProbeOutcome? {
+        val key = if (source == "med") CampusProbeReport.SOURCE_MED_JW else source
+        return sources[key]
+    }
+}
+
+/**
+ * Typed per-source sync status view over `NativeState.sources` entries.
+ *
+ * [at] is kept equal to [lastSuccessAt] so existing UI components display the true last
+ * successful sync timestamp rather than being overwritten by transient off-campus failures.
+ */
+@Immutable
+data class StatusSource(
+    val source: String,
+    val state: String,
+    val code: Int = 0,
+    val at: Double? = null,
+    val lastSuccessAt: Double? = at,
+    val lastCheckedAt: Double? = at,
+    val failureKind: String = "",
+    val reachability: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("source", source)
+        put("state", state)
+        put("code", code)
+        val successAt = lastSuccessAt ?: at
+        if (successAt != null && successAt.isFinite() && successAt > 0.0) {
+            put("at", successAt)
+            put("lastSuccessAt", successAt)
+        }
+        if (lastCheckedAt != null && lastCheckedAt.isFinite() && lastCheckedAt > 0.0) {
+            put("lastCheckedAt", lastCheckedAt)
+        }
+        if (failureKind.isNotBlank()) put("failureKind", failureKind)
+        if (reachability.isNotBlank()) put("reachability", reachability)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): StatusSource {
+            val rawAt = obj.optDouble("at", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+            val rawSuccess = obj.optDouble("lastSuccessAt", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                ?: rawAt
+            val rawChecked = obj.optDouble("lastCheckedAt", Double.NaN).takeIf { it.isFinite() && it > 0.0 }
+                ?: rawAt
+            return StatusSource(
+                source = obj.optString("source"),
+                state = obj.optString("state"),
+                code = obj.optInt("code", 0),
+                at = rawSuccess,
+                lastSuccessAt = rawSuccess,
+                lastCheckedAt = rawChecked,
+                failureKind = obj.optString("failureKind", ""),
+                reachability = obj.optString("reachability", ""),
+            )
+        }
+    }
+}
 
 /** Local-first state; personal academic/schedule data lives only in Android Keystore storage. */
 data class NativeState(
@@ -42,13 +143,23 @@ data class NativeState(
     val medName: String = "",
     val manualSchool: String? = null,
     val manualSemester: String? = null,
-)
+    val campusNetwork: CampusNetworkSnapshot = CampusNetworkSnapshot(),
+) {
+    val statusSources: List<StatusSource> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        sources.map(StatusSource::fromJson)
+    }
+
+    fun statusSource(source: String): StatusSource? =
+        statusSources.firstOrNull { it.source == source }
+}
 
 class NativeApiError(
     val code: String,
     val status: Int = 0,
     val detail: String = code,
-) : Exception(detail)
+    val failureKind: CampusFailureKind = CampusFailureKind.UNKNOWN,
+    cause: Throwable? = null,
+) : Exception(detail, cause)
 
 /**
  * Formats direct-to-school login, sync, and local storage errors into clear, actionable
@@ -56,17 +167,63 @@ class NativeApiError(
  * off-campus/maintenance/network issues, and expired sessions without leaking raw exceptions.
  */
 internal fun formatLocalError(error: Throwable, scope: String = "general"): String {
+    if (error is CampusRouteChangedException) {
+        return "网络刚刚切换，已安全中止旧连接，请稍后重试。"
+    }
     val code = when (error) {
         is LocalSchoolError -> error.code
         is NativeApiError -> error.code
         else -> ""
+    }
+    val failureKind = when (error) {
+        is LocalSchoolError -> error.failureKind
+        is NativeApiError -> error.failureKind
+        else -> CampusFailureKind.UNKNOWN
     }
     val detail = when (error) {
         is LocalSchoolError -> error.detail.trim()
         is NativeApiError -> error.detail.trim()
         else -> ""
     }
+    if (code in setOf(
+            "network",
+            "network_error",
+            "med_unreachable",
+            "source_unavailable",
+            "request_timeout",
+            "timeout",
+            "request_deadline",
+        )
+    ) {
+        when (failureKind) {
+            CampusFailureKind.OFFLINE ->
+                return "当前设备未联网，已缓存的课表仍可离线查看。"
+            CampusFailureKind.CAPTIVE_PORTAL ->
+                return "当前校园 Wi-Fi 尚未完成上网认证，请先完成入网认证后再试。"
+            CampusFailureKind.FAKE_IP_PROXY ->
+                return "检测到代理接管了学校域名解析（198.18.x.x），请为 stu.edu.cn 添加直连分流规则（DOMAIN-SUFFIX,stu.edu.cn,DIRECT）后重试。"
+            CampusFailureKind.DNS ->
+                return "无法解析学校域名，请检查网络连接、切换 Wi-Fi 或移动数据，或为 stu.edu.cn 添加直连分流规则后重试。"
+            CampusFailureKind.TLS ->
+                return "学校站点安全连接校验未通过，请确认未使用异常拦截或为 stu.edu.cn 添加直连分流规则后重试。"
+            else -> Unit
+        }
+    }
     return when (code) {
+        "offline" ->
+            "当前设备未联网，已缓存的课表仍可离线查看。"
+        "captive_portal" ->
+            "当前校园 Wi-Fi 尚未完成上网认证，请先完成入网认证后再试。"
+        "fake_ip_proxy" ->
+            "检测到代理接管了学校域名解析（198.18.x.x），请为 stu.edu.cn 添加直连分流规则（DOMAIN-SUFFIX,stu.edu.cn,DIRECT）后重试。"
+        "dns_error" ->
+            "无法解析学校域名，请检查网络连接、切换 Wi-Fi 或移动数据，或为 stu.edu.cn 添加直连分流规则后重试。"
+        "tls_error" ->
+            "学校站点安全连接校验未通过，请确认未使用异常拦截或为 stu.edu.cn 添加直连分流规则后重试。"
+        "route_changed" ->
+            "网络刚刚切换，已安全中止旧连接，请稍后重试。"
+        "circuit_open" ->
+            "为保护校园账号，本机已暂停后台自动重连。请前往「我的 → 课表与账号」手动重新连接。"
         "invalid_credentials", "bad_credentials" ->
             if (scope == "med") {
                 "学号或密码不正确。统一认证请使用学校门户密码；如已切换「教务本地口令」，请填写医学院教务独立密码。"
