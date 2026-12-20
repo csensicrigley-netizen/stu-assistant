@@ -821,15 +821,20 @@ def meta_version(name: str | None = Query(default=None), code: int | None = Quer
     cur = versionlib.latest()
     client_name, client_code = versionlib.parse_pair(name, code)
     hint = versionlib.hint_for(client_name, client_code)
+    latest_meta = {
+        "versionName": cur["versionName"],
+        "versionCode": cur["versionCode"],
+        "apk": cur.get("apk") or "/download/stu-assistant.apk",
+        "notes": cur.get("notes") or [],
+        "mandatory": bool(cur.get("mandatory")),
+        "releasedAt": cur.get("releasedAt"),
+    }
+    if cur.get("sha256"):
+        latest_meta["sha256"] = cur["sha256"]
+    if cur.get("size") is not None:
+        latest_meta["size"] = cur["size"]
     return {
-        "latest": {
-            "versionName": cur["versionName"],
-            "versionCode": cur["versionCode"],
-            "apk": cur.get("apk") or "/download/stu-assistant.apk",
-            "notes": cur.get("notes") or [],
-            "mandatory": bool(cur.get("mandatory")),
-            "releasedAt": cur.get("releasedAt"),
-        },
+        "latest": latest_meta,
         "update": hint,
         "outdated": hint is not None,
     }

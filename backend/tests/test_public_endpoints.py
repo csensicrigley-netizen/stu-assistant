@@ -631,3 +631,68 @@ def test_legacy_authenticated_endpoints_unaffected(env, monkeypatch):
     assert r_export.status_code == 200
     assert r_export.json()["course_count"] == 1
     assert r_export.json()["campus"] == "main"
+
+
+# --------------------------------------------------------------------------
+# GET /v1/meta/version optional sha256 & size metadata
+# --------------------------------------------------------------------------
+
+def test_meta_version_exposes_valid_sha256_and_size_and_ignores_malformed(env, monkeypatch, tmp_path):
+    from app import version as versionmod
+
+    ver_file = tmp_path / "latest_version.json"
+    valid_sha = "A" * 64
+    ver_file.write_text(
+        json.dumps(
+            {
+                "channel": "product",
+                "versionName": "1.3.0",
+                "versionCode": 75,
+                "apk": "/download/stu-assistant.apk",
+                "sha256": valid_sha,
+                "size": 18_432_000,
+                "notes": ["支持 App 内一键更新"],
+                "mandatory": False,
+                "releasedAt": "2026-12-20T16:00:00+08:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(versionmod, "LATEST_FILE", ver_file)
+    monkeypatch.setattr(versionmod, "_cache", None)
+
+    res = env.client.get("/v1/meta/version?name=1.2.2&code=70")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["outdated"] is True
+    assert body["latest"]["sha256"] == valid_sha.lower()
+    assert body["latest"]["size"] == 18_432_000
+    assert body["update"]["sha256"] == valid_sha.lower()
+    assert body["update"]["size"] == 18_432_000
+
+    # Up-to-date client receives no update payload.
+    up_to_date = env.client.get("/v1/meta/version?name=1.3.0&code=75").json()
+    assert up_to_date["outdated"] is False
+    assert up_to_date["update"] is None
+
+    # Malformed sha256 / non-positive or boolean size are silently dropped.
+    ver_file.write_text(
+        json.dumps(
+            {
+                "channel": "product",
+                "versionName": "1.3.1",
+                "versionCode": 76,
+                "apk": "/download/stu-assistant.apk",
+                "sha256": "not-a-sha256",
+                "size": True,
+                "notes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(versionmod, "_cache", None)
+    sanitized = env.client.get("/v1/meta/version?name=1.2.2&code=70").json()
+    assert "sha256" not in sanitized["latest"]
+    assert "size" not in sanitized["latest"]
+    assert "sha256" not in sanitized["update"]
+    assert "size" not in sanitized["update"]

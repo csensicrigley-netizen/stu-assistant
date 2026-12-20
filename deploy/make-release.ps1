@@ -97,11 +97,16 @@ Copy-Item -LiteralPath "$root\docs\third-party\announcement-effects.json" -Desti
 
 # 服务器端版本登记：跟这次打的包严格一致，旧客户端靠它知道自己该更新了
 # （$notes 已经在 1.5/4 那一步读好，这里直接复用，别再读一遍文件。）
+$apkPath = "$web\dist\download\stu-assistant.apk"
+$apkSize = (Get-Item $apkPath).Length
+$apkSha256 = (Get-FileHash $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $latest = [ordered]@{
   channel      = "product"
   versionName  = $appName
   versionCode  = $appCode
   apk          = "/download/stu-assistant.apk"
+  sha256       = $apkSha256
+  size         = $apkSize
   notes        = $notes
   mandatory    = $false
   releasedAt   = (Get-Date -Format "yyyy-MM-ddTHH:mm:ss")
