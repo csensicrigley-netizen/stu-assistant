@@ -2,8 +2,13 @@ package com.stuassistant.app.nativeapp
 
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +29,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -70,16 +76,23 @@ fun NativeMeScreen(
     var exportingToday by remember { mutableStateOf(false) }
     var exportTodayError by remember { mutableStateOf<String?>(null) }
     var todayFallbackTicket by remember { mutableStateOf<NativeTodayExportTicket?>(null) }
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val updateState by store.updater.state.collectAsState()
+    val appVersion = remember(store.updater) { store.updater.currentVersion().first }
+    val hasUpdate = updateState.release != null &&
+        updateState.phase != AppUpdatePhase.IDLE &&
+        updateState.phase != AppUpdatePhase.UP_TO_DATE
 
     val bound = remember(s.boundSources, s.user) {
         s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
     }
     val sourceNames = mapOf(
-        "public" to "学校官网通知（公开）",
-        "jw" to "本部教务（本机直连）",
-        "mystu" to "MySTU（本机直连）",
-        "med" to "医学院教务（本机直连）",
-        "manual" to "手动导入课表（本机）",
+        "public" to "官网通知",
+        "jw" to "本部教务",
+        "mystu" to "MySTU",
+        "med" to "医学院教务",
+        "manual" to "手动课表",
     )
     val shortSourceNames = mapOf(
         "jw" to "教务",
@@ -89,12 +102,12 @@ fun NativeMeScreen(
     )
     val sourceStates = mapOf(
         "ok" to "正常",
-        "maintenance" to "学校系统暂不可达",
+        "maintenance" to "暂不可达",
         "need_login" to "登录已过期",
         "failed" to "读取失败",
         "running" to "正在同步",
-        "never" to "还没同步过",
-        "unknown" to "尚未同步",
+        "never" to "未同步",
+        "unknown" to "未同步",
     )
     val hasTimetable = !s.preview && !s.sample && (s.timetable?.optJSONArray("courses")?.length() ?: 0) > 0
     val connected = !s.preview && (bound.any { it in setOf("jw", "mystu", "med", "manual") } || hasTimetable)
@@ -147,12 +160,14 @@ fun NativeMeScreen(
         },
         contentKey = panel,
         contentForward = panel != "main",
-    ) {
-        when (panel) {
+    ) { activePanel ->
+        when (activePanel) {
             "main" -> NativeMeOverview(
                 s = s,
                 connected = connected,
                 hasTimetable = hasTimetable,
+                appVersion = appVersion,
+                hasUpdate = hasUpdate,
                 exportingToday = exportingToday,
                 exportTodayError = exportTodayError,
                 expiredCount = expired.size,
@@ -195,7 +210,7 @@ fun NativeMeScreen(
                 onClearCredentials = {
                     action {
                         store.clearCampusCredentials()
-                        message = "已清除本机保存的校园密码与登录会话，已缓存的课表和个人事项已保留。"
+                        message = "已清除登录凭据，本地课表与事项已保留。"
                     }
                 },
                 onResetAll = {
@@ -216,12 +231,11 @@ fun NativeMeScreen(
                         ) {
                             NIconBadge("shield", sizeDp = 44, iconDp = 22, filled = true)
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                NText("当前为示例模式", 19, bold = true)
-                                NText("无需注册账号，直接连接你自己的课表", 13, muted = true, maxLines = 1, softWrap = false)
+                                NText("示例模式", 19, bold = true)
+                                NText("演示数据，连接后仅存本机", 13, muted = true, maxLines = 1, softWrap = false)
                             }
                         }
-                        NText("现在看到的是一份虚构示例课表和作业。连接本部校园账号、医学院教务或手动导入后，全部数据将仅保存在你的这台手机里。", 14, muted = true)
-                        NButton("本地连接本部校园账号", onConnect, primary = true, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
+                        NButton("连接本部账号", onConnect, primary = true, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         MeSectionHeader("其他课表来源", "refresh")
@@ -259,7 +273,7 @@ fun NativeMeScreen(
                                             s.schoolId.isNotBlank() -> "学号 ${s.schoolId}"
                                             s.medName.isNotBlank() -> s.medName
                                             s.medUsername.isNotBlank() -> "医学院 ${s.medUsername}"
-                                            else -> "纯本地模式"
+                                            else -> "未连接账号"
                                         }
                                         NText(identity, 17, bold = true, maxLines = 1, softWrap = false)
                                     }
@@ -269,7 +283,7 @@ fun NativeMeScreen(
                                     .filter { it in bound }
                                     .mapNotNull { shortSourceNames[it] }
                                 NText(
-                                    if (boundLabels.isNotEmpty()) "本机已连：${boundLabels.joinToString("、")}" else "尚未连接课表源 · 数据仅留在本机",
+                                    if (boundLabels.isNotEmpty()) "已连 ${boundLabels.joinToString(" · ")}" else "未连接课表源",
                                     13,
                                     muted = true,
                                     maxLines = 1,
@@ -281,8 +295,7 @@ fun NativeMeScreen(
 
                     if (s.availableTimetableSources.size > 1) {
                         NCard {
-                            NText("当前显示的课表来源", 15, bold = true)
-                            NText("你同时保存了多份本地课表，可随时切换当前在「今天」和「课表」页展示的一份。", 13, muted = true)
+                            NText("显示课表", 15, bold = true)
                             val options = s.availableTimetableSources.map { key ->
                                 key to (shortSourceNames[key] ?: key)
                             }
@@ -299,7 +312,7 @@ fun NativeMeScreen(
                     }
 
                     if (!connected) {
-                        NativeMeConnectCard("本地连接本部校园账号", "直连学校官网读取课表、作业、考试和成绩", onConnect)
+                        NativeMeConnectCard("连接本部校园账号", "课表、作业、考试与成绩", onConnect)
                     }
                     if (expired.isNotEmpty()) {
                         val expiredSources = expired.map { it.optString("source") }
@@ -310,7 +323,7 @@ fun NativeMeScreen(
                                 NIconBadge("info", tint = c.danger)
                                 Box(Modifier.weight(1f)) {
                                     NText(
-                                        "${expiredSources.joinToString("、") { shortSourceNames[it] ?: it }}的本机登录会话已过期，当前显示的是上次缓存，请重新连接。",
+                                        "${expiredSources.joinToString("、") { shortSourceNames[it] ?: it }}登录已过期，请重新连接",
                                         14,
                                         bold = true,
                                     )
@@ -354,7 +367,6 @@ fun NativeMeScreen(
                                 onClick = {
                                     action {
                                         store.refresh("force")
-                                        message = "本机直连同步已完成，下面是各个来源本次的状态。"
                                     }
                                 },
                                 haptic = NativeButtonHaptic.Submit,
@@ -410,7 +422,7 @@ fun NativeMeScreen(
                             }
                         }
                         if (connected) {
-                            NativeMeConnectCard("重新连接本部校园账号", "教务或 MySTU 掉线时，在本机直连重新登录即可。", onConnect)
+                            NativeMeConnectCard("重新连接本部账号", "", onConnect)
                         }
                         if (s.rememberSchool) {
                             NCard {
@@ -420,7 +432,7 @@ fun NativeMeScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Box(Modifier.weight(1f)) {
-                                        NText("已在本机 Android Keystore 加密记住校园密码，会话过期时由本机直连重连，可随时清除。", 13, muted = true)
+                                        NText("已加密保存校园密码", 13, muted = true)
                                     }
                                     NButton(
                                         label = "清除",
@@ -430,7 +442,7 @@ fun NativeMeScreen(
                                                 if (store.state.value.rememberSchool) {
                                                     throw NativeApiError("secure_storage", 0, store.state.value.error ?: "本机学校密码未能清除")
                                                 }
-                                                message = "已清除本机保存的校园密码。"
+                                                message = "已清除保存的密码"
                                             }
                                         },
                                         enabled = !busy,
@@ -468,7 +480,6 @@ fun NativeMeScreen(
                         },
                         haptic = "toggle",
                     )
-                    NText("可在液态玻璃折射与纯净简约卡片之间随时切换，功能与布局完全一致。", 12, muted = true)
                     NDivider()
                     NText("校园色系", 13, bold = true, muted = true)
                     NativePaletteGrid(
@@ -480,7 +491,6 @@ fun NativeMeScreen(
                             }
                         },
                     )
-                    NText("六款校园色系仅改变全局色彩氛围，所有动效、手势与功能体验完全一致。", 12, muted = true)
                 }
                 NativeFeedbackSettings(store, s)
             }
@@ -489,18 +499,22 @@ fun NativeMeScreen(
                 NativeUpdateSection(store)
                 MeSectionHeader("反馈群", "chat")
                 NCard {
-                    val bitmap = remember(context) {
-                        runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it) } }
-                            .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it) } }
-                            .getOrNull()
+                    val qrState by produceState<Pair<Boolean, ImageBitmap?>>(initialValue = false to null, context) {
+                        val decoded = withContext(Dispatchers.IO) {
+                            runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
+                                .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
+                                .getOrNull()
+                        }
+                        value = true to decoded
                     }
+                    val (qrLoaded, bitmap) = qrState
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val qrFrameShape = RoundedRectangle(16.dp)
-                        if (bitmap != null) {
+                        if (!qrLoaded || bitmap != null) {
                             Box(
                                 Modifier
                                     .size(124.dp)
@@ -511,62 +525,89 @@ fun NativeMeScreen(
                                     .padding(6.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = "反馈群二维码",
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentScale = ContentScale.Fit,
-                                    filterQuality = FilterQuality.High,
-                                )
+                                if (bitmap != null) {
+                                    Image(
+                                        bitmap = bitmap,
+                                        contentDescription = "反馈群二维码",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Fit,
+                                        filterQuality = FilterQuality.High,
+                                    )
+                                }
                             }
                         } else {
                             NError("反馈群二维码未能读取")
                         }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            NTag("微信扫码")
-                            NText("扫码进反馈群", 17, bold = true)
-                            NText("遇到问题、有新点子，或者想聊聊校园日常使用体验，随时欢迎扫码进群交流。", 13, muted = true)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            NText("微信扫码进群", 16, bold = true)
+                            NText("问题反馈与交流", 12, muted = true)
                         }
                     }
                 }
                 MeSectionHeader("隐私", "shield")
-                NCard {
+                NCard(animateSize = true, verticalSpacing = 0.dp) {
                     NRow(
-                        title = "本机加密存储与备份边界",
-                        subtitle = "学号、可选记住的校园密码、教务/MySTU/医学院业务会话、课表、成绩、作业与个人事项仅通过 Android Keystore AES-256-GCM 加密保存在本机私有目录；已禁用系统云备份（allowBackup=false）；中央统一认证（SSO）Cookie 仅在登录瞬间驻留内存，用后即清且不落盘。",
+                        title = "数据仅存本机",
+                        subtitle = "AES-256 加密 · 禁用云备份 · 只读访问",
                         leadingIcon = "shield",
                     )
+                    Spacer(Modifier.height(12.dp))
                     NDivider()
+                    Spacer(Modifier.height(12.dp))
                     NRow(
-                        title = "直连学校官方域名",
-                        subtitle = "个人课表与学业数据均由本机直接请求学校域名：https://sso.stu.edu.cn、http://jw.stu.edu.cn、https://my.stu.edu.cn、https://sso.med.stu.edu.cn、https://jwgl.med.stu.edu.cn。因本部教务 CAS 回调固定使用 HTTP，网络配置仅对 jw.stu.edu.cn 单域放行明文（不含子域），Cookie 按域严格隔离，密码仅经 HTTPS 提交。",
-                        leadingIcon = "campus",
-                    )
-                    NDivider()
-                    NRow(
-                        title = "发往 stu.oyishi.asia 的公开请求",
-                        subtitle = "向 stu.oyishi.asia 仅发送不带身份凭据的公开请求：公开通知、校园公交、充电桩、应用公告与版本更新检查。仅在你主动点击「导入到 today」时，通过公开导出接口临时中转剥离个人身份信息的课表快照（5 分钟失效、单次消费）。",
+                        title = "隐私与网络详情",
+                        trailing = if (privacyExpanded) "收起" else "展开",
+                        trailingIcon = if (privacyExpanded) "chevron-up" else "chevron-down",
                         leadingIcon = "info",
+                        onClick = { privacyExpanded = !privacyExpanded },
                     )
-                    NDivider()
-                    NRow(
-                        title = "只读边界与本地清理",
-                        subtitle = "应用保持只读，不提交作业、不签到、不选课、不缴费。可随时在「我的」中清除校园凭据或重置本机全部数据；学校认证服务器侧仍会按校方策略留存正常登录日志。",
-                        leadingIcon = "trash",
-                    )
+                    AnimatedVisibility(
+                        visible = privacyExpanded,
+                        enter = if (reduced) EnterTransition.None else expandVertically(NativeMotion.expand()) + NativeMotion.fadeIn(160),
+                        exit = if (reduced) ExitTransition.None else shrinkVertically(NativeMotion.collapse()) + NativeMotion.fadeOut(120),
+                    ) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            NDivider()
+                            NRow(
+                                title = "本机加密存储与备份边界",
+                                subtitle = "学号、可选记住的校园密码、教务/MySTU/医学院业务会话、课表、成绩、作业与个人事项均经 Android Keystore AES-256-GCM 加密保存在本机私有目录；已禁用系统云备份（allowBackup=false）；中央统一认证（SSO）Cookie 仅登录瞬间驻留内存，用后即清不落盘。",
+                                leadingIcon = "shield",
+                            )
+                            NDivider()
+                            NRow(
+                                title = "直连学校官方域名",
+                                subtitle = "个人课表与学业数据均由本机直连学校域名：https://sso.stu.edu.cn、http://jw.stu.edu.cn、https://my.stu.edu.cn、https://sso.med.stu.edu.cn、https://jwgl.med.stu.edu.cn。因本部教务 CAS 回调固定使用 HTTP，仅对 jw.stu.edu.cn 单域放行明文（不含子域），Cookie 按域隔离，密码仅经 HTTPS 提交。",
+                                leadingIcon = "campus",
+                            )
+                            NDivider()
+                            NRow(
+                                title = "发往 stu.oyishi.asia 的公开请求",
+                                subtitle = "仅发送不带身份凭据的匿名公开请求：公开通知、校园公交、充电桩、应用公告、版本检查与同源 HTTPS 安装包下载（本机校验签名与完整性后交由系统安装器安装）。仅在主动点击「导入到 today」时临时中转脱敏课表快照（5 分钟失效、单次消费）。",
+                                leadingIcon = "info",
+                            )
+                            NDivider()
+                            NRow(
+                                title = "只读边界与本地清理",
+                                subtitle = "应用保持只读，不提交作业、不签到、不选课、不缴费。可随时清除校园凭据或重置本机全部数据；学校认证服务器侧仍按校方策略留存正常登录日志。",
+                                leadingIcon = "trash",
+                            )
+                        }
+                    }
                 }
                 MeSectionHeader("数据依据", "book")
                 NCard {
-                    NOpenLink("节次时刻", "https://jwc.stu.edu.cn/info/1080/1939.htm")
-                    NText("教务处《课堂作息时间表》，与 2026–27 校历所附表一致", 13, muted = true)
+                    NOpenLink("节次时刻", "https://jwc.stu.edu.cn/info/1080/1939.htm", trailing = "教务处作息表")
                     NDivider()
-                    NOpenLink("周次与假期", "https://jwc.stu.edu.cn/info/1080/3307.htm")
-                    NText("教务处 2026–2027 学年教学校历（2026-05-20 发布）", 13, muted = true)
+                    NOpenLink("周次与假期", "https://jwc.stu.edu.cn/info/1080/3307.htm", trailing = "2026–27 校历")
                     NDivider()
-                    NOpenLink("学校数据读取", "https://github.com/0error0warning/stu-mcp")
-                    NText("参考开源 stu-mcp v0.8.1 协议，MIT 许可", 13, muted = true)
+                    NOpenLink("学校数据读取", "https://github.com/0error0warning/stu-mcp", trailing = "stu-mcp · MIT")
                 }
-                NText("个人项目，与学校官方无关。学校原文和通知始终优先。", 13, muted = true)
+                NText("非官方个人项目 · 以学校通知为准", 12, muted = true)
             }
         }
     }
@@ -581,6 +622,8 @@ private fun NativeMeOverview(
     s: NativeState,
     connected: Boolean,
     hasTimetable: Boolean,
+    appVersion: String,
+    hasUpdate: Boolean,
     exportingToday: Boolean,
     exportTodayError: String?,
     expiredCount: Int,
@@ -603,17 +646,17 @@ private fun NativeMeOverview(
     val tones = currentNativeSemanticTones()
     val boundLabels = listOf("jw", "mystu", "med", "manual").filter { it in bound }.mapNotNull { shortSourceNames[it] }
     val headline = when {
-        s.preview -> "体验模式 · 示例数据"
+        s.preview -> "示例模式"
         s.schoolId.isNotBlank() -> "学号 ${s.schoolId}"
         s.medName.isNotBlank() -> s.medName
         s.medUsername.isNotBlank() -> "医学院 ${s.medUsername}"
-        else -> "纯本地模式"
+        else -> "未连接账号"
     }
     val statusText = when {
-        s.preview -> "免注册登录 · 点击连接你自己的课表"
-        expiredCount > 0 -> "本机校园会话已过期，点击重连"
-        boundLabels.isNotEmpty() -> "纯本地模式 · 数据仅留在本机 · 已连 ${boundLabels.joinToString(" / ")}"
-        else -> "纯本地模式 · 数据仅留在本机"
+        s.preview -> "点击连接自己的课表"
+        expiredCount > 0 -> "登录已过期，点击重连"
+        boundLabels.isNotEmpty() -> "已连 ${boundLabels.joinToString(" · ")}"
+        else -> "点击连接课表"
     }
 
     val profileInteraction = remember { MutableInteractionSource() }
@@ -691,10 +734,10 @@ private fun NativeMeOverview(
         NCard {
             NRow(
                 title = "课表与账号",
-                subtitle = if (connected) {
-                    s.syncedAt?.let { "${AcademicClock.ago(it)}本机同步" } ?: "管理本地课表源与直连状态"
+                trailing = if (connected) {
+                    s.syncedAt?.let { "${AcademicClock.ago(it)}同步" } ?: "已连接"
                 } else {
-                    "本机直连教务与 MySTU，数据仅留本机"
+                    "未连接"
                 },
                 leadingIcon = "refresh",
                 onClick = { onOpenPanel("sources") },
@@ -702,22 +745,20 @@ private fun NativeMeOverview(
             NDivider()
             NRow(
                 title = "手动导入课表",
-                subtitle = "离线粘贴文字、导入 CSV 或逐条添加",
                 leadingIcon = "spark",
                 onClick = { onNavigate("import") },
             )
             NDivider()
             NRow(
                 title = "医学院教务",
-                subtitle = "本机直连医学院教务同步课表",
+                trailing = if ("med" in bound) "已连接" else "",
                 leadingIcon = "shield",
                 onClick = { onNavigate("medical") },
             )
             if (hasTimetable) {
                 NDivider()
                 NRow(
-                    title = if (exportingToday) "正在生成 today 导入码…" else "导入到 today",
-                    subtitle = "发送脱敏课表换取 5 分钟一次性导入码（不含账号）",
+                    title = if (exportingToday) "正在导出…" else "导入到 today",
                     leadingIcon = "external",
                     onClick = onExportToday,
                 )
@@ -738,7 +779,7 @@ private fun NativeMeOverview(
             NDivider()
             NRow(
                 title = "关于 STU 助手",
-                subtitle = "版本更新 · 反馈群 · 隐私与数据说明",
+                trailing = if (hasUpdate) "有新版本" else if (appVersion.isNotBlank()) "v$appVersion" else "",
                 leadingIcon = "info",
                 onClick = { onOpenPanel("about") },
             )
@@ -750,7 +791,7 @@ private fun NativeMeOverview(
 
     if (s.preview) {
         NButton(
-            label = "退出示例，进入纯本地模式",
+            label = "退出示例模式",
             onClick = onExitPreview,
             enabled = !busy,
             primary = true,
@@ -768,7 +809,7 @@ private fun NativeMeOverview(
             )
             if (confirmReset) {
                 NCard {
-                    NText("将彻底清空本机保存的课表、作业、考试、成绩、个人事项、计划与校园登录凭据，且无法恢复。", 14, bold = true)
+                    NText("将清空全部本地数据与登录凭据，无法恢复。", 14, bold = true)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -821,24 +862,25 @@ internal fun MeSectionHeader(title: String, icon: String? = null) {
 
 @Composable
 private fun NativeMeTimetableSourceActions(onNavigate: (String) -> Unit) {
-    NativeMeConnectCard(
-        title = "用医学院教务账号本机直连同步",
-        subtitle = "本机直连医学院教务读取课表；密码仅直连校方，不上传服务器",
-        icon = "shield",
-        onClick = { onNavigate("medical") },
-    )
-    NativeMeConnectCard(
-        title = "手动导入课表（完全离线）",
-        subtitle = "不用连账号：粘文字、导 CSV 或一条条加，全部存在本机",
-        icon = "spark",
-        onClick = { onNavigate("import") },
-    )
+    NCard {
+        NRow(
+            title = "医学院教务",
+            leadingIcon = "shield",
+            onClick = { onNavigate("medical") },
+        )
+        NDivider()
+        NRow(
+            title = "手动导入课表",
+            leadingIcon = "spark",
+            onClick = { onNavigate("import") },
+        )
+    }
 }
 
 @Composable
 private fun NativeMeConnectCard(
     title: String,
-    subtitle: String,
+    subtitle: String = "",
     onClick: () -> Unit,
     icon: String = "shield",
 ) {
@@ -860,7 +902,7 @@ private fun NativeMeConnectCard(
         NIconBadge(icon, tint = c.brand)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             NText(title, 15, bold = true, maxLines = 1, softWrap = false)
-            NText(subtitle, 13, muted = true)
+            if (subtitle.isNotBlank()) NText(subtitle, 13, muted = true)
         }
         NativeIcon("chevron-right", c.muted, size = 18.dp)
     }
@@ -909,7 +951,6 @@ internal fun NativeFeedbackSettings(store: NativeStore, s: NativeState) {
             NText("0", 13, muted = true, tabularNums = true)
             NText("100", 13, muted = true, tabularNums = true)
         }
-        NText("松手试听，0 为关闭。", 13, muted = true)
     }
 }
 

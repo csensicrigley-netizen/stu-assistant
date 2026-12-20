@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -43,6 +44,22 @@ FALLBACK = {
 _cache: tuple[float, dict] | None = None
 
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _clean_sha256(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized if _SHA256_RE.fullmatch(normalized) else None
+
+
+def _clean_size(value: object) -> int | None:
+    if type(value) is not int or value <= 0 or value > 512 * 1024 * 1024:
+        return None
+    return value
+
+
 def latest() -> dict:
     """读登记文件；文件没变就用缓存，避免每次请求都读盘。"""
     global _cache
@@ -59,6 +76,16 @@ def latest() -> dict:
     except (OSError, ValueError):
         return dict(FALLBACK)
     data = {**FALLBACK, **{k: v for k, v in raw.items() if v is not None}}
+    sha256 = _clean_sha256(raw.get("sha256"))
+    if sha256:
+        data["sha256"] = sha256
+    else:
+        data.pop("sha256", None)
+    size = _clean_size(raw.get("size"))
+    if size is not None:
+        data["size"] = size
+    else:
+        data.pop("size", None)
     _cache = (mtime, data)
     return dict(data)
 
@@ -87,7 +114,7 @@ def hint_for(name: str | None, code: int | None) -> dict | None:
     if not is_outdated(code):
         return None
     cur = latest()
-    return {
+    hint = {
         "versionName": cur["versionName"],
         "versionCode": cur["versionCode"],
         "apk": cur.get("apk") or "/download/stu-assistant.apk",
@@ -95,6 +122,11 @@ def hint_for(name: str | None, code: int | None) -> dict | None:
         "mandatory": bool(cur.get("mandatory")),
         "current": {"versionName": name, "versionCode": code},
     }
+    if cur.get("sha256"):
+        hint["sha256"] = cur["sha256"]
+    if cur.get("size") is not None:
+        hint["size"] = cur["size"]
+    return hint
 
 
 def broadcast(*, force: bool = False) -> dict:
@@ -126,9 +158,11 @@ def broadcast(*, force: bool = False) -> dict:
 
 
 def bump(*, name: str, code: int, notes: list[str] | None = None,
-         mandatory: bool = False) -> dict:
+         mandatory: bool = False, sha256: str | None = None,
+         size: int | None = None) -> dict:
     """写登记文件。发版脚本只需要改这一个文件。"""
     payload = {
+        "channel": "product",
         "versionName": name,
         "versionCode": int(code),
         "apk": "/download/stu-assistant.apk",
@@ -137,6 +171,12 @@ def bump(*, name: str, code: int, notes: list[str] | None = None,
         "releasedAt": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
         "minSupported": FALLBACK["minSupported"],
     }
+    clean_hash = _clean_sha256(sha256)
+    if clean_hash:
+        payload["sha256"] = clean_hash
+    clean_bytes = _clean_size(size)
+    if clean_bytes is not None:
+        payload["size"] = clean_bytes
     LATEST_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     global _cache
     _cache = None
@@ -154,13 +194,16 @@ def _main(argv: list[str]) -> int:
     b.add_argument("--code", required=True, type=int)
     b.add_argument("--note", action="append", default=[])
     b.add_argument("--mandatory", action="store_true")
+    b.add_argument("--sha256", default=None)
+    b.add_argument("--size", type=int, default=None)
     p = sub.add_parser("push", help="把新版本推给落后设备")
     p.add_argument("--force", action="store_true")
     args = ap.parse_args(argv or ["show"])
 
     if args.cmd == "bump":
         print(json.dumps(bump(name=args.name, code=args.code, notes=args.note,
-                              mandatory=args.mandatory), ensure_ascii=False, indent=2))
+                              mandatory=args.mandatory, sha256=args.sha256,
+                              size=args.size), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "push":
         print(json.dumps(broadcast(force=args.force), ensure_ascii=False, indent=2))

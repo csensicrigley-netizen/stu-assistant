@@ -46,6 +46,15 @@ class InteractiveHighlight(
     val pressProgress: Float get() = pressProgressAnimation.value
     val offset: Offset get() = positionAnimation.value - startPosition
 
+    fun releaseIfPressed() {
+        if (pressProgressAnimation.targetValue != 0f || positionAnimation.targetValue != startPosition) {
+            animationScope.launch {
+                launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
+                launch { positionAnimation.animateTo(startPosition, positionAnimationSpec) }
+            }
+        }
+    }
+
     private val shader =
         if (isRuntimeShaderSupported()) {
             RuntimeShader(

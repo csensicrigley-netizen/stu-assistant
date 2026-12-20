@@ -72,6 +72,11 @@ class NativeStore internal constructor(
     private var raw = JSONObject()
     private val mutableState = MutableStateFlow(initialState())
     val state: StateFlow<NativeState> = mutableState.asStateFlow()
+    val updater: NativeAppUpdater = NativeAppUpdater(
+        context = app,
+        fetchVersionMeta = { path -> request(path, auth = false) },
+        serverProvider = { state.value.server },
+    )
 
     init {
         if (!state.value.preview && state.value.server.isNotBlank()) {
@@ -1393,6 +1398,7 @@ class NativeStore internal constructor(
 
     fun close() {
         synchronized(lock) { if (closed) return; closed = true; generation++ }
+        updater.close()
         jobs.cancel()
         api.close()
     }

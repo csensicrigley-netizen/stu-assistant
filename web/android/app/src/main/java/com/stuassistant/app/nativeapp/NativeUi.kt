@@ -3,7 +3,11 @@ package com.stuassistant.app.nativeapp
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -54,6 +58,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
@@ -269,15 +274,73 @@ fun NPage(
     title: String,
     eyebrow: String = "",
     actions: (@Composable RowScope.() -> Unit)? = null,
-    contentKey: Any? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    NPageScaffold(
+        title = title,
+        eyebrow = eyebrow,
+        actions = actions,
+        scrollResetKey = null,
+        content = content,
+    )
+}
+
+@Composable
+fun <T : Any> NPage(
+    title: String,
+    eyebrow: String = "",
+    actions: (@Composable RowScope.() -> Unit)? = null,
+    contentKey: T,
     contentForward: Boolean = true,
+    content: @Composable ColumnScope.(T) -> Unit,
+) {
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val forward by rememberUpdatedState(contentForward)
+    NPageScaffold(
+        title = title,
+        eyebrow = eyebrow,
+        actions = actions,
+        scrollResetKey = contentKey,
+    ) {
+        AnimatedContent(
+            targetState = contentKey,
+            transitionSpec = {
+                if (reduced) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    val dir = if (forward) 1 else -1
+                    (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
+                        NativeMotion.fadeIn(190)).togetherWith(
+                        slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
+                            NativeMotion.fadeOut(130)
+                    ).using(SizeTransform(clip = false))
+                }
+            },
+            label = "npage-subcontent",
+        ) { state ->
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                content(state)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NPageScaffold(
+    title: String,
+    eyebrow: String,
+    actions: (@Composable RowScope.() -> Unit)?,
+    scrollResetKey: Any?,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scroll = rememberScrollState()
     val c = LocalNativeColors.current
     val topEdgeDepth = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 40.dp
-    LaunchedEffect(contentKey) {
-        if (contentKey != null && scroll.value > 0) {
+    LaunchedEffect(scrollResetKey) {
+        if (scrollResetKey != null && scroll.value > 0) {
             scroll.scrollTo(0)
         }
     }
@@ -316,7 +379,9 @@ fun NPage(
                         }
                     }
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -333,35 +398,7 @@ fun NPage(
                     }
                 }
             }
-            if (contentKey == null) {
-                content()
-            } else {
-                val forward by rememberUpdatedState(contentForward)
-                AnimatedContent(
-                    targetState = contentKey,
-                    transitionSpec = {
-                        val dir = if (forward) 1 else -1
-                        (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
-                            NativeMotion.fadeIn(190)).togetherWith(
-                            slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
-                                NativeMotion.fadeOut(130)
-                        ).using(SizeTransform(clip = false))
-                    },
-                    label = "npage-subcontent",
-                ) { state ->
-                    // Key the sub-composition by the animated target. Without it both sides of
-                    // the transition render the same composition, which lint reports as
-                    // UnusedContentLambdaTargetStateParameter and which also makes the slide
-                    // animate two identical frames.
-                    key(state) {
-                        Column(
-                            Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                            content = content,
-                        )
-                    }
-                }
-            }
+            content()
         }
     }
 }
@@ -401,17 +438,21 @@ fun NButton(
     haptic: NativeButtonHaptic = if (primary) NativeButtonHaptic.Submit else NativeButtonHaptic.Utility,
 ) {
     val c = LocalNativeColors.current
+    val reduced = LocalLiquidGlassReducedMotion.current
     val progress = liquidGlassThemeProgress()
-    val surfaceColor = if (primary) {
+    val targetSurfaceColor = if (primary) {
         c.brand.copy(alpha = if (enabled) 0.86f else 0.35f)
     } else {
         c.surface.copy(alpha = if (enabled) (0.48f - 0.10f * progress) else 0.20f)
     }
-    val textColor = if (primary) {
+    val targetTextColor = if (primary) {
         c.onBrand.copy(alpha = if (enabled) 1f else 0.65f)
     } else {
         c.ink.copy(alpha = if (enabled) 1f else 0.45f)
     }
+    val colorSpec = if (reduced) snap<Color>() else tween<Color>(140)
+    val surfaceColor by animateColorAsState(targetSurfaceColor, colorSpec, label = "nButtonSurface")
+    val textColor by animateColorAsState(targetTextColor, colorSpec, label = "nButtonText")
     NativeGlassButton(
         onClick = onClick,
         modifier = modifier,
@@ -450,9 +491,14 @@ internal fun NativeGlassButton(
     val commitRelease = NativePressFeedback(source, enabled, haptic)
     if (LocalNativeStyle.current == "modern") {
         val c = LocalNativeColors.current
+        val reduced = LocalLiquidGlassReducedMotion.current
         val pressed by source.collectIsPressedAsState()
         val scale = rememberPressScale(pressed, NativeMotion.PressRow, enabled)
-        val borderColor = c.border.copy(alpha = if (enabled) 0.52f else 0.22f)
+        val borderColor by animateColorAsState(
+            targetValue = c.border.copy(alpha = if (enabled) 0.52f else 0.22f),
+            animationSpec = if (reduced) snap() else tween(140),
+            label = "nButtonModernBorder",
+        )
         Row(
             modifier = modifier
                 .nativeScale(scale)
@@ -685,14 +731,26 @@ private fun Modifier.nativeTranslucentCard(
 @Composable
 fun NCard(
     modifier: Modifier = Modifier,
+    animateSize: Boolean = false,
+    verticalSpacing: Dp = 12.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val reduced = LocalLiquidGlassReducedMotion.current
     Column(
         modifier
             .fillMaxWidth()
             .nativeGlassCard(22)
+            .then(
+                if (animateSize) {
+                    Modifier.animateContentSize(
+                        animationSpec = if (reduced) snap() else NativeMotion.expand(),
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = if (verticalSpacing > 0.dp) Arrangement.spacedBy(verticalSpacing) else Arrangement.Top,
         content = content,
     )
 }
@@ -1108,7 +1166,7 @@ fun nativeOpenLink(context: android.content.Context, url: String) {
 }
 
 @Composable
-fun NOpenLink(label: String, url: String) {
+fun NOpenLink(label: String, url: String, trailing: String = "") {
     val context = LocalContext.current
-    NRow(label, trailingIcon = "external", onClick = { nativeOpenLink(context, url) })
+    NRow(label, trailing = trailing, trailingIcon = "external", onClick = { nativeOpenLink(context, url) })
 }

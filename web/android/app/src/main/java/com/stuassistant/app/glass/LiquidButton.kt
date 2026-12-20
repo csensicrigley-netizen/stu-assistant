@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -54,11 +55,17 @@ fun LiquidButton(
     val animationScope = rememberCoroutineScope()
     val reducedMotion = LocalLiquidGlassReducedMotion.current
 
-    val interactiveHighlight = remember(animationScope, reducedMotion, enabled) {
+    val interactiveHighlight = remember(animationScope, reducedMotion) {
         InteractiveHighlight(
             animationScope = animationScope,
             reducedMotion = reducedMotion,
         )
+    }
+
+    LaunchedEffect(interactiveHighlight, enabled) {
+        if (!enabled) {
+            interactiveHighlight.releaseIfPressed()
+        }
     }
 
     Row(
@@ -117,10 +124,10 @@ fun LiquidButton(
                 onClick = onClick
             )
             .then(
-                if (isInteractive && enabled) {
+                if (isInteractive) {
                     Modifier
                         .then(interactiveHighlight.modifier)
-                        .then(interactiveHighlight.gestureModifier)
+                        .then(if (enabled) interactiveHighlight.gestureModifier else Modifier)
                 } else {
                     Modifier
                 }
