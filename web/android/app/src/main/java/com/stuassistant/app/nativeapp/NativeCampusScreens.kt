@@ -822,33 +822,77 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
     val context = LocalContext.current
 
     val utilitySectionNote = when {
-        s.campusNetwork.isCampusDirect -> "校内可用"
-        s.campusNetwork.isOffCampusDirect -> "校外需 WebVPN"
+        s.campusNetwork.isCampusDirect -> "校内"
+        s.campusNetwork.isOffCampusDirect -> "校外"
         s.campusNetwork.isCaptivePortal -> "待认证"
-        else -> "需校园网"
+        s.campusNetwork.isOffline -> "离线"
+        else -> "校内网"
     }
+    val preferWebVpn = s.campusNetwork.isOffCampusDirect ||
+        s.campusNetwork.isProxyInterfered ||
+        s.campusNetwork.environment == com.stuassistant.app.nativeapp.local.CampusEnvironment.LIMITED_OR_UNREACHABLE
     CampusSection("宿舍水电", utilitySectionNote, icon = "bolt") {
         NCard {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                NIconBadge("bolt")
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    NText("查电费、看读数、自助缴费", 16, bold = true)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NIconBadge("bolt", sizeDp = 38, iconDp = 19)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    NText("水电查询与缴费", 16, bold = true, maxLines = 1, softWrap = false)
                     CampusIntranetHintLabel(s.campusNetwork)
                 }
             }
-            NText("学校的水电系统只在校园网内开放。在宿舍或教学区连上校园 Wi-Fi 可直接打开；在校外，先登录 WebVPN，再从 WebVPN 门户进入。", 14, muted = true)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (s.campusNetwork.isOffCampusDirect) {
-                    NButton("经 WebVPN 访问", { nativeOpenLink(context, NativeStore.WEBVPN_URL) }, primary = true, haptic = NativeButtonHaptic.Navigation)
-                    NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, haptic = NativeButtonHaptic.Navigation)
-                    NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (preferWebVpn) {
+                    NButton(
+                        label = "经 WebVPN 访问",
+                        onClick = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NButton(
+                            label = "水电查询",
+                            onClick = { nativeOpenLink(context, "http://power.stu.edu.cn/") },
+                            modifier = Modifier.weight(1f),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                        NButton(
+                            label = "缴费平台",
+                            onClick = { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") },
+                            modifier = Modifier.weight(1f),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
                 } else {
-                    NButton("水电查询", { nativeOpenLink(context, "http://power.stu.edu.cn/") }, primary = true, haptic = NativeButtonHaptic.Navigation)
-                    NButton("缴费平台", { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") }, haptic = NativeButtonHaptic.Navigation)
-                    NButton("WebVPN", { nativeOpenLink(context, NativeStore.WEBVPN_URL) }, haptic = NativeButtonHaptic.Navigation)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NButton(
+                            label = "水电查询",
+                            onClick = { nativeOpenLink(context, "http://power.stu.edu.cn/") },
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                        NButton(
+                            label = "缴费平台",
+                            onClick = { nativeOpenLink(context, "http://192.168.48.49:8080/hpao/main") },
+                            modifier = Modifier.weight(1f),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
+                    if (!s.campusNetwork.isCampusDirect) {
+                        NButton(
+                            label = "WebVPN 入口",
+                            onClick = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                            modifier = Modifier.fillMaxWidth(),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
                 }
             }
-            NText("两个页面都是学校的 HTTP 地址，登录时注意确认地址栏。助手只帮你打开入口，不读取账单，也不会代你付款。", 12, muted = true)
         }
     }
 
