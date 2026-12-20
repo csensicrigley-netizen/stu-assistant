@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
@@ -731,6 +732,7 @@ private fun Modifier.nativeTranslucentCard(
 fun NCard(
     modifier: Modifier = Modifier,
     animateSize: Boolean = false,
+    verticalSpacing: Dp = 12.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
@@ -748,7 +750,7 @@ fun NCard(
                 },
             )
             .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = if (verticalSpacing > 0.dp) Arrangement.spacedBy(verticalSpacing) else Arrangement.Top,
         content = content,
     )
 }

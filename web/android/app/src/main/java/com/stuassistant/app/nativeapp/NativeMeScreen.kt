@@ -545,13 +545,15 @@ fun NativeMeScreen(
                     }
                 }
                 MeSectionHeader("隐私", "shield")
-                NCard(animateSize = true) {
+                NCard(animateSize = true, verticalSpacing = 0.dp) {
                     NRow(
                         title = "数据仅存本机",
                         subtitle = "AES-256 加密 · 禁用云备份 · 只读访问",
                         leadingIcon = "shield",
                     )
+                    Spacer(Modifier.height(12.dp))
                     NDivider()
+                    Spacer(Modifier.height(12.dp))
                     NRow(
                         title = "隐私与网络详情",
                         trailing = if (privacyExpanded) "收起" else "展开",
@@ -565,7 +567,9 @@ fun NativeMeScreen(
                         exit = if (reduced) ExitTransition.None else shrinkVertically(NativeMotion.collapse()) + NativeMotion.fadeOut(120),
                     ) {
                         Column(
-                            Modifier.fillMaxWidth(),
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             NDivider()

@@ -93,6 +93,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.drawBackdrop
@@ -134,7 +135,7 @@ private enum class MorphActionSlot {
 private fun resolveCapsulePhase(state: AppUpdateState, showVerifiedBeat: Boolean): UpdateCapsulePhase = when {
     showVerifiedBeat -> UpdateCapsulePhase.VERIFIED
     state.phase == AppUpdatePhase.VERIFYING -> UpdateCapsulePhase.VERIFYING
-    state.downloadedBytes <= 0L && state.progressFraction == null -> UpdateCapsulePhase.CONNECTING
+    state.downloadedBytes <= 0L -> UpdateCapsulePhase.CONNECTING
     else -> UpdateCapsulePhase.DOWNLOADING
 }
 
@@ -417,6 +418,7 @@ private fun LiquidProgressCapsule(
     }
 
     // Strictly 0 rememberInfiniteTransition calls when reduced == true or in VERIFIED beat.
+    val isIndeterminateDownload = visualPhase == UpdateCapsulePhase.DOWNLOADING && progressFraction == null
     val needsInfinite = !reduced && (
         visualPhase == UpdateCapsulePhase.CONNECTING ||
             visualPhase == UpdateCapsulePhase.DOWNLOADING ||
@@ -428,7 +430,7 @@ private fun LiquidProgressCapsule(
     val scanState: State<Float>?
     if (needsInfinite) {
         val infinite = rememberInfiniteTransition(label = "liquidCapsuleLoop")
-        cometState = if (visualPhase == UpdateCapsulePhase.CONNECTING) {
+        cometState = if (visualPhase == UpdateCapsulePhase.CONNECTING || isIndeterminateDownload) {
             infinite.animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
@@ -441,7 +443,7 @@ private fun LiquidProgressCapsule(
         } else {
             null
         }
-        sheenState = if (visualPhase == UpdateCapsulePhase.DOWNLOADING) {
+        sheenState = if (visualPhase == UpdateCapsulePhase.DOWNLOADING && !isIndeterminateDownload) {
             infinite.animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
@@ -454,7 +456,7 @@ private fun LiquidProgressCapsule(
         } else {
             null
         }
-        bloomPulseState = if (visualPhase == UpdateCapsulePhase.DOWNLOADING) {
+        bloomPulseState = if (visualPhase == UpdateCapsulePhase.DOWNLOADING && !isIndeterminateDownload) {
             infinite.animateFloat(
                 initialValue = 0.36f,
                 targetValue = 0.50f,
@@ -597,184 +599,178 @@ private fun LiquidProgressCapsule(
                 onDrawBehind {
                     if (w <= 0f || h <= 0f) return@onDrawBehind
 
-                    when (visualPhase) {
-                        UpdateCapsulePhase.CONNECTING -> {
-                            clipPath(capsulePath) {
-                                if (reduced || cometState == null) {
-                                    val pillW = (w * 0.36f).coerceIn(h, w)
+                    if (visualPhase == UpdateCapsulePhase.CONNECTING || isIndeterminateDownload) {
+                        clipPath(capsulePath) {
+                            if (reduced || cometState == null) {
+                                val pillW = (w * 0.36f).coerceIn(h, w)
+                                drawRoundRect(
+                                    color = c.brand.copy(alpha = 0.22f),
+                                    topLeft = Offset.Zero,
+                                    size = Size(pillW, h),
+                                    cornerRadius = corner,
+                                )
+                            } else {
+                                val t = cometState.value.coerceIn(0f, 1f)
+                                val head = ProgressCometEasing.transform(t)
+                                val tailT = ((t - 0.28f) / 0.72f).coerceIn(0f, 1f)
+                                val tail = ProgressCometEasing.transform(tailT)
+                                val startX = (tail * w).coerceIn(0f, w)
+                                val endX = (head * w).coerceIn(startX, w)
+                                val pillW = endX - startX
+                                if (pillW > 1f) {
                                     drawRoundRect(
-                                        color = c.brand.copy(alpha = 0.22f),
-                                        topLeft = Offset.Zero,
+                                        brush = connectingBrush,
+                                        topLeft = Offset(startX, 0f),
                                         size = Size(pillW, h),
                                         cornerRadius = corner,
                                     )
-                                } else {
-                                    val t = cometState.value.coerceIn(0f, 1f)
-                                    val head = ProgressCometEasing.transform(t)
-                                    val tailT = ((t - 0.28f) / 0.72f).coerceIn(0f, 1f)
-                                    val tail = ProgressCometEasing.transform(tailT)
-                                    val startX = (tail * w).coerceIn(0f, w)
-                                    val endX = (head * w).coerceIn(startX, w)
-                                    val pillW = endX - startX
-                                    if (pillW > 1f) {
-                                        drawRoundRect(
-                                            brush = connectingBrush,
-                                            topLeft = Offset(startX, 0f),
-                                            size = Size(pillW, h),
-                                            cornerRadius = corner,
-                                        )
-                                    }
                                 }
                             }
                         }
+                    } else {
+                        val frac = fillFractionState.value.coerceIn(0f, 1f)
+                        val fillW = (w * frac).coerceIn(0f, w)
+                        val tintT = verifiedTintState.value.coerceIn(0f, 1f)
+                        val baseColor = if (tintT > 0.001f) lerp(c.brand, tones.leaf, tintT) else c.brand
+                        val tailColor = lerp(baseColor, Color.Black, 0.12f)
+                        val leadColor = lerp(baseColor, Color.White, 0.22f)
 
-                        UpdateCapsulePhase.DOWNLOADING,
-                        UpdateCapsulePhase.VERIFYING,
-                        UpdateCapsulePhase.VERIFIED -> {
-                            val frac = fillFractionState.value.coerceIn(0f, 1f)
-                            val fillW = (w * frac).coerceIn(0f, w)
-                            val tintT = verifiedTintState.value.coerceIn(0f, 1f)
-                            val baseColor = if (tintT > 0.001f) lerp(c.brand, tones.leaf, tintT) else c.brand
-                            val tailColor = lerp(baseColor, c.ink, 0.10f)
-                            val leadColor = lerp(baseColor, Color.White, 0.22f)
+                        if (fillW > 0.5f) {
+                            clipPath(capsulePath) {
+                                val fillBrush = Brush.horizontalGradient(
+                                    colorStops = arrayOf(
+                                        0.0f to tailColor,
+                                        0.72f to baseColor,
+                                        1.0f to leadColor,
+                                    ),
+                                    startX = 0f,
+                                    endX = fillW.coerceAtLeast(1f),
+                                )
+                                drawRect(
+                                    brush = fillBrush,
+                                    topLeft = Offset.Zero,
+                                    size = Size(fillW, h),
+                                )
+                                // Top cylindrical glass bevel + bottom internal bounce rim.
+                                drawRect(
+                                    brush = bevelBrush,
+                                    topLeft = Offset.Zero,
+                                    size = Size(fillW, h * 0.45f),
+                                )
+                                drawRect(
+                                    brush = bottomBounceBrush,
+                                    topLeft = Offset(0f, h * 0.78f),
+                                    size = Size(fillW, h * 0.22f),
+                                )
 
-                            if (fillW > 0.5f) {
-                                clipPath(capsulePath) {
-                                    val fillBrush = Brush.horizontalGradient(
-                                        colorStops = arrayOf(
-                                            0.0f to tailColor,
-                                            0.72f to baseColor,
-                                            1.0f to leadColor,
-                                        ),
-                                        startX = 0f,
-                                        endX = fillW.coerceAtLeast(1f),
-                                    )
-                                    drawRect(
-                                        brush = fillBrush,
-                                        topLeft = Offset.Zero,
-                                        size = Size(fillW, h),
-                                    )
-                                    // Top cylindrical glass bevel + bottom internal bounce rim.
-                                    drawRect(
-                                        brush = bevelBrush,
-                                        topLeft = Offset.Zero,
-                                        size = Size(fillW, h * 0.45f),
-                                    )
-                                    drawRect(
-                                        brush = bottomBounceBrush,
-                                        topLeft = Offset(0f, h * 0.78f),
-                                        size = Size(fillW, h * 0.22f),
-                                    )
-
-                                    if (visualPhase == UpdateCapsulePhase.DOWNLOADING) {
-                                        // Soft breathing radial luminous leading-edge bloom + 1.5dp meniscus highlight.
-                                        if (frac in 0.03f..0.985f) {
-                                            val bloomAlpha = if (reduced) 0.28f else (bloomPulseState?.value ?: 0.42f)
-                                            val bloomRadius = (h * 0.85f).coerceAtLeast(1f)
-                                            val bloomBrush = Brush.radialGradient(
-                                                colors = listOf(
-                                                    Color.White.copy(alpha = bloomAlpha),
-                                                    leadColor.copy(alpha = bloomAlpha * 0.60f),
-                                                    Color.Transparent,
-                                                ),
-                                                center = Offset(fillW, h * 0.5f),
-                                                radius = bloomRadius,
-                                            )
-                                            drawCircle(
-                                                brush = bloomBrush,
-                                                radius = bloomRadius,
-                                                center = Offset(fillW, h * 0.5f),
-                                            )
-                                            drawRect(
-                                                brush = meniscusBrush,
-                                                topLeft = Offset((fillW - meniscusWidth * 0.5f).coerceAtLeast(0f), 0f),
-                                                size = Size(meniscusWidth, h),
-                                            )
-                                        }
-
-                                        // 20-degree diagonal glass specular sheen clipped to filled region.
-                                        if (fillW > h * 0.6f) {
-                                            val bandW = (w * 0.26f).coerceAtLeast(h * 1.2f)
-                                            clipRect(left = 0f, top = 0f, right = fillW, bottom = h) {
-                                                if (!reduced && sheenState != null) {
-                                                    val x = -bandW + (fillW + bandW * 2f) * sheenState.value
-                                                    val sheenBrush = Brush.linearGradient(
-                                                        colors = listOf(
-                                                            Color.Transparent,
-                                                            Color.White.copy(alpha = 0.24f),
-                                                            Color.Transparent,
-                                                        ),
-                                                        start = Offset(x - bandW * 0.5f, 0f),
-                                                        end = Offset(x + bandW * 0.5f + skewX, h),
-                                                    )
-                                                    drawRect(
-                                                        brush = sheenBrush,
-                                                        topLeft = Offset.Zero,
-                                                        size = Size(fillW, h),
-                                                    )
-                                                } else if (reduced) {
-                                                    val x = fillW * 0.52f
-                                                    val staticSheen = Brush.linearGradient(
-                                                        colors = listOf(
-                                                            Color.Transparent,
-                                                            Color.White.copy(alpha = 0.14f),
-                                                            Color.Transparent,
-                                                        ),
-                                                        start = Offset(x - bandW * 0.5f, 0f),
-                                                        end = Offset(x + bandW * 0.5f + skewX, h),
-                                                    )
-                                                    drawRect(
-                                                        brush = staticSheen,
-                                                        topLeft = Offset.Zero,
-                                                        size = Size(fillW, h),
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    } else if (visualPhase == UpdateCapsulePhase.VERIFYING && !reduced && scanState != null) {
-                                        // Dual-layer 20-degree crystalline scan shimmer across 100%-held capsule.
-                                        val haloW = (w * 0.42f).coerceAtLeast(h * 1.8f)
-                                        val coreW = (w * 0.18f).coerceAtLeast(h * 0.7f)
-                                        val center = -haloW + (w + haloW * 2f) * scanState.value
-                                        val haloBrush = Brush.linearGradient(
+                                if (visualPhase == UpdateCapsulePhase.DOWNLOADING) {
+                                    // Soft breathing radial luminous leading-edge bloom + 1.5dp meniscus highlight.
+                                    if (frac in 0.03f..0.985f) {
+                                        val bloomAlpha = if (reduced) 0.28f else (bloomPulseState?.value ?: 0.42f)
+                                        val bloomRadius = (h * 0.85f).coerceAtLeast(1f)
+                                        val bloomBrush = Brush.radialGradient(
                                             colors = listOf(
-                                                Color.Transparent,
-                                                Color.White.copy(alpha = 0.16f),
+                                                Color.White.copy(alpha = bloomAlpha),
+                                                leadColor.copy(alpha = bloomAlpha * 0.60f),
                                                 Color.Transparent,
                                             ),
-                                            start = Offset(center - haloW * 0.5f, 0f),
-                                            end = Offset(center + haloW * 0.5f + skewX, h),
+                                            center = Offset(fillW, h * 0.5f),
+                                            radius = bloomRadius,
                                         )
-                                        val coreBrush = Brush.linearGradient(
-                                            colors = listOf(
-                                                Color.Transparent,
-                                                Color.White.copy(alpha = 0.44f),
-                                                Color.Transparent,
-                                            ),
-                                            start = Offset(center - coreW * 0.5f, 0f),
-                                            end = Offset(center + coreW * 0.5f + skewX, h),
+                                        drawCircle(
+                                            brush = bloomBrush,
+                                            radius = bloomRadius,
+                                            center = Offset(fillW, h * 0.5f),
                                         )
-                                        drawRect(brush = haloBrush, topLeft = Offset.Zero, size = size)
-                                        drawRect(brush = coreBrush, topLeft = Offset.Zero, size = size)
-                                    } else if (visualPhase == UpdateCapsulePhase.VERIFIED) {
-                                        val seg = checkDrawAnim.value.coerceIn(0f, 1f)
-                                        val pop = checkPopScale.value
-                                        if (seg > 0.01f && checkTotalLen > 0f) {
-                                            checkDst.reset()
-                                            checkMeasure.getSegment(0f, checkTotalLen * seg, checkDst, true)
-                                            val iconScale = (checkIconPx / 24f) * pop
-                                            val left = (w - 24f * iconScale) * 0.5f
-                                            val top = (h - 24f * iconScale) * 0.5f
-                                            withTransform({
-                                                translate(left = left, top = top)
-                                                scale(scaleX = iconScale, scaleY = iconScale, pivot = Offset.Zero)
-                                            }) {
-                                                drawPath(
-                                                    path = checkDst,
-                                                    color = c.onBrand,
-                                                    style = checkStroke,
+                                        drawRect(
+                                            brush = meniscusBrush,
+                                            topLeft = Offset((fillW - meniscusWidth * 0.5f).coerceAtLeast(0f), 0f),
+                                            size = Size(meniscusWidth, h),
+                                        )
+                                    }
+
+                                    // 20-degree diagonal glass specular sheen clipped to filled region.
+                                    if (fillW > h * 0.6f) {
+                                        val bandW = (w * 0.26f).coerceAtLeast(h * 1.2f)
+                                        clipRect(left = 0f, top = 0f, right = fillW, bottom = h) {
+                                            if (!reduced && sheenState != null) {
+                                                val x = -bandW + (fillW + bandW * 2f) * sheenState.value
+                                                val sheenBrush = Brush.linearGradient(
+                                                    colors = listOf(
+                                                        Color.Transparent,
+                                                        Color.White.copy(alpha = 0.24f),
+                                                        Color.Transparent,
+                                                    ),
+                                                    start = Offset(x - bandW * 0.5f, 0f),
+                                                    end = Offset(x + bandW * 0.5f + skewX, h),
+                                                )
+                                                drawRect(
+                                                    brush = sheenBrush,
+                                                    topLeft = Offset.Zero,
+                                                    size = Size(fillW, h),
+                                                )
+                                            } else if (reduced) {
+                                                val x = fillW * 0.52f
+                                                val staticSheen = Brush.linearGradient(
+                                                    colors = listOf(
+                                                        Color.Transparent,
+                                                        Color.White.copy(alpha = 0.14f),
+                                                        Color.Transparent,
+                                                    ),
+                                                    start = Offset(x - bandW * 0.5f, 0f),
+                                                    end = Offset(x + bandW * 0.5f + skewX, h),
+                                                )
+                                                drawRect(
+                                                    brush = staticSheen,
+                                                    topLeft = Offset.Zero,
+                                                    size = Size(fillW, h),
                                                 )
                                             }
+                                        }
+                                    }
+                                } else if (visualPhase == UpdateCapsulePhase.VERIFYING && !reduced && scanState != null) {
+                                    // Dual-layer 20-degree crystalline scan shimmer across 100%-held capsule.
+                                    val haloW = (w * 0.42f).coerceAtLeast(h * 1.8f)
+                                    val coreW = (w * 0.18f).coerceAtLeast(h * 0.7f)
+                                    val center = -haloW + (w + haloW * 2f) * scanState.value
+                                    val haloBrush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = 0.16f),
+                                            Color.Transparent,
+                                        ),
+                                        start = Offset(center - haloW * 0.5f, 0f),
+                                        end = Offset(center + haloW * 0.5f + skewX, h),
+                                    )
+                                    val coreBrush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = 0.44f),
+                                            Color.Transparent,
+                                        ),
+                                        start = Offset(center - coreW * 0.5f, 0f),
+                                        end = Offset(center + coreW * 0.5f + skewX, h),
+                                    )
+                                    drawRect(brush = haloBrush, topLeft = Offset.Zero, size = size)
+                                    drawRect(brush = coreBrush, topLeft = Offset.Zero, size = size)
+                                } else if (visualPhase == UpdateCapsulePhase.VERIFIED) {
+                                    val seg = checkDrawAnim.value.coerceIn(0f, 1f)
+                                    val pop = checkPopScale.value
+                                    if (seg > 0.01f && checkTotalLen > 0f) {
+                                        checkDst.reset()
+                                        checkMeasure.getSegment(0f, checkTotalLen * seg, checkDst, true)
+                                        val iconScale = (checkIconPx / 24f) * pop
+                                        val left = (w - 24f * iconScale) * 0.5f
+                                        val top = (h - 24f * iconScale) * 0.5f
+                                        withTransform({
+                                            translate(left = left, top = top)
+                                            scale(scaleX = iconScale, scaleY = iconScale, pivot = Offset.Zero)
+                                        }) {
+                                            drawPath(
+                                                path = checkDst,
+                                                color = c.onBrand,
+                                                style = checkStroke,
+                                            )
                                         }
                                     }
                                 }
@@ -932,6 +928,7 @@ private fun BrowserFallbackLink(
     visible: Boolean,
     downloadUrl: String?,
     reduced: Boolean,
+    topPadding: Dp = 8.dp,
 ) {
     val context = LocalContext.current
     var cachedUrl by remember { mutableStateOf(downloadUrl) }
@@ -944,7 +941,9 @@ private fun BrowserFallbackLink(
     ) {
         val url = cachedUrl ?: return@AnimatedVisibility
         Box(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = topPadding),
             contentAlignment = Alignment.Center,
         ) {
             Box(
@@ -1202,7 +1201,7 @@ fun NativeUpdateSection(store: NativeStore) {
     val showBrowserLink = rel != null && (u.showBrowserFallback || u.phase == AppUpdatePhase.ERROR)
 
     MeSectionHeader("版本与更新", "spark")
-    NCard(animateSize = true) {
+    NCard(animateSize = true, verticalSpacing = 0.dp) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1252,7 +1251,9 @@ fun NativeUpdateSection(store: NativeStore) {
                     size = 13,
                     color = c.danger,
                     maxLines = 2,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    modifier = Modifier
+                        .padding(top = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
@@ -1264,7 +1265,9 @@ fun NativeUpdateSection(store: NativeStore) {
             exit = updateCollapseExit(reduced),
         ) {
             Column(
-                Modifier.fillMaxWidth(),
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 lastNotes.forEach { note ->
@@ -1280,12 +1283,14 @@ fun NativeUpdateSection(store: NativeStore) {
             showDismissButton = false,
             onDismiss = null,
             reduced = reduced,
+            modifier = Modifier.padding(top = 12.dp),
         )
 
         BrowserFallbackLink(
             visible = showBrowserLink,
             downloadUrl = (rel ?: cachedRelease)?.downloadUrl,
             reduced = reduced,
+            topPadding = 8.dp,
         )
     }
 }
@@ -1385,7 +1390,6 @@ fun NativeUpdatePrompt(
                                 animationSpec = if (reduced) snap() else NativeMotion.expand(),
                             )
                             .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Row(
                             Modifier
@@ -1436,7 +1440,9 @@ fun NativeUpdatePrompt(
                                     size = 12,
                                     color = c.danger,
                                     maxLines = 2,
-                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .semantics { liveRegion = LiveRegionMode.Polite },
                                 )
                             }
                         }
@@ -1447,7 +1453,9 @@ fun NativeUpdatePrompt(
                             exit = updateCollapseExit(reduced),
                         ) {
                             Column(
-                                Modifier.fillMaxWidth(),
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
                                 verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
                                 promptNotes.forEach { note ->
@@ -1463,12 +1471,14 @@ fun NativeUpdatePrompt(
                             showDismissButton = !active.mandatory,
                             onDismiss = { updater.dismissPrompt() },
                             reduced = reduced,
+                            modifier = Modifier.padding(top = 10.dp),
                         )
 
                         BrowserFallbackLink(
                             visible = showBrowserLink,
                             downloadUrl = active.downloadUrl,
                             reduced = reduced,
+                            topPadding = 6.dp,
                         )
                     }
                 }

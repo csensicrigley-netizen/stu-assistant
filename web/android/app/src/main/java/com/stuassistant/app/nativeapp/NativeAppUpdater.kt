@@ -1139,6 +1139,10 @@ class NativeAppUpdater internal constructor(
     }
 
     fun reportInstallerLaunchFailed() {
+        synchronized(stateLock) {
+            awaitingInstallPermission = false
+        }
+        platform.clearPendingInstall()
         updateState {
             val keepReady = !it.verifiedApkPath.isNullOrBlank() && File(it.verifiedApkPath).isFile
             it.copy(
