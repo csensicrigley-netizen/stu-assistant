@@ -98,8 +98,10 @@ class NativeAppUpdaterInstrumentedTest {
             ?.let { File(it).apply { mkdirs() } }
 
         val sampleTotalBytes = 19_293_798L // 18.4 MB
-        val sample48Bytes = 9_261_024L // 48% · 8.8 MB / 18.4 MB
-        val sample64Bytes = 12_348_031L // 64% · 11.8 MB / 18.4 MB
+        val sample48Bytes = 9_261_024L // 48% · 8.8 / 18.4 MB
+        val sample64Bytes = 12_348_031L // 64% · 11.8 / 18.4 MB
+        val sampleSpeed48 = (3.2 * 1024 * 1024).toLong() // 3.2 MB/s
+        val sampleSpeed64 = (3.6 * 1024 * 1024).toLong() // 3.6 MB/s
         val sampleRelease = AppUpdateRelease(
             versionName = "1.3.0",
             versionCode = 75L,
@@ -107,7 +109,7 @@ class NativeAppUpdaterInstrumentedTest {
             downloadUrl = "https://stu.oyishi.asia/download/stu-assistant.apk",
             notes = listOf(
                 "支持应用内一键下载与签名完整性校验",
-                "优化更新卡片零跳动过渡与液态玻璃进度条",
+                "优化更新卡片零跳动过渡与液态玻璃进度胶囊",
             ),
             mandatory = false,
             expectedSizeBytes = sampleTotalBytes,
@@ -128,16 +130,7 @@ class NativeAppUpdaterInstrumentedTest {
                 updater = activity.storeForTests.updater
             }
 
-            fun driveAndCapture(state: AppUpdateState, expectedText: String, screenshotName: String, settleMs: Long = 350L) {
-                updater.setStateForTesting(state)
-                awaitCondition("Expected UI text '$expectedText' not rendered") {
-                    findVisibleNode { node ->
-                        node.text?.toString()?.contains(expectedText) == true ||
-                            node.contentDescription?.toString()?.contains(expectedText) == true
-                    } != null
-                }
-                instrumentation.waitForIdleSync()
-                SystemClock.sleep(settleMs)
+            fun captureScreenshot(screenshotName: String) {
                 if (captureDir != null) {
                     val shot = instrumentation.uiAutomation.takeScreenshot()
                     if (shot != null) {
@@ -152,14 +145,34 @@ class NativeAppUpdaterInstrumentedTest {
                 }
             }
 
-            // 1) Floating NativeUpdatePrompt on home screen: AVAILABLE & DOWNLOADING (64%).
+            fun driveAndCapture(
+                state: AppUpdateState,
+                expectedTexts: List<String>,
+                screenshotName: String,
+                settleMs: Long = 360L,
+            ) {
+                updater.setStateForTesting(state)
+                expectedTexts.forEach { expectedText ->
+                    awaitCondition("Expected UI text '$expectedText' not rendered") {
+                        findVisibleNode { node ->
+                            node.text?.toString()?.contains(expectedText) == true ||
+                                node.contentDescription?.toString()?.contains(expectedText) == true
+                        } != null
+                    }
+                }
+                instrumentation.waitForIdleSync()
+                SystemClock.sleep(settleMs)
+                captureScreenshot(screenshotName)
+            }
+
+            // 1) Floating NativeUpdatePrompt on home screen: AVAILABLE & DOWNLOADING (64% + 3.6 MB/s + ×).
             driveAndCapture(
                 state = AppUpdateState(
                     phase = AppUpdatePhase.AVAILABLE,
                     release = sampleRelease,
                     promptVisible = true,
                 ),
-                expectedText = "新版本 1.3.0",
+                expectedTexts = listOf("新版本 1.3.0", "立即更新"),
                 screenshotName = "01_prompt_available.png",
             )
             driveAndCapture(
@@ -168,14 +181,15 @@ class NativeAppUpdaterInstrumentedTest {
                     release = sampleRelease,
                     downloadedBytes = sample64Bytes,
                     totalBytes = sampleTotalBytes,
+                    bytesPerSecond = sampleSpeed64,
                     promptVisible = true,
                 ),
-                expectedText = "64%",
+                expectedTexts = listOf("64%", "3.6 MB/s", "取消下载"),
                 screenshotName = "02_prompt_downloading_64.png",
                 settleMs = 420L,
             )
 
-            // Hide floating prompt cleanly before opening About -> NativeUpdateSection.
+            // Hide floating prompt cleanly before opening Me -> About -> NativeUpdateSection.
             updater.setStateForTesting(
                 AppUpdateState(
                     phase = AppUpdatePhase.IDLE,
@@ -186,12 +200,16 @@ class NativeAppUpdaterInstrumentedTest {
             instrumentation.waitForIdleSync()
             SystemClock.sleep(220L)
 
-            // 2) Navigate to 我的 -> 关于 STU 助手.
+            // 2) Navigate to 我的, capture cleaned-up Me overview, then open 关于 STU 助手.
             tap(meTabBounds)
             val aboutRowBounds = awaitBoundsWithScroll("Row '关于 STU 助手' never appeared") { node ->
                 node.text?.toString()?.contains("关于 STU 助手") == true ||
                     node.contentDescription?.toString()?.contains("关于 STU 助手") == true
             }
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(280L)
+            captureScreenshot("07_me_overview.png")
+
             tap(aboutRowBounds)
             awaitCondition("About page updater card never appeared") {
                 findVisibleNode { it.text?.toString()?.contains("版本与更新") == true } != null
@@ -205,7 +223,7 @@ class NativeAppUpdaterInstrumentedTest {
                     release = null,
                     promptVisible = false,
                 ),
-                expectedText = "支持应用内检测与一键下载安装。",
+                expectedTexts = listOf("当前版本", "检查更新"),
                 screenshotName = "00_about_idle.png",
             )
             val idleButtonBounds = awaitBounds("Idle '检查更新' button not found") {
@@ -218,7 +236,7 @@ class NativeAppUpdaterInstrumentedTest {
                     manualCheckCompleted = true,
                     promptVisible = false,
                 ),
-                expectedText = "当前已经是最新版本。",
+                expectedTexts = listOf("已是最新", "检查更新"),
                 screenshotName = "00b_about_uptodate.png",
             )
             val upToDateButtonBounds = awaitBounds("Up-to-date '检查更新' button not found") {
@@ -236,7 +254,7 @@ class NativeAppUpdaterInstrumentedTest {
                     release = sampleRelease,
                     promptVisible = false,
                 ),
-                expectedText = "一键更新 1.3.0",
+                expectedTexts = listOf("立即更新"),
                 screenshotName = "03_about_available.png",
             )
             driveAndCapture(
@@ -245,9 +263,10 @@ class NativeAppUpdaterInstrumentedTest {
                     release = sampleRelease,
                     downloadedBytes = sample48Bytes,
                     totalBytes = sampleTotalBytes,
+                    bytesPerSecond = sampleSpeed48,
                     promptVisible = false,
                 ),
-                expectedText = "48% · 8.8 MB / 18.4 MB",
+                expectedTexts = listOf("8.8 / 18.4 MB · 3.2 MB/s", "48%", "取消下载"),
                 screenshotName = "04_about_downloading_48.png",
                 settleMs = 420L,
             )
@@ -259,7 +278,7 @@ class NativeAppUpdaterInstrumentedTest {
                     totalBytes = sampleTotalBytes,
                     promptVisible = false,
                 ),
-                expectedText = "正在校验安装包完整性与签名…",
+                expectedTexts = listOf("校验安装包…"),
                 screenshotName = "05_about_verifying.png",
             )
             driveAndCapture(
@@ -271,8 +290,9 @@ class NativeAppUpdaterInstrumentedTest {
                     showBrowserFallback = true,
                     promptVisible = false,
                 ),
-                expectedText = "立即安装 1.3.0",
+                expectedTexts = listOf("立即安装", "改用浏览器下载"),
                 screenshotName = "06_about_ready_fallback.png",
+                settleMs = 420L,
             )
         } finally {
             scenario.close()

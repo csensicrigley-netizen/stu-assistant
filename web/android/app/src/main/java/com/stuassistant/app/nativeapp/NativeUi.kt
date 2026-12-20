@@ -7,6 +7,7 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -729,12 +730,23 @@ private fun Modifier.nativeTranslucentCard(
 @Composable
 fun NCard(
     modifier: Modifier = Modifier,
+    animateSize: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val reduced = LocalLiquidGlassReducedMotion.current
     Column(
         modifier
             .fillMaxWidth()
             .nativeGlassCard(22)
+            .then(
+                if (animateSize) {
+                    Modifier.animateContentSize(
+                        animationSpec = if (reduced) snap() else NativeMotion.expand(),
+                    )
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         content = content,
@@ -1152,7 +1164,7 @@ fun nativeOpenLink(context: android.content.Context, url: String) {
 }
 
 @Composable
-fun NOpenLink(label: String, url: String) {
+fun NOpenLink(label: String, url: String, trailing: String = "") {
     val context = LocalContext.current
-    NRow(label, trailingIcon = "external", onClick = { nativeOpenLink(context, url) })
+    NRow(label, trailing = trailing, trailingIcon = "external", onClick = { nativeOpenLink(context, url) })
 }
