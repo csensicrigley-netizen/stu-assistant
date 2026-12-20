@@ -272,7 +272,6 @@ export function Landing({
               <motion.a
                 className="ld-btn ld-btn--outline"
                 href={apkUrl}
-                download
                 whileHover={ctaHover}
                 whileTap={ctaTap}
                 transition={SPRING}

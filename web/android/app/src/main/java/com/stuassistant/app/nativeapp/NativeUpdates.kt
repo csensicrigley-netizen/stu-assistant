@@ -927,19 +927,23 @@ private fun DownloadCapsuleLabels(
 private fun BrowserFallbackLink(
     visible: Boolean,
     downloadUrl: String?,
+    versionCode: Long = 0L,
     reduced: Boolean,
     topPadding: Dp = 8.dp,
 ) {
     val context = LocalContext.current
     var cachedUrl by remember { mutableStateOf(downloadUrl) }
+    var cachedCode by remember { mutableLongStateOf(versionCode) }
     if (!downloadUrl.isNullOrBlank()) cachedUrl = downloadUrl
+    if (versionCode > 0L) cachedCode = versionCode
 
     AnimatedVisibility(
         visible = visible && !cachedUrl.isNullOrBlank(),
         enter = updateExpandEnter(reduced),
         exit = updateCollapseExit(reduced),
     ) {
-        val url = cachedUrl ?: return@AnimatedVisibility
+        val rawUrl = cachedUrl ?: return@AnimatedVisibility
+        val url = if (cachedCode > 0L && !rawUrl.contains('?')) "$rawUrl?v=$cachedCode" else rawUrl
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1198,7 +1202,11 @@ fun NativeUpdateSection(store: NativeStore) {
             u.phase == AppUpdatePhase.ERROR
         )
 
-    val showBrowserLink = rel != null && (u.showBrowserFallback || u.phase == AppUpdatePhase.ERROR)
+    val showBrowserLink = (rel ?: cachedRelease) != null && (
+        u.showBrowserFallback ||
+            u.phase == AppUpdatePhase.READY_TO_INSTALL ||
+            u.phase == AppUpdatePhase.ERROR
+        )
 
     MeSectionHeader("版本与更新", "spark")
     NCard(animateSize = true, verticalSpacing = 0.dp) {
@@ -1289,6 +1297,7 @@ fun NativeUpdateSection(store: NativeStore) {
         BrowserFallbackLink(
             visible = showBrowserLink,
             downloadUrl = (rel ?: cachedRelease)?.downloadUrl,
+            versionCode = (rel ?: cachedRelease)?.versionCode ?: 0L,
             reduced = reduced,
             topPadding = 8.dp,
         )
@@ -1372,7 +1381,9 @@ fun NativeUpdatePrompt(
 
         val promptNotes = remember(active.notes) { active.notes.take(3) }
         val showPromptNotes = promptNotes.isNotEmpty() && promptErrorText == null
-        val showBrowserLink = u.showBrowserFallback || u.phase == AppUpdatePhase.ERROR
+        val showBrowserLink = u.showBrowserFallback ||
+            u.phase == AppUpdatePhase.READY_TO_INSTALL ||
+            u.phase == AppUpdatePhase.ERROR
 
         CompositionLocalProvider(LocalNativeBackdrop provides backdrop) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
@@ -1477,6 +1488,7 @@ fun NativeUpdatePrompt(
                         BrowserFallbackLink(
                             visible = showBrowserLink,
                             downloadUrl = active.downloadUrl,
+                            versionCode = active.versionCode,
                             reduced = reduced,
                             topPadding = 6.dp,
                         )

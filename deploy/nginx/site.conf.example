@@ -94,7 +94,14 @@ server {
     }
 
     location /download/ {
-        expires 1h;
+        types {
+            application/vnd.android.package-archive apk;
+        }
+        default_type application/octet-stream;
+        add_header Content-Disposition 'attachment; filename="STU-assistant.apk"' always;
+        add_header Cache-Control "no-cache" always;
+        include snippets/stu-headers.conf;
+        try_files $uri =404;
     }
 
 

@@ -1296,7 +1296,6 @@ export function LandingGallery({
                   <motion.a
                     className="ld-btn ld-btn--outline"
                     href={apkUrl}
-                    download
                     style={{ borderRadius: 9999 }}
                     whileHover={reduceMotion ? undefined : { y: -1.5 }}
                     whileTap={reduceMotion ? undefined : PRESS}

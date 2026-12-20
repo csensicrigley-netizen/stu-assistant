@@ -1,7 +1,9 @@
 package com.stuassistant.app.nativeapp
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
@@ -53,6 +55,7 @@ internal const val UPDATE_PENDING_INSTALL_TTL_MS = 5L * 60L * 1000L
 internal const val UPDATE_STALE_APK_TTL_MS = 3L * 24L * 60L * 60L * 1000L
 private const val UPDATE_CACHE_DIR = "updates"
 private const val UPDATE_MIME_APK = "application/vnd.android.package-archive"
+private const val UPDATE_INSTALL_REQUEST_CODE = 0x5354
 private const val UPDATE_MAX_REDIRECTS = 3
 private const val UPDATE_PROGRESS_THROTTLE_MS = 80L
 private const val UPDATE_THROUGHPUT_WARMUP_MS = 150L
@@ -309,20 +312,66 @@ internal fun formatUpdateTransferMeta(
     return "$base · $speed"
 }
 
-internal fun buildApkInstallIntent(context: Context, apkFile: File): Intent {
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext?.findActivity()
+    else -> null
+}
+
+@Suppress("DEPRECATION")
+internal fun buildApkInstallIntent(
+    context: Context,
+    apkFile: File,
+    action: String = Intent.ACTION_VIEW,
+): Intent {
     val authority = "${context.packageName}.fileprovider"
     val uri = FileProvider.getUriForFile(context, authority, apkFile)
-    return Intent(Intent.ACTION_VIEW).apply {
+    return Intent(action).apply {
         setDataAndType(uri, UPDATE_MIME_APK)
+        clipData = ClipData.newRawUri("apk", uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+        putExtra(Intent.EXTRA_INSTALLER_PACKAGE_NAME, context.packageName)
+        if (context.findActivity() == null) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
     }
 }
 
+@Suppress("DEPRECATION")
 internal fun launchApkInstaller(context: Context, apkFile: File): Boolean {
     if (!apkFile.isFile) return false
     return runCatching {
-        context.startActivity(buildApkInstallIntent(context, apkFile))
+        val pm = context.packageManager
+        val installIntent = buildApkInstallIntent(context, apkFile, Intent.ACTION_INSTALL_PACKAGE)
+        val viewIntent = buildApkInstallIntent(context, apkFile, Intent.ACTION_VIEW)
+        val installTargets = pm.queryIntentActivities(installIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val viewTargets = pm.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+        val chosen = if (installTargets.isNotEmpty()) installIntent else viewIntent
+        val uri = chosen.data
+        if (uri != null) {
+            val packages = buildSet {
+                installTargets.forEach { it.activityInfo?.packageName?.let(::add) }
+                viewTargets.forEach { it.activityInfo?.packageName?.let(::add) }
+            }
+            for (pkg in packages) {
+                if (pkg.isNotBlank()) {
+                    runCatching {
+                        context.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+            }
+        }
+        val activity = context.findActivity()
+        if (activity != null) {
+            runCatching {
+                activity.startActivityForResult(chosen, UPDATE_INSTALL_REQUEST_CODE)
+            }.recoverCatching {
+                activity.startActivity(chosen)
+            }.getOrThrow()
+        } else {
+            context.startActivity(chosen)
+        }
         true
     }.getOrDefault(false)
 }
@@ -334,10 +383,13 @@ internal fun openUnknownSourcesSettings(context: Context): Boolean {
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             "package:${context.packageName}".toUri(),
         )
-        if (context !is Activity) {
+        val activity = context.findActivity()
+        if (activity != null) {
+            activity.startActivity(intent)
+        } else {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
         }
-        context.startActivity(intent)
         true
     }.getOrDefault(false)
 }
@@ -353,16 +405,18 @@ private fun ByteArray.toLowerHex(): String = buildString(size * 2) {
 @Suppress("DEPRECATION")
 private fun packageSignerSha256Set(info: PackageInfo?): Set<String> {
     if (info == null) return emptySet()
-    val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val signingInfo = info.signingInfo ?: return emptySet()
-        if (signingInfo.hasMultipleSigners()) {
-            signingInfo.apkContentsSigners
-        } else {
-            signingInfo.signingCertificateHistory
+    val fromSigningInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        info.signingInfo?.let { signingInfo ->
+            if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
         }
     } else {
-        info.signatures
-    } ?: return emptySet()
+        null
+    }
+    val signatures = fromSigningInfo?.takeIf { it.isNotEmpty() } ?: info.signatures ?: return emptySet()
     return signatures.mapNotNull { sig ->
         runCatching {
             MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).toLowerHex()
@@ -437,13 +491,19 @@ internal class AndroidAppUpdatePlatform(
         currentVersionCode: Long,
     ): ApkVerificationResult {
         val pm = app.packageManager
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val primaryFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
         } else {
             PackageManager.GET_SIGNATURES
         }
-        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
-            ?: return ApkVerificationResult.Invalid("无法解析安装包")
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.PackageInfoFlags.of(primaryFlags.toLong()),
+            )
+        } else {
+            pm.getPackageArchiveInfo(apkFile.absolutePath, primaryFlags)
+        } ?: return ApkVerificationResult.Invalid("无法解析安装包")
         val installedPackage = app.packageName
         val archivePackage = archiveInfo.packageName.orEmpty()
         if (archivePackage != installedPackage) {
@@ -457,9 +517,26 @@ internal class AndroidAppUpdatePlatform(
         if (archiveVersionCode <= currentVersionCode) {
             return ApkVerificationResult.Invalid("安装包版本不高于当前版本")
         }
-        val installedInfo = runCatching { pm.getPackageInfo(installedPackage, flags) }.getOrNull()
-        val installedSigners = packageSignerSha256Set(installedInfo)
-        val archiveSigners = packageSignerSha256Set(archiveInfo)
+        val installedInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    installedPackage,
+                    PackageManager.PackageInfoFlags.of(primaryFlags.toLong()),
+                )
+            } else {
+                pm.getPackageInfo(installedPackage, primaryFlags)
+            }
+        }.getOrNull()
+        val installedSigners = packageSignerSha256Set(installedInfo).ifEmpty {
+            runCatching {
+                packageSignerSha256Set(pm.getPackageInfo(installedPackage, PackageManager.GET_SIGNATURES))
+            }.getOrDefault(emptySet())
+        }
+        val archiveSigners = packageSignerSha256Set(archiveInfo).ifEmpty {
+            runCatching {
+                packageSignerSha256Set(pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES))
+            }.getOrDefault(emptySet())
+        }
         if (installedSigners.isEmpty() || archiveSigners.isEmpty() || archiveSigners.none { it in installedSigners }) {
             return ApkVerificationResult.Invalid("安装包签名不一致")
         }

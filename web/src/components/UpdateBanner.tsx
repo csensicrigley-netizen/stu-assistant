@@ -152,7 +152,7 @@ export function UpdateBanner() {
         </button>
       ) : (
         <a
-          href={apkHref(info.apk)}
+          href={apkHref(info.apk, info.versionCode)}
           style={{
             flex: "0 0 auto",
             padding: "9px 14px",

@@ -1,16 +1,14 @@
 {
   "channel": "product",
-  "versionName": "1.2.4",
-  "versionCode": 72,
+  "versionName": "1.2.5",
+  "versionCode": 73,
   "apk": "/download/stu-assistant.apk",
   "notes": [
-    "校园网络环境自适应：智能区分校内直连、校外网络、Portal 待认证与 Clash/fake-IP 干扰，支持一键复制直连分流规则",
-    "切网无感恢复与轻量补拉：网络切换后自动补同步，仅在有延后源时使用非常驻 JobScheduler 静默补拉，零重后台驻留",
-    "交互与视觉打磨：主线程去卡顿、宿舍水电卡片对齐重做，延续 v1.2.3 应用内一键下载校验升级与液态进度胶囊"
+    "修复部分机型（含澎湃 OS、鸿蒙卓易通与 Android 14–17）安装器权限传递与签名兼容，补全 v1/v2/v3 全方案签名",
+    "修复网页与浏览器下载 APK 的 MIME 类型与缓存校验，避免下载包被识别为通用二进制文件导致无法安装",
+    "包含 v1.2.4 校园网络环境自适应、切网无感恢复与应用内一键下载校验升级"
   ],
   "mandatory": false,
-  "releasedAt": "2026-12-21T00:44:00+08:00",
-  "minSupported": "1.0.0",
-  "sha256": "8bc69409c2dcecee41e7697b20a5ae2da858b6843ac71cb44c17e5d18bf6f040",
-  "size": 12490690
+  "releasedAt": "2026-12-21T01:08:00+08:00",
+  "minSupported": "1.0.0"
 }

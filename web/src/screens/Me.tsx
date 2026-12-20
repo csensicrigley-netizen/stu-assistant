@@ -314,7 +314,7 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
       {!IS_NATIVE && (
         <Section title="安卓 App">
           <Magnetic pull={0.5}>
-            <a className="download" href="/download/stu-assistant.apk" download>
+            <a className="download" href={apkHref("/download/stu-assistant.apk")}>
               <span className="download__icon" aria-hidden="true">
                 <Icon name="monitor" size={20} />
               </span>
@@ -530,7 +530,7 @@ function UpdateSection() {
                 刷新页面
               </button>
             ) : (
-              <a className="btn btn--primary btn--sm" href={apkHref(info.apk)}>
+              <a className="btn btn--primary btn--sm" href={apkHref(info.apk, info.versionCode)}>
                 下载 {info.versionName}
               </a>
             )

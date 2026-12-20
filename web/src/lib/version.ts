@@ -14,8 +14,8 @@
  */
 import { api, apiBase, IS_NATIVE } from "./api";
 
-export const APP_VERSION_NAME = "1.2.4";
-export const APP_VERSION_CODE = 72;
+export const APP_VERSION_NAME = "1.2.5";
+export const APP_VERSION_CODE = 73;
 
 export type UpdateInfo = {
   versionName: string;
@@ -29,10 +29,14 @@ export type UpdateInfo = {
 
 const DISMISS_KEY = "stu.update.skip";
 
-/** 下载地址：网页版同源，App 里要拼上自己连的那个服务器地址。 */
-export function apkHref(path: string): string {
+/** 下载地址：网页版同源，App 里要拼上自己连的那个服务器地址；附带版本号绕过浏览器旧包缓存。 */
+export function apkHref(path: string, versionCode: number = APP_VERSION_CODE): string {
   const clean = path.startsWith("/") ? path : `/${path}`;
-  return IS_NATIVE ? `${apiBase()}${clean}` : clean;
+  const busted =
+    clean === "/download/stu-assistant.apk" && versionCode > 0
+      ? `${clean}?v=${versionCode}`
+      : clean;
+  return IS_NATIVE ? `${apiBase()}${busted}` : busted;
 }
 
 /**
