@@ -257,6 +257,10 @@ class CampusNetworkUiFormatTest {
             "校园网未认证",
             campusIntranetHintText(CampusNetworkSnapshot(environment = CampusEnvironment.CAMPUS_PRE_PORTAL)),
         )
+        assertEquals(
+            "正在检测校园网连接…",
+            campusIntranetHintText(CampusNetworkSnapshot(environment = CampusEnvironment.UNKNOWN, probing = true)),
+        )
 
         for (env in CampusEnvironment.entries) {
             val text = campusIntranetHintText(CampusNetworkSnapshot(environment = env))

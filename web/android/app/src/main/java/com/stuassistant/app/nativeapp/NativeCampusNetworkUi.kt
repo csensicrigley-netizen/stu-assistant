@@ -3,16 +3,31 @@ package com.stuassistant.app.nativeapp
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -21,12 +36,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -35,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.RoundedRectangle
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.nativeapp.local.CampusEnvironment
 import com.stuassistant.app.nativeapp.local.CampusFailureKind
 import com.stuassistant.app.nativeapp.local.CampusProbeReport
@@ -156,6 +175,7 @@ fun shouldShowBindPreflightCard(
 
 /** Pure calm helper text backing [CampusIntranetHintLabel] for campus-only intranet entrances. */
 fun campusIntranetHintText(snapshot: CampusNetworkSnapshot): String = when {
+    snapshot.probing && snapshot.environment == CampusEnvironment.UNKNOWN -> "正在检测校园网连接…"
     snapshot.isCampusDirect -> "校内直连可用"
     snapshot.isOffCampusDirect -> "校外模式 · 建议经学校 WebVPN 访问"
     snapshot.isCaptivePortal -> "校园网未认证"
@@ -507,11 +527,39 @@ fun copyDirectProxyRuleToClipboard(context: Context): Boolean = runCatching {
 }.getOrDefault(false)
 
 // =============================================================================
-// Reusable Compose components
+// Reusable Compose components & motion helpers
 // =============================================================================
 
+internal fun campusExpandEnter(reduced: Boolean): EnterTransition =
+    if (reduced) EnterTransition.None
+    else expandVertically(animationSpec = NativeMotion.expand()) + NativeMotion.fadeIn(180)
+
+internal fun campusCollapseExit(reduced: Boolean): ExitTransition =
+    if (reduced) ExitTransition.None
+    else shrinkVertically(animationSpec = NativeMotion.collapse()) + NativeMotion.fadeOut(130)
+
 @Composable
-private fun environmentAccentColor(snapshot: CampusNetworkSnapshot): Color {
+internal fun rememberSubtlePulseAlpha(
+    active: Boolean,
+    reduced: Boolean,
+    label: String,
+): Float {
+    if (!active || reduced) return 1f
+    val transition = rememberInfiniteTransition(label = label)
+    val alpha by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.42f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "$label-alpha",
+    )
+    return alpha
+}
+
+@Composable
+internal fun environmentAccentColor(snapshot: CampusNetworkSnapshot): Color {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
     return when {
@@ -525,12 +573,109 @@ private fun environmentAccentColor(snapshot: CampusNetworkSnapshot): Color {
     }
 }
 
+@Composable
+private fun CampusNetworkActionButtons(
+    recheckLabel: String,
+    recheckEnabled: Boolean,
+    onRecheck: () -> Unit,
+    offerRule: Boolean,
+    copied: Boolean,
+    onCopyRule: () -> Unit,
+    offerWebVpn: Boolean,
+    onOpenWebVpn: () -> Unit,
+) {
+    val copyLabel = if (copied) "已复制直连规则" else "复制直连规则"
+    when {
+        offerRule && offerWebVpn -> {
+            Column(
+                Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NButton(
+                    label = copyLabel,
+                    onClick = onCopyRule,
+                    primary = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    haptic = NativeButtonHaptic.Submit,
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    NButton(
+                        label = recheckLabel,
+                        onClick = onRecheck,
+                        enabled = recheckEnabled,
+                        modifier = Modifier.weight(1f),
+                        haptic = NativeButtonHaptic.Utility,
+                    )
+                    NButton(
+                        label = "打开 WebVPN",
+                        onClick = onOpenWebVpn,
+                        modifier = Modifier.weight(1f),
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                }
+            }
+        }
+        offerRule -> {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NButton(
+                    label = recheckLabel,
+                    onClick = onRecheck,
+                    enabled = recheckEnabled,
+                    modifier = Modifier.weight(1f),
+                    haptic = NativeButtonHaptic.Utility,
+                )
+                NButton(
+                    label = copyLabel,
+                    onClick = onCopyRule,
+                    primary = true,
+                    modifier = Modifier.weight(1f),
+                    haptic = NativeButtonHaptic.Submit,
+                )
+            }
+        }
+        offerWebVpn -> {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                NButton(
+                    label = recheckLabel,
+                    onClick = onRecheck,
+                    enabled = recheckEnabled,
+                    modifier = Modifier.weight(1f),
+                    haptic = NativeButtonHaptic.Utility,
+                )
+                NButton(
+                    label = "打开 WebVPN",
+                    onClick = onOpenWebVpn,
+                    modifier = Modifier.weight(1f),
+                    haptic = NativeButtonHaptic.Navigation,
+                )
+            }
+        }
+        else -> {
+            NButton(
+                label = recheckLabel,
+                onClick = onRecheck,
+                enabled = recheckEnabled,
+                modifier = Modifier.fillMaxWidth(),
+                haptic = NativeButtonHaptic.Utility,
+            )
+        }
+    }
+}
+
 /**
  * Calm preflight diagnostic card shown on bind screens ONLY when [shouldShowBindPreflightCard]
  * reports an offline, captive portal, proxy-interfered, unreachable, or maintenance condition.
  */
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
 fun CampusNetworkPreflightBanner(
     snapshot: CampusNetworkSnapshot,
     source: String,
@@ -542,11 +687,22 @@ fun CampusNetworkPreflightBanner(
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
-    val accent = if (snapshot.isOffline) c.muted else tones.amber
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val accent by animateColorAsState(
+        targetValue = if (snapshot.isOffline) c.muted else tones.amber,
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "preflight-accent",
+    )
+    val probeAlpha = rememberSubtlePulseAlpha(snapshot.probing, reduced, "preflight-probe")
     val offerRule = shouldOfferDirectProxyRule(snapshot, source)
     val offerWebVpn = shouldOfferWebVpn(snapshot, source)
     var copiedTick by remember { mutableIntStateOf(0) }
     val copied = copiedTick > 0
+    val triggerCopy: () -> Unit = {
+        if (onCopyDirectRule()) {
+            copiedTick++
+        }
+    }
     LaunchedEffect(copiedTick) {
         if (copiedTick > 0) {
             delay(2_600)
@@ -555,55 +711,55 @@ fun CampusNetworkPreflightBanner(
     }
 
     NCard(
-        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = modifier.animateContentSize(
+            animationSpec = if (reduced) snap() else NativeMotion.expand(),
+        ),
     ) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            NIconBadge(icon = "info", tint = accent, sizeDp = 34, iconDp = 17)
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.graphicsLayer { alpha = probeAlpha }) {
+                NIconBadge(icon = "info", tint = accent, sizeDp = 34, iconDp = 17)
+            }
+            Box(Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }) {
                 NText(campusPreflightHeadline(snapshot, source), 15, bold = true)
             }
-            NTag(campusEnvironmentLabel(snapshot), color = accent)
-        }
-        NText(campusPreflightBody(snapshot, source), 13, muted = true)
-
-        if (offerRule) {
-            DirectRuleSnippetBox(copied = copied)
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            NButton(
-                label = if (snapshot.probing) "检测中…" else "重新检测",
-                onClick = onRecheck,
-                enabled = !snapshot.probing,
-                haptic = NativeButtonHaptic.Utility,
+            NTag(
+                text = if (snapshot.probing && snapshot.environment == CampusEnvironment.UNKNOWN) {
+                    "检测中"
+                } else {
+                    campusEnvironmentLabel(snapshot)
+                },
+                color = accent,
+                modifier = Modifier.graphicsLayer { alpha = probeAlpha },
             )
-            if (offerRule) {
-                NButton(
-                    label = if (copied) "已复制直连规则" else "复制直连规则",
-                    onClick = {
-                        if (onCopyDirectRule()) {
-                            copiedTick++
-                        }
-                    },
-                    primary = true,
-                    haptic = NativeButtonHaptic.Submit,
-                )
-            }
-            if (offerWebVpn) {
-                NButton(
-                    label = "浏览器打开 WebVPN",
-                    onClick = onOpenWebVpn,
-                    haptic = NativeButtonHaptic.Navigation,
-                )
+        }
+
+        Column(Modifier.fillMaxWidth()) {
+            NText(campusPreflightBody(snapshot, source), 13, muted = true)
+            AnimatedVisibility(
+                visible = offerRule,
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    DirectRuleSnippetBox(copied = copied, onClick = triggerCopy)
+                }
             }
         }
+
+        CampusNetworkActionButtons(
+            recheckLabel = if (snapshot.probing) "检测中…" else "重新检测",
+            recheckEnabled = !snapshot.probing,
+            onRecheck = onRecheck,
+            offerRule = offerRule,
+            copied = copied,
+            onCopyRule = triggerCopy,
+            offerWebVpn = offerWebVpn,
+            onOpenWebVpn = onOpenWebVpn,
+        )
 
         if (footer != null) {
             NDivider()
@@ -617,7 +773,6 @@ fun CampusNetworkPreflightBanner(
  * environment, deferred silent catch-up count, open circuit-breaker hints, and 1-tap recheck.
  */
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
 fun CampusNetworkDiagCard(
     snapshot: CampusNetworkSnapshot,
     sources: List<StatusSource>,
@@ -625,15 +780,38 @@ fun CampusNetworkDiagCard(
     onCopyDirectRule: () -> Boolean,
     onOpenWebVpn: () -> Unit,
     modifier: Modifier = Modifier,
+    nowMs: Long = AcademicClock.nowMillis(),
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
-    val accent = environmentAccentColor(snapshot)
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val accent by animateColorAsState(
+        targetValue = environmentAccentColor(snapshot),
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "diag-accent",
+    )
+    val probeAlpha = rememberSubtlePulseAlpha(snapshot.probing, reduced, "diag-probe")
+    val badgeLabel = if (snapshot.probing && snapshot.environment == CampusEnvironment.UNKNOWN) {
+        "检测中"
+    } else {
+        campusEnvironmentLabel(snapshot)
+    }
     val deferredSummary = campusDeferredCatchUpSummary(snapshot.deferredSources)
+    var lastDeferredSummary by remember { mutableStateOf<String?>(null) }
+    if (deferredSummary != null) lastDeferredSummary = deferredSummary
+
+    var lastBreakerReasons by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    if (snapshot.breakerOpenReasons.isNotEmpty()) lastBreakerReasons = snapshot.breakerOpenReasons
+
     val offerRule = shouldOfferDirectProxyRule(snapshot, "campus", sources)
     val offerWebVpn = shouldOfferWebVpn(snapshot, "campus")
     var copiedTick by remember { mutableIntStateOf(0) }
     val copied = copiedTick > 0
+    val triggerCopy: () -> Unit = {
+        if (onCopyDirectRule()) {
+            copiedTick++
+        }
+    }
     LaunchedEffect(copiedTick) {
         if (copiedTick > 0) {
             delay(2_600)
@@ -641,17 +819,23 @@ fun CampusNetworkDiagCard(
         }
     }
 
-    NCard(modifier = modifier) {
+    NCard(
+        modifier = modifier.animateContentSize(
+            animationSpec = if (reduced) snap() else NativeMotion.expand(),
+        ),
+    ) {
         Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            NIconBadge(icon = "campus", tint = accent, sizeDp = 36, iconDp = 18)
+            Box(Modifier.graphicsLayer { alpha = probeAlpha }) {
+                NIconBadge(icon = "campus", tint = accent, sizeDp = 36, iconDp = 18)
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 NText("学校连接检测", 15, bold = true, maxLines = 1, softWrap = false)
                 NText(
-                    campusDiagSubtitle(snapshot),
+                    campusDiagSubtitle(snapshot, nowMs = nowMs),
                     12,
                     muted = true,
                     maxLines = 1,
@@ -659,78 +843,104 @@ fun CampusNetworkDiagCard(
                     tabularNums = true,
                 )
             }
-            NTag(campusEnvironmentLabel(snapshot), color = accent)
-        }
-
-        NText(campusDiagEnvironmentSummary(snapshot), 13, muted = true)
-
-        if (deferredSummary != null) {
             Row(
-                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box(Modifier.size(7.dp).clip(CircleShape).background(c.brand))
-                NText(deferredSummary, 13, muted = true, modifier = Modifier.weight(1f))
-            }
-        }
-
-        if (snapshot.breakerOpenReasons.isNotEmpty()) {
-            val boxShape = RoundedRectangle(14.dp)
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(boxShape)
-                    .background(tones.amber.copy(alpha = 0.09f))
-                    .border(0.75.dp, tones.amber.copy(alpha = 0.24f), boxShape)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                NText("后台自动重连已暂停", 13, bold = true, color = tones.amber)
-                snapshot.breakerOpenReasons.forEach { (src, reason) ->
-                    NText(
-                        "${campusSourceDisplayName(src)}：${campusBreakerHint(reason)}",
-                        12,
-                        muted = true,
+                AnimatedVisibility(
+                    visible = snapshot.probing,
+                    enter = if (reduced) EnterTransition.None else NativeMotion.fadeIn(160),
+                    exit = if (reduced) ExitTransition.None else NativeMotion.fadeOut(120),
+                ) {
+                    Box(
+                        Modifier
+                            .size(6.dp)
+                            .graphicsLayer { alpha = probeAlpha }
+                            .clip(CircleShape)
+                            .background(c.brand),
                     )
                 }
-                NText("请通过下方账号入口手动重新验证一次，成功后将自动恢复同步。", 12, muted = true)
+                NTag(
+                    text = badgeLabel,
+                    color = accent,
+                    modifier = Modifier.graphicsLayer { alpha = probeAlpha },
+                )
             }
         }
 
-        if (offerRule) {
-            DirectRuleSnippetBox(copied = copied)
-        }
+        Column(Modifier.fillMaxWidth()) {
+            NText(campusDiagEnvironmentSummary(snapshot), 13, muted = true)
 
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            NButton(
-                label = if (snapshot.probing) "正在检测…" else "检测学校连接",
-                onClick = onRecheck,
-                enabled = !snapshot.probing,
-                haptic = NativeButtonHaptic.Utility,
-            )
-            if (offerRule) {
-                NButton(
-                    label = if (copied) "已复制直连规则" else "复制直连规则",
-                    onClick = {
-                        if (onCopyDirectRule()) {
-                            copiedTick++
+            AnimatedVisibility(
+                visible = deferredSummary != null,
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                val shownSummary = deferredSummary ?: lastDeferredSummary.orEmpty()
+                if (shownSummary.isNotEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.size(7.dp).clip(CircleShape).background(c.brand))
+                        NText(shownSummary, 13, muted = true, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = snapshot.breakerOpenReasons.isNotEmpty(),
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                val shownReasons = snapshot.breakerOpenReasons.ifEmpty { lastBreakerReasons }
+                if (shownReasons.isNotEmpty()) {
+                    val boxShape = RoundedRectangle(14.dp)
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp)
+                            .clip(boxShape)
+                            .background(tones.amber.copy(alpha = 0.09f))
+                            .border(0.75.dp, tones.amber.copy(alpha = 0.24f), boxShape)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        NText("后台自动重连已暂停", 13, bold = true, color = tones.amber)
+                        shownReasons.forEach { (src, reason) ->
+                            NText(
+                                "${campusSourceDisplayName(src)}：${campusBreakerHint(reason)}",
+                                12,
+                                muted = true,
+                            )
                         }
-                    },
-                    haptic = NativeButtonHaptic.Submit,
-                )
+                        NText("请在本页账号入口手动重新验证一次，成功后将自动恢复同步。", 12, muted = true)
+                    }
+                }
             }
-            if (offerWebVpn) {
-                NButton(
-                    label = "浏览器打开 WebVPN",
-                    onClick = onOpenWebVpn,
-                    haptic = NativeButtonHaptic.Navigation,
-                )
+
+            AnimatedVisibility(
+                visible = offerRule,
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    DirectRuleSnippetBox(copied = copied, onClick = triggerCopy)
+                }
             }
         }
+
+        CampusNetworkActionButtons(
+            recheckLabel = if (snapshot.probing) "正在检测…" else "检测学校连接",
+            recheckEnabled = !snapshot.probing,
+            onRecheck = onRecheck,
+            offerRule = offerRule,
+            copied = copied,
+            onCopyRule = triggerCopy,
+            offerWebVpn = offerWebVpn,
+            onOpenWebVpn = onOpenWebVpn,
+        )
     }
 }
 
@@ -745,7 +955,10 @@ fun CampusIntranetHintLabel(
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
-    val tint = when {
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val probingUnknown = snapshot.probing && snapshot.environment == CampusEnvironment.UNKNOWN
+    val targetTint = when {
+        probingUnknown -> c.muted
         snapshot.isCampusDirect -> tones.leaf
         snapshot.isOffCampusDirect ||
             snapshot.isCaptivePortal ||
@@ -753,21 +966,30 @@ fun CampusIntranetHintLabel(
             snapshot.environment == CampusEnvironment.LIMITED_OR_UNREACHABLE -> tones.amber
         else -> c.muted
     }
+    val tint by animateColorAsState(
+        targetValue = targetTint,
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "intranet-hint-tint",
+    )
+    val dotAlpha = rememberSubtlePulseAlpha(probingUnknown, reduced, "intranet-hint-probe")
     Row(
-        modifier = modifier,
+        modifier = modifier.animateContentSize(
+            animationSpec = if (reduced) snap() else NativeMotion.expand(),
+        ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Box(
             Modifier
                 .size(7.dp)
+                .graphicsLayer { alpha = dotAlpha }
                 .clip(CircleShape)
                 .background(tint),
         )
         NText(
             text = campusIntranetHintText(snapshot),
             size = 12,
-            bold = snapshot.isCampusDirect || snapshot.isOffCampusDirect || snapshot.isCaptivePortal,
+            bold = !probingUnknown && (snapshot.isCampusDirect || snapshot.isOffCampusDirect || snapshot.isCaptivePortal),
             color = tint,
             maxLines = 2,
         )
@@ -780,50 +1002,92 @@ internal fun CampusCalmCachedStrip(
     snapshot: CampusNetworkSnapshot,
     lastSuccessMs: Long?,
     modifier: Modifier = Modifier,
+    visible: Boolean = true,
+    bottomPaddingDp: Int = 0,
     onOpenSettings: (() -> Unit)? = null,
 ) {
-    val hint = campusCalmCachedHint(snapshot, lastSuccessMs) ?: return
+    val hint = if (visible) campusCalmCachedHint(snapshot, lastSuccessMs) else null
+    var lastHint by remember { mutableStateOf<String?>(null) }
+    if (hint != null) lastHint = hint
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
-    val tint = if (snapshot.isOffline) c.muted else tones.amber
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val tint by animateColorAsState(
+        targetValue = if (snapshot.isOffline) c.muted else tones.amber,
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "calm-strip-tint",
+    )
     val shape = RoundedRectangle(16.dp)
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .then(
-                if (onOpenSettings != null) {
-                    Modifier.nativeCardAction(onOpenSettings, shape = shape)
-                } else {
-                    Modifier
-                },
-            )
-            .nativeGlassCard(16, elevated = false)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+
+    AnimatedVisibility(
+        visible = hint != null,
+        enter = campusExpandEnter(reduced),
+        exit = campusCollapseExit(reduced),
+        modifier = modifier,
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(tint))
-        NText(hint, 12, muted = true, modifier = Modifier.weight(1f))
-        if (onOpenSettings != null) {
-            NativeIcon("chevron-right", c.muted, size = 15.dp)
+        val shownHint = hint ?: lastHint.orEmpty()
+        if (shownHint.isNotEmpty()) {
+            Box(Modifier.fillMaxWidth().padding(bottom = bottomPaddingDp.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(
+                            if (onOpenSettings != null) {
+                                Modifier.nativeCardAction(onOpenSettings, shape = shape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .nativeGlassCard(16, elevated = false)
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(tint))
+                    NText(shownHint, 12, muted = true, modifier = Modifier.weight(1f))
+                    if (onOpenSettings != null) {
+                        NativeIcon("chevron-right", c.muted, size = 15.dp)
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun DirectRuleSnippetBox(copied: Boolean) {
+private fun DirectRuleSnippetBox(
+    copied: Boolean,
+    onClick: () -> Unit,
+) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
     val shape = RoundedRectangle(12.dp)
-    val borderColor = if (copied) tones.leaf.copy(alpha = 0.55f) else c.border
+    val borderColor by animateColorAsState(
+        targetValue = if (copied) tones.leaf.copy(alpha = 0.55f) else c.border,
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "direct-rule-border",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = if (copied) lerp(c.bg, tones.leaf, 0.08f) else c.bg.copy(alpha = 0.72f),
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
+        label = "direct-rule-bg",
+    )
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .nativeCardAction(
+                onClick = onClick,
+                haptic = NativeButtonHaptic.Submit,
+                shape = shape,
+            )
             .clip(shape)
-            .background(c.bg.copy(alpha = 0.72f))
+            .background(bgColor)
             .border(0.75.dp, borderColor, shape)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         BasicText(
             text = NativeStore.DIRECT_PROXY_RULE,
@@ -838,5 +1102,28 @@ private fun DirectRuleSnippetBox(copied: Boolean) {
                 weight = FontWeight.Medium,
             ).copy(fontFamily = FontFamily.Monospace),
         )
+        AnimatedContent(
+            targetState = copied,
+            transitionSpec = {
+                if (reduced) {
+                    (EnterTransition.None togetherWith ExitTransition.None).using(null)
+                } else {
+                    (NativeMotion.fadeIn(160) togetherWith NativeMotion.fadeOut(110)).using(null)
+                }
+            },
+            label = "direct-rule-cue",
+        ) { isCopied ->
+            if (isCopied) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    NativeIcon("check", tones.leaf, size = 14.dp, strokeWidth = 2.2f)
+                    NText("已复制", 12, bold = true, color = tones.leaf, maxLines = 1, softWrap = false)
+                }
+            } else {
+                NText("轻点复制", 12, muted = true, maxLines = 1, softWrap = false)
+            }
+        }
     }
 }

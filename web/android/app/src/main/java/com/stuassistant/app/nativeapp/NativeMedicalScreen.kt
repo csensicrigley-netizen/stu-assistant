@@ -3,6 +3,7 @@ package com.stuassistant.app.nativeapp
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -14,6 +15,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.nativeapp.local.MedCaptcha
 import kotlinx.coroutines.*
 import org.json.JSONObject
@@ -32,6 +34,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
     val semester=remember { (AcademicCalendar.position()?.term?:AcademicCalendar.currentOrNext(AcademicClock.moment().date)).id }
     val scope=rememberCoroutineScope()
     val context=LocalContext.current
+    val reduced=LocalLiquidGlassReducedMotion.current
     var status by remember {
         mutableStateOf<JSONObject?>(
             JSONObject().apply {
@@ -94,34 +97,42 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
 
     BackHandler {onNavigate("me")}
     NPage("连接医学院教务","医学院 · 本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
-        NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
-        if (shouldShowBindPreflightCard(s.campusNetwork, source = "med_jw")) {
-            CampusNetworkPreflightBanner(
-                snapshot = s.campusNetwork,
-                source = "med_jw",
-                onRecheck = { store.checkCampusConnection(force = true) },
-                onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
-                onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
-                footer = {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        NText(
-                            "当前暂不便直连医学院教务时，仍可使用「手动导入课表」，完全离线可用。",
-                            12,
-                            muted = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        NButton(
-                            "手动导入",
-                            { onNavigate("import") },
-                            haptic = NativeButtonHaptic.Navigation,
-                        )
-                    }
-                },
-            )
+        Column(Modifier.fillMaxWidth()) {
+            NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
+            AnimatedVisibility(
+                visible = shouldShowBindPreflightCard(s.campusNetwork, source = "med_jw"),
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+                    CampusNetworkPreflightBanner(
+                        snapshot = s.campusNetwork,
+                        source = "med_jw",
+                        onRecheck = { store.checkCampusConnection(force = true) },
+                        onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                        onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                        footer = {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                NText(
+                                    "暂不便直连时，可先离线导入课表",
+                                    12,
+                                    muted = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                NButton(
+                                    "手动导入",
+                                    { onNavigate("import") },
+                                    haptic = NativeButtonHaptic.Navigation,
+                                )
+                            }
+                        },
+                    )
+                }
+            }
         }
         if(isLinked) NCard {
             NText("✓ 已经在本机连上了",18,true)

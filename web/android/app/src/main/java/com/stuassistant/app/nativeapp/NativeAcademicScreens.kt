@@ -7,6 +7,7 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -431,26 +432,35 @@ private fun AcademicMilestones(items: List<AcademicMilestone>) {
 }
 
 @Composable
-private fun AcademicMode(store: NativeStore, s: NativeState, onConnect: () -> Unit) {
+private fun AcademicMode(
+    store: NativeStore,
+    s: NativeState,
+    onConnect: () -> Unit,
+    onError: (String?) -> Unit,
+) {
     val scope = rememberCoroutineScope()
-    var error by remember { mutableStateOf<String?>(null) }
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing, reduced, "academic-mode-sync")
     val label = academicCalmModeLabel(s)
     LaunchedEffect(s.syncing) {
-        if (s.syncing) error = null
+        if (s.syncing) onError(null)
     }
-    Column(horizontalAlignment = Alignment.End) {
+    Box(
+        Modifier
+            .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.select())
+            .graphicsLayer { alpha = pulseAlpha },
+    ) {
         NButton(
             label,
             {
                 if (s.sample) onConnect() else scope.launch {
-                    error = null
-                    try { store.refresh("sync") } catch (e: Exception) { error = academicError(e) }
+                    onError(null)
+                    try { store.refresh("sync") } catch (e: Exception) { onError(academicError(e)) }
                 }
             },
             enabled = !s.loading && !s.syncing,
             haptic = if (s.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
         )
-        NError(error)
     }
 }
 
@@ -562,7 +572,7 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
     NPage(
         title = "今天",
         eyebrow = dateLine,
-        actions = { AcademicMode(store, s, onConnect) },
+        actions = { AcademicMode(store, s, onConnect) { error = it } },
     ) {
         val reconnectSources = run {
             val bound = s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
@@ -586,58 +596,72 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
             )
         }
 
-        if (!waiting && !s.sample && reconnect.isEmpty()) {
+        Column(Modifier.fillMaxWidth()) {
             CampusCalmCachedStrip(
                 snapshot = s.campusNetwork,
                 lastSuccessMs = lastSuccessMs,
-                onOpenSettings = { onNavigate("me") },
+                visible = !waiting && !s.sample && reconnect.isEmpty(),
+                bottomPaddingDp = 18,
+                onOpenSettings = { onNavigate("me:sources") },
             )
-        }
 
-        if (waiting) NCard {
-            val busy = s.syncing || s.loading
-            val calmNetNote = campusCalmCachedHint(s.campusNetwork, lastSuccessMs)
-            NTag(
-                when {
-                    busy -> "正在本机直连读取"
-                    calmNetNote != null -> campusEnvironmentLabel(s.campusNetwork)
-                    else -> "尚未连接课表"
-                },
-            )
-            NText(
-                when {
-                    busy -> "正在直连学校系统读取课表…"
-                    calmNetNote != null -> "当前暂未同步到新课表"
-                    s.error != null -> "这次同步没有完成"
-                    else -> "还没有课表数据"
-                },
-                18,
-                bold = true,
-            )
-            NText(
-                when {
-                    busy -> "读完后这里会显示你现在该去的教室，全程仅保存在本机。"
-                    calmNetNote != null -> calmNetNote
-                    else -> "选择任一来源即可在本机离线看课表，校园账号与课表均仅保存在本机。"
-                },
-                14,
-                muted = true,
-            )
-            if (busy) NLoading() else {
-                if (s.boundSources.isNotEmpty()) {
-                    NButton(
-                        "再同步一次",
-                        { scope.launch { try { store.refresh("force") } catch (e: Exception) { error = academicError(e) } } },
-                        haptic = NativeButtonHaptic.Submit,
-                    )
+            if (waiting) NCard {
+                val busy = s.syncing
+                val calmNetNote = campusCalmCachedHint(s.campusNetwork, lastSuccessMs)
+                val reduced = LocalLiquidGlassReducedMotion.current
+                val waitingTagColor by animateColorAsState(
+                    targetValue = when {
+                        busy -> LocalNativeColors.current.brand
+                        calmNetNote != null -> environmentAccentColor(s.campusNetwork)
+                        else -> LocalNativeColors.current.brand
+                    },
+                    animationSpec = if (reduced) snap() else NativeMotion.select(),
+                    label = "today-waiting-tag-color",
+                )
+                NTag(
+                    text = when {
+                        busy -> "正在本机直连读取"
+                        calmNetNote != null -> campusEnvironmentLabel(s.campusNetwork)
+                        else -> "尚未连接课表"
+                    },
+                    color = waitingTagColor,
+                )
+                NText(
+                    when {
+                        busy -> "正在直连学校系统读取课表…"
+                        calmNetNote != null -> "当前暂未同步到新课表"
+                        s.error != null -> "这次同步没有完成"
+                        else -> "还没有课表数据"
+                    },
+                    18,
+                    bold = true,
+                )
+                NText(
+                    when {
+                        busy -> "读完后这里会显示你现在该去的教室，全程仅保存在本机。"
+                        calmNetNote != null -> calmNetNote
+                        else -> "选择任一来源即可在本机离线看课表，校园账号与课表均仅保存在本机。"
+                    },
+                    14,
+                    muted = true,
+                )
+                if (busy) NLoading() else {
+                    if (s.boundSources.isNotEmpty()) {
+                        NButton(
+                            "再同步一次",
+                            { scope.launch { try { store.refresh("force") } catch (e: Exception) { error = academicError(e) } } },
+                            modifier = Modifier.fillMaxWidth(),
+                            haptic = NativeButtonHaptic.Submit,
+                        )
+                    }
+                    NButton("本地连接本部校园账号", onConnect, primary = true, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
+                    NButton("连医学院教务", { onNavigate("medical") }, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
+                    NButton("手动导入课表", { onNavigate("import") }, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
                 }
-                NButton("本地连接本部校园账号", onConnect, primary = true, haptic = NativeButtonHaptic.Navigation)
-                NButton("连医学院教务", { onNavigate("medical") }, haptic = NativeButtonHaptic.Navigation)
-                NButton("手动导入课表", { onNavigate("import") }, haptic = NativeButtonHaptic.Navigation)
-            }
-        } else {
-            AcademicNowCard(current, next, later, blocks, now.minutes, plan.status) {
-                open = AcademicCourseSelection(it, plan.date)
+            } else {
+                AcademicNowCard(current, next, later, blocks, now.minutes, plan.status) {
+                    open = AcademicCourseSelection(it, plan.date)
+                }
             }
         }
 
@@ -1460,6 +1484,7 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
     val scope = rememberCoroutineScope()
     val selectionFeedback by rememberUpdatedState(nSelectionFeedback())
     var swiping by remember(pager) { mutableStateOf(false) }
+    var syncError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(pager) {
         pager.interactionSource.interactions.collect { interaction ->
@@ -1484,7 +1509,8 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
         }
     }
 
-    NPage("课表", term.label, actions = { AcademicMode(store, s, onConnect) }) {
+    NPage("课表", term.label, actions = { AcademicMode(store, s, onConnect) { syncError = it } }) {
+        NError(syncError)
         if (!s.sample && doc == null) {
             AcademicEmpty(
                 if (s.syncing || s.loading) "正在读取课表…" else "还没有课表",

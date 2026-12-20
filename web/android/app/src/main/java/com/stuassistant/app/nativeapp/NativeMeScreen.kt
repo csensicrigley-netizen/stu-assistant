@@ -2,6 +2,9 @@ package com.stuassistant.app.nativeapp
 
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Image
@@ -43,6 +46,7 @@ import com.stuassistant.app.glass.liquidGlassThemeProgress
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,17 +59,40 @@ fun NativeMeScreen(
     onConnect: () -> Unit,
     onSignOut: () -> Unit,
     onNavigate: (String) -> Unit = {},
+    initialPanel: String = "main",
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toggleFeedback = nHapticFeedback("toggle")
+    val validPanels = setOf("main", "sources", "appearance", "about")
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
-    var panel by rememberSaveable { mutableStateOf("main") }
+    var panel by rememberSaveable {
+        mutableStateOf(initialPanel.takeIf { it in validPanels } ?: "main")
+    }
+    LaunchedEffect(initialPanel) {
+        panel = initialPanel.takeIf { it in validPanels } ?: "main"
+    }
+    fun returnToMainPanel() {
+        panel = "main"
+        if (initialPanel != "main") {
+            onNavigate("me")
+        }
+    }
+    val foregroundActive = campusForeground()
+    var sourcesNowMs by remember { mutableLongStateOf(AcademicClock.nowMillis()) }
+    LaunchedEffect(panel, foregroundActive) {
+        if (panel != "sources" || !foregroundActive) return@LaunchedEffect
+        while (true) {
+            sourcesNowMs = AcademicClock.nowMillis()
+            delay(60_000)
+        }
+    }
     var exportingToday by remember { mutableStateOf(false) }
     var exportTodayError by remember { mutableStateOf<String?>(null) }
     var todayFallbackTicket by remember { mutableStateOf<NativeTodayExportTicket?>(null) }
@@ -75,11 +102,18 @@ fun NativeMeScreen(
     }
     val statusSources = remember(s.sources) { s.statusSources }
     val sourceNames = mapOf(
-        "public" to "学校官网通知（公开）",
-        "jw" to "本部教务（本机直连）",
-        "mystu" to "MySTU（本机直连）",
-        "med" to "医学院教务（本机直连）",
-        "manual" to "手动导入课表（本机）",
+        "public" to "学校官网通知",
+        "jw" to "本部教务",
+        "mystu" to "MySTU",
+        "med" to "医学院教务",
+        "manual" to "手动导入课表",
+    )
+    val sourceOriginLabels = mapOf(
+        "public" to "公开",
+        "jw" to "本机直连",
+        "mystu" to "本机直连",
+        "med" to "本机直连",
+        "manual" to "本机",
     )
     val shortSourceNames = mapOf(
         "jw" to "教务",
@@ -114,7 +148,7 @@ fun NativeMeScreen(
     CampusAutoProbeEffect(store, s, enabled = panel == "sources")
 
     BackHandler(enabled = panel != "main") {
-        panel = "main"
+        returnToMainPanel()
     }
 
     val pageTitle = when (panel) {
@@ -131,7 +165,7 @@ fun NativeMeScreen(
             {
                 NButton(
                     label = "返回",
-                    onClick = { panel = "main" },
+                    onClick = { returnToMainPanel() },
                     haptic = NativeButtonHaptic.Navigation,
                 )
             }
@@ -140,8 +174,8 @@ fun NativeMeScreen(
         },
         contentKey = panel,
         contentForward = panel != "main",
-    ) {
-        when (panel) {
+    ) { activePanel ->
+        when (activePanel) {
             "main" -> NativeMeOverview(
                 s = s,
                 connected = connected,
@@ -334,6 +368,7 @@ fun NativeMeScreen(
                         onRecheck = { store.checkCampusConnection(force = true) },
                         onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
                         onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                        nowMs = sourcesNowMs,
                     )
 
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -361,7 +396,7 @@ fun NativeMeScreen(
                                 haptic = NativeButtonHaptic.Submit,
                             )
                         }
-                        s.syncedAt?.let { NText("${AcademicClock.ago(it)}更新", 13, muted = true, tabularNums = true) }
+                        s.syncedAt?.let { NText("${AcademicClock.ago(it, sourcesNowMs)}更新", 13, muted = true, tabularNums = true) }
                         message?.let { NText(it, 13, muted = true) }
                         NError(actionError ?: s.error)
                         NCard {
@@ -380,37 +415,64 @@ fun NativeMeScreen(
                                 if (index > 0) NDivider()
                                 val stateCode = statusSource.state
                                 val shortStatus = campusSourceShortStatus(statusSource, s.campusNetwork)
-                                val detailLine = campusSourceStatusDetail(statusSource, s.campusNetwork)
+                                val detailLine = campusSourceStatusDetail(statusSource, s.campusNetwork, sourcesNowMs)
+                                var lastDetailLine by remember(statusSource.source) { mutableStateOf<String?>(null) }
+                                if (!detailLine.isNullOrBlank()) lastDetailLine = detailLine
                                 val lastSuccessMs = statusSource.lastSuccessAt
                                     ?.takeIf { it.isFinite() && it > 0.0 }
                                     ?.let { (it * 1000.0).toLong() }
                                 val trailingText = if (stateCode == "ok" && lastSuccessMs != null) {
-                                    "$shortStatus · ${AcademicClock.ago(lastSuccessMs)}"
+                                    "$shortStatus · ${AcademicClock.ago(lastSuccessMs, sourcesNowMs)}"
                                 } else {
                                     shortStatus
                                 }
-                                val dotColor = when (stateCode) {
+                                val targetDotColor = when (stateCode) {
                                     "ok" -> tones.leaf
+                                    "running" -> c.brand
                                     "need_login" -> c.danger
                                     "maintenance", "failed" -> tones.amber
                                     else -> c.muted
                                 }
-                                val statusColor = when (stateCode) {
+                                val dotColor by animateColorAsState(
+                                    targetValue = targetDotColor,
+                                    animationSpec = if (reduced) snap() else NativeMotion.select(),
+                                    label = "source-dot-${statusSource.source}",
+                                )
+                                val dotAlpha = rememberSubtlePulseAlpha(
+                                    active = stateCode == "running",
+                                    reduced = reduced,
+                                    label = "source-running-${statusSource.source}",
+                                )
+                                val targetStatusColor = when (stateCode) {
+                                    "running" -> c.brand
                                     "need_login" -> c.danger
                                     "maintenance", "failed" -> tones.amber
-                                    else -> null
+                                    else -> c.muted
                                 }
+                                val statusColor by animateColorAsState(
+                                    targetValue = targetStatusColor,
+                                    animationSpec = if (reduced) snap() else NativeMotion.select(),
+                                    label = "source-status-${statusSource.source}",
+                                )
+                                val originLabel = sourceOriginLabels[statusSource.source]
                                 Column(
-                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.expand())
+                                        .padding(vertical = 4.dp),
                                 ) {
                                     Row(
                                         Modifier.fillMaxWidth().heightIn(min = 38.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
-                                        Box(Modifier.size(8.dp).background(dotColor, CircleShape))
-                                        Box(Modifier.weight(1f)) {
+                                        Box(
+                                            Modifier
+                                                .size(8.dp)
+                                                .graphicsLayer { alpha = dotAlpha }
+                                                .background(dotColor, CircleShape),
+                                        )
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                             NText(
                                                 sourceNames[statusSource.source] ?: statusSource.source,
                                                 15,
@@ -418,24 +480,33 @@ fun NativeMeScreen(
                                                 maxLines = 1,
                                                 softWrap = false,
                                             )
+                                            if (originLabel != null) {
+                                                NText(originLabel, 11, muted = true, maxLines = 1, softWrap = false)
+                                            }
                                         }
                                         NText(
                                             text = trailingText,
                                             size = 13,
-                                            muted = statusColor == null,
                                             color = statusColor,
                                             maxLines = 1,
                                             softWrap = false,
                                             tabularNums = true,
                                         )
                                     }
-                                    if (!detailLine.isNullOrBlank()) {
-                                        NText(
-                                            text = detailLine,
-                                            size = 12,
-                                            muted = true,
-                                            modifier = Modifier.padding(start = 18.dp),
-                                        )
+                                    AnimatedVisibility(
+                                        visible = !detailLine.isNullOrBlank(),
+                                        enter = campusExpandEnter(reduced),
+                                        exit = campusCollapseExit(reduced),
+                                    ) {
+                                        val shownDetail = detailLine ?: lastDetailLine.orEmpty()
+                                        if (shownDetail.isNotEmpty()) {
+                                            NText(
+                                                text = shownDetail,
+                                                size = 12,
+                                                muted = true,
+                                                modifier = Modifier.padding(start = 18.dp, top = 4.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -576,7 +647,7 @@ fun NativeMeScreen(
                     NDivider()
                     NRow(
                         title = "匿名连通性检测与轻量补拉",
-                        subtitle = "为区分校内直连、校外网络、校园网待认证或代理干扰，本机会向学校公开入口（含 https://repair.stu.edu.cn 与 https://dorm.stu.edu.cn）发起无凭据匿名 HTTPS 连通性检测，不携带任何账号、密码或 Cookie。有源暂未同步时，仅注册系统轻量 JobScheduler 在网络恢复后静默补拉，无常驻前台服务，且绝不向开发者服务器上传任何凭据或个人数据。",
+                        subtitle = "为区分校内直连、校外网络、校园网待认证或代理干扰，本机会向学校公开入口（含 https://repair.stu.edu.cn 与 https://dorm.stu.edu.cn）发起无凭据匿名 HTTPS 检测，不携带任何账号、密码或 Cookie。有源暂未同步时，仅注册系统轻量 JobScheduler 在网络恢复后静默补拉，无常驻前台服务。",
                         leadingIcon = "refresh",
                     )
                     NDivider()

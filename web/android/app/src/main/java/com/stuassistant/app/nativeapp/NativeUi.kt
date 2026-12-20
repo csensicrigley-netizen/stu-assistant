@@ -3,6 +3,8 @@ package com.stuassistant.app.nativeapp
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
@@ -273,11 +275,76 @@ fun NPage(
     contentForward: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    if (contentKey == null) {
+        NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = null) {
+            content()
+        }
+    } else {
+        NPage(
+            title = title,
+            eyebrow = eyebrow,
+            actions = actions,
+            contentKey = contentKey,
+            contentForward = contentForward,
+        ) { _ ->
+            content()
+        }
+    }
+}
+
+@Composable
+fun <T : Any> NPage(
+    title: String,
+    eyebrow: String = "",
+    actions: (@Composable RowScope.() -> Unit)? = null,
+    contentKey: T,
+    contentForward: Boolean = true,
+    content: @Composable ColumnScope.(T) -> Unit,
+) {
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val forward by rememberUpdatedState(contentForward)
+    NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = contentKey) {
+        AnimatedContent(
+            targetState = contentKey,
+            transitionSpec = {
+                if (reduced) {
+                    (EnterTransition.None togetherWith ExitTransition.None).using(null)
+                } else {
+                    val dir = if (forward) 1 else -1
+                    (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
+                        NativeMotion.fadeIn(190)).togetherWith(
+                        slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
+                            NativeMotion.fadeOut(130),
+                    ).using(SizeTransform(clip = false))
+                }
+            },
+            label = "npage-subcontent",
+        ) { state ->
+            key(state) {
+                Column(
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    content(state)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NPageShell(
+    title: String,
+    eyebrow: String,
+    actions: (@Composable RowScope.() -> Unit)?,
+    scrollResetKey: Any?,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val scroll = rememberScrollState()
     val c = LocalNativeColors.current
     val topEdgeDepth = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 40.dp
-    LaunchedEffect(contentKey) {
-        if (contentKey != null && scroll.value > 0) {
+    LaunchedEffect(scrollResetKey) {
+        if (scrollResetKey != null && scroll.value > 0) {
             scroll.scrollTo(0)
         }
     }
@@ -333,35 +400,7 @@ fun NPage(
                     }
                 }
             }
-            if (contentKey == null) {
-                content()
-            } else {
-                val forward by rememberUpdatedState(contentForward)
-                AnimatedContent(
-                    targetState = contentKey,
-                    transitionSpec = {
-                        val dir = if (forward) 1 else -1
-                        (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
-                            NativeMotion.fadeIn(190)).togetherWith(
-                            slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
-                                NativeMotion.fadeOut(130)
-                        ).using(SizeTransform(clip = false))
-                    },
-                    label = "npage-subcontent",
-                ) { state ->
-                    // Key the sub-composition by the animated target. Without it both sides of
-                    // the transition render the same composition, which lint reports as
-                    // UnusedContentLambdaTargetStateParameter and which also makes the slide
-                    // animate two identical frames.
-                    key(state) {
-                        Column(
-                            Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(18.dp),
-                            content = content,
-                        )
-                    }
-                }
-            }
+            content()
         }
     }
 }

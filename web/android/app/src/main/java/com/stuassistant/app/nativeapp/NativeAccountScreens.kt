@@ -3,6 +3,7 @@ package com.stuassistant.app.nativeapp
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.RoundedRectangle
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.nativeapp.local.SchoolChallenge
 import com.stuassistant.app.nativeapp.local.SchoolChallengeHandler
 import kotlinx.coroutines.CancellationException
@@ -156,6 +158,7 @@ private fun NativeCampusBind(
     val cancel by rememberUpdatedState(onCancel)
     val colors = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val reduced = LocalLiquidGlassReducedMotion.current
 
     CampusAutoProbeEffect(store, s)
 
@@ -191,27 +194,34 @@ private fun NativeCampusBind(
         }
         NText("本地直连校园账号", 28, true)
 
-        NCard {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                NIconBadge("shield", tint = tones.leaf, sizeDp = 36, iconDp = 18)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    NText("手机直连学校统一认证，不经过开发者服务器", 15, bold = true)
-                    NText("认证过程在本机完成，中央 SSO Cookie 用后清除不落盘；业务会话与课表经 Android Keystore AES-256-GCM 加密保存在本机。", 13, muted = true)
+        Column(Modifier.fillMaxWidth()) {
+            NCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    NIconBadge("shield", tint = tones.leaf, sizeDp = 36, iconDp = 18)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        NText("手机直连学校统一认证，不经过开发者服务器", 15, bold = true)
+                        NText("认证过程在本机完成，中央 SSO Cookie 用后清除不落盘；业务会话与课表经 Android Keystore AES-256-GCM 加密保存在本机。", 13, muted = true)
+                    }
                 }
             }
-        }
-
-        if (shouldShowBindPreflightCard(s.campusNetwork, source = "campus")) {
-            CampusNetworkPreflightBanner(
-                snapshot = s.campusNetwork,
-                source = "campus",
-                onRecheck = { store.checkCampusConnection(force = true) },
-                onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
-                onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
-            )
+            AnimatedVisibility(
+                visible = shouldShowBindPreflightCard(s.campusNetwork, source = "campus"),
+                enter = campusExpandEnter(reduced),
+                exit = campusCollapseExit(reduced),
+            ) {
+                Box(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+                    CampusNetworkPreflightBanner(
+                        snapshot = s.campusNetwork,
+                        source = "campus",
+                        onRecheck = { store.checkCampusConnection(force = true) },
+                        onCopyDirectRule = { copyDirectProxyRuleToClipboard(context) },
+                        onOpenWebVpn = { nativeOpenLink(context, NativeStore.WEBVPN_URL) },
+                    )
+                }
+            }
         }
 
         NField("学号 / 校园账号", account, { if (!running) account = it.take(40) }, enabled = !running)

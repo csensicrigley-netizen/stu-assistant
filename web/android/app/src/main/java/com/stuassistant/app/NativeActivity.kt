@@ -226,7 +226,14 @@ class NativeActivity:ComponentActivity() {
                                 NativeCalendarItemsScreen(store, s, onConnect, route = snapshot.route)
                             }
                             snapshot.route.startsWith("campus")->NativeCampusScreen(store,s,snapshot.campusView,onConnect,{campusView=it})
-                            snapshot.route=="me"->NativeMeScreen(store,s,onConnect,{gateStart="hello";gateCancelable=false;connect=false;route="today"},navigate)
+                            snapshot.route=="me" || snapshot.route.startsWith("me:") -> NativeMeScreen(
+                                store = store,
+                                s = s,
+                                onConnect = onConnect,
+                                onSignOut = { gateStart = "hello"; gateCancelable = false; connect = false; route = "today" },
+                                onNavigate = navigate,
+                                initialPanel = snapshot.route.substringAfter(':', "main").ifBlank { "main" },
+                            )
                             snapshot.route=="medical"->NativeMedicalScreen(store,s,navigate)
                             snapshot.route=="import"->NativeImportScreen(store,s,navigate)
                             else->NativeTodayScreen(store,s,navigate,onConnect)
@@ -266,7 +273,7 @@ class NativeActivity:ComponentActivity() {
                             // Also reject a selection queued before the sheet opened.
                             if(sheets.entries.isEmpty()&&!calendarOpen&&!retractBottomNavigation) {
                                 if(next!=current){feedback.play("navigation",s.hapticStrength);route=next}
-                                else if(route=="import"||route=="medical"){route="me"}
+                                else if(route=="import"||route=="medical"||route.startsWith("me:")){route="me"}
                             }
                         }
                     }
