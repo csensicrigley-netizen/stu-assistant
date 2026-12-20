@@ -1,16 +1,16 @@
 {
   "channel": "product",
-  "versionName": "1.2.3",
-  "versionCode": 71,
+  "versionName": "1.2.4",
+  "versionCode": 72,
   "apk": "/download/stu-assistant.apk",
-  "sha256": "a4d0b720f46dcb30df602ebc776f8492dc5b7ff3494e90255205d574e0a5fe49",
-  "size": 12326738,
   "notes": [
-    "Android 应用内一键更新：支持同源 HTTPS 流式下载、断点续传、SHA-256 与签名证书校验并直唤系统安装器",
-    "全新 50dp 液态进度胶囊与零跳动状态切换，「我的」页面各模块文案与交互极简瘦身",
-    "后端升级 stu-mcp 至 v0.8.1，切换 MySTU 主解析链路并支持历史条目无损原地对账迁移"
+    "校园网络环境自适应：智能区分校内直连、校外网络、Portal 待认证与 Clash/fake-IP 干扰，支持一键复制直连分流规则",
+    "切网无感恢复与轻量补拉：网络切换后自动补同步，仅在有延后源时使用非常驻 JobScheduler 静默补拉，零重后台驻留",
+    "交互与视觉打磨：主线程去卡顿、宿舍水电卡片对齐重做，延续 v1.2.3 应用内一键下载校验升级与液态进度胶囊"
   ],
   "mandatory": false,
-  "releasedAt": "2026-12-21T00:16:00+08:00",
-  "minSupported": "1.0.0"
+  "releasedAt": "2026-12-21T00:44:00+08:00",
+  "minSupported": "1.0.0",
+  "sha256": "8bc69409c2dcecee41e7697b20a5ae2da858b6843ac71cb44c17e5d18bf6f040",
+  "size": 12490690
 }
