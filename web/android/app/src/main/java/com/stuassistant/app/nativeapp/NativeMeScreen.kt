@@ -545,7 +545,7 @@ fun NativeMeScreen(
                     NDivider()
                     NRow(
                         title = "发往 stu.oyishi.asia 的公开请求",
-                        subtitle = "向 stu.oyishi.asia 仅发送不带身份凭据的公开请求：公开通知、校园公交、充电桩、应用公告与版本更新检查。仅在你主动点击「导入到 today」时，通过公开导出接口临时中转剥离个人身份信息的课表快照（5 分钟失效、单次消费）。",
+                        subtitle = "向 stu.oyishi.asia 仅发送不带身份凭据的公开请求：公开通知、校园公交、充电桩、应用公告、版本检查与同源 HTTPS 安装包下载（应用内升级在本机校验签名与完整性后交由系统安装器安装）。仅在你主动点击「导入到 today」时，通过公开导出接口临时中转剥离个人身份信息的课表快照（5 分钟失效、单次消费）。",
                         leadingIcon = "info",
                     )
                     NDivider()
