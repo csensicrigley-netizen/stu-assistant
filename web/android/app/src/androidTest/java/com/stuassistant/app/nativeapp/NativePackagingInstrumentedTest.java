@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -23,6 +24,7 @@ import org.junit.runner.RunWith;
 @RunWith(AndroidJUnit4.class)
 public class NativePackagingInstrumentedTest {
     private static final String NATIVE_ACTIVITY = "com.stuassistant.app.NativeActivity";
+    private static final String LAUNCHER_ENTRY_ACTIVITY = "com.stuassistant.app.LauncherEntryActivity";
     private static final String[] LAUNCHER_ALIASES = {
         "com.stuassistant.app.LauncherSystem",
         "com.stuassistant.app.LauncherLight",
@@ -95,7 +97,7 @@ public class NativePackagingInstrumentedTest {
         assertEquals(originalAlias, assertNativeLauncher(app));
     }
 
-    private static String assertNativeLauncher(Context app) {
+    private static String assertNativeLauncher(Context app) throws Exception {
         PackageManager pm = app.getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN)
             .addCategory(Intent.CATEGORY_LAUNCHER)
@@ -106,8 +108,15 @@ public class NativePackagingInstrumentedTest {
         assertTrue("Unexpected launcher: " + entry.activityInfo.name,
             Arrays.asList(LAUNCHER_ALIASES).contains(entry.activityInfo.name));
         assertEquals(app.getPackageName(), entry.activityInfo.packageName);
-        assertEquals(NATIVE_ACTIVITY, entry.activityInfo.targetActivity);
+        assertEquals(LAUNCHER_ENTRY_ACTIVITY, entry.activityInfo.targetActivity);
         assertTrue("Launcher alias must be exported", entry.activityInfo.exported);
+
+        ActivityInfo trampolineInfo = pm.getActivityInfo(
+            new ComponentName(app.getPackageName(), LAUNCHER_ENTRY_ACTIVITY), 0);
+        assertFalse("Launcher trampoline must not be directly exported", trampolineInfo.exported);
+        ActivityInfo nativeInfo = pm.getActivityInfo(
+            new ComponentName(app.getPackageName(), NATIVE_ACTIVITY), 0);
+        assertTrue("NativeActivity must be enabled", nativeInfo.enabled);
 
         Intent launch = pm.getLaunchIntentForPackage(app.getPackageName());
         assertNotNull(launch);
@@ -117,7 +126,7 @@ public class NativePackagingInstrumentedTest {
         ResolveInfo resolved = pm.resolveActivity(launch, 0);
         assertNotNull("Launch intent must resolve to an enabled alias", resolved);
         assertEquals(entry.activityInfo.name, resolved.activityInfo.name);
-        assertEquals(NATIVE_ACTIVITY, resolved.activityInfo.targetActivity);
+        assertEquals(LAUNCHER_ENTRY_ACTIVITY, resolved.activityInfo.targetActivity);
         return entry.activityInfo.name;
     }
 }
