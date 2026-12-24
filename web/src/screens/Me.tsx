@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { IS_NATIVE, api, apiBase, getToken, setToken, type TodayExportTicket } from "../lib/api";
 import { openTodayDeepLink, todayExportErrorText } from "../lib/today-export";
@@ -7,7 +7,7 @@ import { clearAllSchool } from "../lib/school";
 import {
   APP_VERSION_NAME,
   apkHref,
-  checkAnyUpdate,
+  checkAnyUpdateStatus,
   clearSkip,
   type UpdateInfo,
 } from "../lib/version";
@@ -53,13 +53,18 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
   const { pref, choose } = useTheme();
   const { palette, choose: choosePalette } = usePalette();
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const syncingRef = useRef(false);
 
   useEffect(() => {
     clearAllSchool();
   }, []);
   const [msg, setMsg] = useState<string | null>(null);
+  const [deleteErr, setDeleteErr] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [exportingToday, setExportingToday] = useState(false);
+  const exportingTodayRef = useRef(false);
   const [exportTodayError, setExportTodayError] = useState<string | null>(null);
   const [exportTicket, setExportTicket] = useState<TodayExportTicket | null>(null);
   const signedIn = store.mode !== "preview";
@@ -67,7 +72,8 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
     signedIn && Boolean(getToken()) && !store.sample && Boolean(store.timetable && store.timetable.courses.length > 0);
 
   const handleExportToToday = async () => {
-    if (exportingToday) return;
+    if (exportingTodayRef.current) return;
+    exportingTodayRef.current = true;
     setExportingToday(true);
     setExportTodayError(null);
     try {
@@ -77,21 +83,31 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
     } catch (exc) {
       setExportTodayError(todayExportErrorText(exc));
     } finally {
+      exportingTodayRef.current = false;
       setExportingToday(false);
     }
   };
 
   const sync = async () => {
+    if (syncingRef.current || store.syncing) return;
+    syncingRef.current = true;
+    setSyncingLocal(true);
     setMsg(null);
-    const ok = await store.refresh("force");
-    setMsg(
-      ok
-        ? "同步结束，下面是每个来源这次的结果。为了不打扰学校系统，同一来源一分钟内只同步一次。"
-        : "这次同步没有完成，可能是网络或学校系统暂时不可用。",
-    );
+    try {
+      const ok = await store.refresh("force");
+      setMsg(
+        ok
+          ? "同步结束，下面是每个来源这次的结果。为了不打扰学校系统，同一来源一分钟内只同步一次。"
+          : "这次同步没有完成，可能是网络或学校系统暂时不可用。",
+      );
+    } finally {
+      syncingRef.current = false;
+      setSyncingLocal(false);
+    }
   };
 
   const signOut = () => {
+    if (busyRef.current) return;
     void api.logout().catch(() => undefined);
     forgetUser();
     // 退出必须连本机的校园凭据一起清。否则换个人用这台机器时，上一份
@@ -102,7 +118,10 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
   };
 
   const remove = async () => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
+    setDeleteErr(null);
     try {
       await api.deleteAccount();
       forgetUser();
@@ -110,13 +129,17 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
       setToken(null);
       onSignOut();
     } catch {
-      setMsg("删除没有完成，请稍后再试。");
+      setDeleteErr("删除没有完成，请稍后再试。");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const bound = store.me?.bound ?? [];
+  const campusBound = bound.filter((s) => s === "jw" || s === "mystu");
+  const hasCampusBound = campusBound.length > 0;
+  const otherBound = bound.filter((s) => s !== "jw" && s !== "mystu" && s !== "public");
   const rows = (store.sources.length
     ? store.sources
     : ["public", "jw", "mystu"].map((s) => ({ source: s, state: "never", detail: "", at: null, code: null, items: 0 }))
@@ -157,11 +180,15 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
             <div className="account__text">
               <p className="account__name">{store.me?.email ?? "已登录"}</p>
               <p className="account__sub">
-                {store.connected
-                  ? `已连接 ${bound.filter((s) => s === "jw" || s === "mystu").map((s) => SOURCE_LABEL[s] ?? s).join("、")}`
-                  : store.connected === false
-                    ? "还没有连接校园账号"
-                    : "正在读取账号信息"}
+                {hasCampusBound
+                  ? `已连接 ${campusBound.map((s) => SOURCE_LABEL[s] ?? s).join("、")}`
+                  : store.connected
+                    ? otherBound.length > 0
+                      ? `已导入 ${otherBound.map((s) => SOURCE_NAME[s] ?? s).join("、")} · 未绑定本校账号`
+                      : "已导入课表 · 未绑定本校账号"
+                    : store.connected === false
+                      ? "还没有连接校园账号"
+                      : "正在读取账号信息"}
                 {IS_NATIVE && apiBase() && ` · ${hostOf(apiBase())}`}
               </p>
             </div>
@@ -192,7 +219,7 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
 
           <Section
             title="数据来源"
-            action={{ label: store.syncing ? "同步中…" : "立即同步", onClick: () => void sync() }}
+            action={{ label: store.syncing || syncingLocal ? "同步中…" : "立即同步", onClick: () => void sync() }}
             note={store.syncedAt ? `${agoText(store.syncedAt)}读取` : undefined}
           >
             {msg && (
@@ -218,11 +245,15 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
             {store.connected && (
               <button type="button" className="download download--button" onClick={connect}>
                 <span className="download__icon" aria-hidden="true">
-                  <Icon name="refresh" size={20} />
+                  <Icon name={hasCampusBound ? "refresh" : "shield"} size={20} />
                 </span>
                 <span className="download__text">
-                  <b>重新连接校园账号</b>
-                  <small>网页版不保存学校密码；教务或 MySTU 会话过期时，重新登录一次就能继续同步。</small>
+                  <b>{hasCampusBound ? "重新连接校园账号" : "连接校园账号"}</b>
+                  <small>
+                    {hasCampusBound
+                      ? "网页版不保存学校密码；教务或 MySTU 会话过期时，重新登录一次就能继续同步。"
+                      : "连接本部教务与 MySTU，自动同步课表、作业、考试和成绩。"}
+                  </small>
                 </span>
                 <Icon name="arrow-right" size={18} />
               </button>
@@ -417,24 +448,41 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
 
       {signedIn && (
         <div className="stack-3">
-          <button type="button" className="btn btn--ghost btn--block" onClick={signOut}>
+          <button type="button" className="btn btn--ghost btn--block" onClick={signOut} disabled={busy}>
             <Icon name="logout" size={18} />
             退出登录
           </button>
           {confirmDelete ? (
             <div className="danger-box" role="alert">
               <p>删除后服务器上的会话、课表和缓存会被清空，无法恢复。</p>
+              {deleteErr && <p className="field__error">{deleteErr}</p>}
               <div className="row-actions">
                 <button type="button" className="btn btn--danger btn--sm" onClick={() => void remove()} disabled={busy}>
-                  确认删除
+                  {busy ? "正在删除…" : "确认删除"}
                 </button>
-                <button type="button" className="btn btn--ghost btn--sm" onClick={() => setConfirmDelete(false)}>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => {
+                    setConfirmDelete(false);
+                    setDeleteErr(null);
+                  }}
+                  disabled={busy}
+                >
                   取消
                 </button>
               </div>
             </div>
           ) : (
-            <button type="button" className="btn btn--quiet btn--block btn--danger-text" onClick={() => setConfirmDelete(true)}>
+            <button
+              type="button"
+              className="btn btn--quiet btn--block btn--danger-text"
+              onClick={() => {
+                setDeleteErr(null);
+                setConfirmDelete(true);
+              }}
+              disabled={busy}
+            >
               删除账号和数据
             </button>
           )}
@@ -491,16 +539,29 @@ function TimetableSourceActions({ onGo }: { onGo: (tab: "medbind" | "import") =>
 }
 
 function UpdateSection() {
-  const [state, setState] = useState<"idle" | "checking" | "latest" | "found">("idle");
+  const [state, setState] = useState<"idle" | "checking" | "latest" | "found" | "error">("idle");
   const [info, setInfo] = useState<UpdateInfo | null>(null);
+  const checkingRef = useRef(false);
 
   const check = async () => {
+    if (checkingRef.current) return;
+    checkingRef.current = true;
     setState("checking");
     setInfo(null);
     clearSkip();
-    const found = await checkAnyUpdate({ ignoreSkip: true });
-    setInfo(found);
-    setState(found ? "found" : "latest");
+    try {
+      const res = await checkAnyUpdateStatus({ ignoreSkip: true });
+      if (res.status === "found") {
+        setInfo(res.info);
+        setState("found");
+      } else if (res.status === "error") {
+        setState("error");
+      } else {
+        setState("latest");
+      }
+    } finally {
+      checkingRef.current = false;
+    }
   };
 
   return (
@@ -516,9 +577,11 @@ function UpdateSection() {
                   ? "正在问服务器…"
                   : state === "latest"
                     ? "已经是最新版本。"
-                    : state === "found" && info
-                      ? `有新版 ${info.versionName}${info.kind === "page" ? "（刷新页面即可）" : "（装新安装包）"}`
-                      : "发了新版会在这里和底部提示条上告诉你。"}
+                    : state === "error"
+                      ? "检查更新失败，请检查网络后再试。"
+                      : state === "found" && info
+                        ? `有新版 ${info.versionName}${info.kind === "page" ? "（刷新页面即可）" : "（装新安装包）"}`
+                        : "发了新版会在这里和底部提示条上告诉你。"}
               </small>
             </span>
           </li>

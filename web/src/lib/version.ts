@@ -27,11 +27,19 @@ export type UpdateInfo = {
   kind?: "apk" | "page";
 };
 
+export type UpdateCheckResult =
+  | { status: "found"; info: UpdateInfo }
+  | { status: "latest" }
+  | { status: "error" };
+
 const DISMISS_KEY = "stu.update.skip";
 
 /** 下载地址：网页版同源，App 里要拼上自己连的那个服务器地址；附带版本号绕过浏览器旧包缓存。 */
 export function apkHref(path: string, versionCode: number = APP_VERSION_CODE): string {
-  const clean = path.startsWith("/") ? path : `/${path}`;
+  const trimmed = path.trim();
+  const effective = trimmed || "/download/stu-assistant.apk";
+  if (/^https?:\/\//i.test(effective)) return effective;
+  const clean = effective.startsWith("/") ? effective : `/${effective}`;
   const busted =
     clean === "/download/stu-assistant.apk" && versionCode > 0
       ? `${clean}?v=${versionCode}`
@@ -111,14 +119,10 @@ export function autoReloadForStalePage(): boolean {
   }
 }
 
-/**
- * 问服务器要不要更新装着的 App。
- * 返回 null 表示「不用更新 / 问不到」两种无害情况，界面什么都不用做。
- */
-export async function checkForUpdate(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateInfo | null> {
+async function checkForUpdateResult(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateCheckResult> {
   try {
     const res = await api.version(APP_VERSION_NAME, APP_VERSION_CODE);
-    if (!res?.outdated || !res.update) return null;
+    if (!res?.outdated || !res.update) return { status: "latest" };
     const info: UpdateInfo = {
       versionName: res.update.versionName,
       versionCode: res.update.versionCode,
@@ -127,11 +131,50 @@ export async function checkForUpdate(opts: { ignoreSkip?: boolean } = {}): Promi
       mandatory: Boolean(res.update.mandatory),
       kind: "apk",
     };
-    if (!info.mandatory && !opts.ignoreSkip && skippedCode() === info.versionCode) return null;
-    return info;
+    if (!info.mandatory && !opts.ignoreSkip && skippedCode() === info.versionCode) {
+      return { status: "latest" };
+    }
+    return { status: "found", info };
   } catch {
-    return null;
+    return { status: "error" };
   }
+}
+
+async function checkPageUpdateResult(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateCheckResult> {
+  if (IS_NATIVE) return { status: "latest" };
+  try {
+    const res = await fetch(`/version.json?t=${Date.now()}`, { cache: "no-store" });
+    if (!res.ok) return { status: "error" };
+    const data = (await res.json()) as {
+      versionName?: string;
+      versionCode?: number;
+      notes?: string[];
+      releasedAt?: string;
+    };
+    const code = Number(data.versionCode ?? 0);
+    if (!code || code <= APP_VERSION_CODE) return { status: "latest" };
+    const info: UpdateInfo = {
+      versionName: String(data.versionName ?? ""),
+      versionCode: code,
+      apk: "/download/stu-assistant.apk",
+      notes: Array.isArray(data.notes) ? data.notes : [],
+      mandatory: false,
+      kind: "page",
+    };
+    if (!opts.ignoreSkip && skippedCode() === info.versionCode) return { status: "latest" };
+    return { status: "found", info };
+  } catch {
+    return { status: "error" };
+  }
+}
+
+/**
+ * 问服务器要不要更新装着的 App。
+ * 返回 null 表示「不用更新 / 问不到」两种无害情况，界面什么都不用做。
+ */
+export async function checkForUpdate(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateInfo | null> {
+  const res = await checkForUpdateResult(opts);
+  return res.status === "found" ? res.info : null;
 }
 
 /**
@@ -142,39 +185,36 @@ export async function checkForUpdate(opts: { ignoreSkip?: boolean } = {}): Promi
  * App 内不走这条路（App 的资源打在包体里，只有装新包才会变）。
  */
 export async function checkPageUpdate(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateInfo | null> {
-  if (IS_NATIVE) return null;
-  try {
-    const res = await fetch(`/version.json?t=${Date.now()}`, { cache: "no-store" });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      versionName?: string;
-      versionCode?: number;
-      notes?: string[];
-      releasedAt?: string;
+  const res = await checkPageUpdateResult(opts);
+  return res.status === "found" ? res.info : null;
+}
+
+/** 手动检查更新用：区分「有新版 / 已最新 / 检查失败」，避免断网时误报“已是最新”。 */
+export async function checkAnyUpdateStatus(
+  opts: { ignoreSkip?: boolean } = {},
+): Promise<UpdateCheckResult> {
+  const [apk, page] = await Promise.all([
+    checkForUpdateResult(opts),
+    checkPageUpdateResult(opts),
+  ]);
+  const foundApk = apk.status === "found" ? apk.info : null;
+  const foundPage = page.status === "found" ? page.info : null;
+  if (foundApk && foundPage) {
+    return {
+      status: "found",
+      info: foundApk.versionCode >= foundPage.versionCode ? foundApk : foundPage,
     };
-    const code = Number(data.versionCode ?? 0);
-    if (!code || code <= APP_VERSION_CODE) return null;
-    const info: UpdateInfo = {
-      versionName: String(data.versionName ?? ""),
-      versionCode: code,
-      apk: "/download/stu-assistant.apk",
-      notes: Array.isArray(data.notes) ? data.notes : [],
-      mandatory: false,
-      kind: "page",
-    };
-    if (!opts.ignoreSkip && skippedCode() === info.versionCode) return null;
-    return info;
-  } catch {
-    return null;
   }
+  if (foundApk) return { status: "found", info: foundApk };
+  if (foundPage) return { status: "found", info: foundPage };
+  if (IS_NATIVE ? apk.status === "error" : apk.status === "error" && page.status === "error") {
+    return { status: "error" };
+  }
+  return { status: "latest" };
 }
 
 /** 两条线索取更高版本的那个；都没有就是 null。 */
 export async function checkAnyUpdate(opts: { ignoreSkip?: boolean } = {}): Promise<UpdateInfo | null> {
-  const [apk, page] = await Promise.all([
-    checkForUpdate(opts),
-    checkPageUpdate(opts),
-  ]);
-  if (apk && page) return apk.versionCode >= page.versionCode ? apk : page;
-  return apk ?? page;
+  const res = await checkAnyUpdateStatus(opts);
+  return res.status === "found" ? res.info : null;
 }

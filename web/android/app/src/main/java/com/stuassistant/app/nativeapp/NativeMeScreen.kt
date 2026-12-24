@@ -65,6 +65,7 @@ fun NativeMeScreen(
     onSignOut: () -> Unit,
     onNavigate: (String) -> Unit = {},
     initialPanel: String = "main",
+    rootResetTick: Int = 0,
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
@@ -73,20 +74,45 @@ fun NativeMeScreen(
     val context = LocalContext.current
     val toggleFeedback = nHapticFeedback("toggle")
     val validPanels = setOf("main", "sources", "appearance", "about")
-    var busy by remember { mutableStateOf(false) }
+    var busyAction by remember { mutableStateOf<String?>(null) }
+    val busy = busyAction != null
     var message by remember { mutableStateOf<String?>(null) }
     var actionError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
-    var panel by rememberSaveable {
-        mutableStateOf(initialPanel.takeIf { it in validPanels } ?: "main")
-    }
-    LaunchedEffect(initialPanel) {
-        panel = initialPanel.takeIf { it in validPanels } ?: "main"
+    var exportingToday by remember { mutableStateOf(false) }
+    var exportTodayError by remember { mutableStateOf<String?>(null) }
+    var todayFallbackTicket by remember { mutableStateOf<NativeTodayExportTicket?>(null) }
+    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
+    val normalizedInitialPanel = initialPanel.takeIf { it in validPanels } ?: "main"
+    var panel by rememberSaveable { mutableStateOf(normalizedInitialPanel) }
+    var lastInitialPanel by rememberSaveable { mutableStateOf(normalizedInitialPanel) }
+    var lastRootResetTick by remember { mutableIntStateOf(rootResetTick) }
+    fun clearTransientState() {
+        message = null
+        actionError = null
+        exportTodayError = null
+        confirmReset = false
     }
     fun returnToMainPanel() {
+        clearTransientState()
         panel = "main"
-        if (initialPanel != "main") {
+        if (normalizedInitialPanel != "main") {
             onNavigate("me")
+        }
+    }
+    LaunchedEffect(normalizedInitialPanel) {
+        if (normalizedInitialPanel != lastInitialPanel) {
+            lastInitialPanel = normalizedInitialPanel
+            clearTransientState()
+            panel = normalizedInitialPanel
+        }
+    }
+    LaunchedEffect(rootResetTick) {
+        if (rootResetTick != lastRootResetTick) {
+            lastRootResetTick = rootResetTick
+            if (panel != "main") {
+                returnToMainPanel()
+            }
         }
     }
     val foregroundActive = campusForeground()
@@ -98,10 +124,6 @@ fun NativeMeScreen(
             delay(60_000)
         }
     }
-    var exportingToday by remember { mutableStateOf(false) }
-    var exportTodayError by remember { mutableStateOf<String?>(null) }
-    var todayFallbackTicket by remember { mutableStateOf<NativeTodayExportTicket?>(null) }
-    var privacyExpanded by rememberSaveable { mutableStateOf(false) }
     val updateState by store.updater.state.collectAsState()
     val appVersion = remember(store.updater) { store.updater.currentVersion().first }
     val hasUpdate = updateState.release != null &&
@@ -133,14 +155,17 @@ fun NativeMeScreen(
         "manual" to "手动课表",
     )
     val hasTimetable = !s.preview && !s.sample && (s.timetable?.optJSONArray("courses")?.length() ?: 0) > 0
-    val connected = !s.preview && (bound.any { it in setOf("jw", "mystu", "med", "manual") } || hasTimetable)
+    val hasCampusBound = !s.preview && bound.any { it == "jw" || it == "mystu" }
+    val hasMedBound = !s.preview && ("med" in bound || s.medLinked)
+    val hasManualTimetable = !s.preview && ("manual" in bound || (hasTimetable && !hasCampusBound && !hasMedBound))
+    val connected = hasCampusBound || hasMedBound || hasManualTimetable
     val expired = s.sources.filter {
         it.optString("state") == "need_login" && it.optString("source") in bound
     }
 
-    fun action(block: suspend () -> Unit) {
-        if (busy) return
-        busy = true
+    fun action(kind: String, block: suspend () -> Unit) {
+        if (busyAction != null) return
+        busyAction = kind
         message = null
         actionError = null
         scope.launch {
@@ -151,7 +176,7 @@ fun NativeMeScreen(
             } catch (error: Exception) {
                 actionError = formatLocalError(error)
             } finally {
-                busy = false
+                busyAction = null
             }
         }
     }
@@ -190,6 +215,9 @@ fun NativeMeScreen(
             "main" -> NativeMeOverview(
                 s = s,
                 connected = connected,
+                hasCampusBound = hasCampusBound,
+                hasMedBound = hasMedBound,
+                hasManualTimetable = hasManualTimetable,
                 hasTimetable = hasTimetable,
                 appVersion = appVersion,
                 hasUpdate = hasUpdate,
@@ -198,19 +226,24 @@ fun NativeMeScreen(
                 expiredCount = expired.size,
                 shortSourceNames = shortSourceNames,
                 bound = bound,
-                busy = busy,
+                busyAction = busyAction,
                 statusMessage = message,
                 statusError = actionError,
                 confirmReset = confirmReset,
                 onConfirmReset = { confirmReset = it },
                 onConnect = onConnect,
                 onNavigate = onNavigate,
-                onOpenPanel = { panel = it },
+                onOpenPanel = { target ->
+                    if (target in validPanels && target != panel) {
+                        clearTransientState()
+                        panel = target
+                    }
+                },
                 onExportToday = {
                     if (exportingToday) return@NativeMeOverview
+                    exportingToday = true
+                    exportTodayError = null
                     scope.launch {
-                        exportingToday = true
-                        exportTodayError = null
                         try {
                             val semester = s.timetable?.optString("semester")?.trim()?.takeIf { it.isNotBlank() }
                             val ticket = store.exportTodayTimetable(semester)
@@ -227,19 +260,19 @@ fun NativeMeScreen(
                     }
                 },
                 onExitPreview = {
-                    action {
+                    action("exitPreview") {
                         withContext(Dispatchers.IO) { store.exitPreview() }
                         onSignOut()
                     }
                 },
                 onClearCredentials = {
-                    action {
+                    action("clearCredentials") {
                         store.clearCampusCredentials()
                         message = "已清除登录凭据，本地课表与事项已保留。"
                     }
                 },
                 onResetAll = {
-                    action {
+                    action("resetAll") {
                         store.resetAllLocalData()
                         confirmReset = false
                         onSignOut()
@@ -298,17 +331,28 @@ fun NativeMeScreen(
                                             s.schoolId.isNotBlank() -> "学号 ${s.schoolId}"
                                             s.medName.isNotBlank() -> s.medName
                                             s.medUsername.isNotBlank() -> "医学院 ${s.medUsername}"
+                                            hasMedBound -> "医学院教务"
+                                            hasManualTimetable -> "手动课表"
                                             else -> "未连接账号"
                                         }
                                         NText(identity, 17, bold = true, maxLines = 1, softWrap = false)
                                     }
-                                    NTag(if (connected) "本机直连" else "待连接", if (connected) tones.leaf else c.brand)
+                                    val statusBadgeText = when {
+                                        hasCampusBound || hasMedBound -> "本机直连"
+                                        hasManualTimetable -> "本机课表"
+                                        else -> "待连接"
+                                    }
+                                    NTag(statusBadgeText, if (connected) tones.leaf else c.brand)
                                 }
                                 val boundLabels = listOf("jw", "mystu", "med", "manual")
                                     .filter { it in bound }
                                     .mapNotNull { shortSourceNames[it] }
                                 NText(
-                                    if (boundLabels.isNotEmpty()) "已连 ${boundLabels.joinToString(" · ")}" else "未连接课表源",
+                                    when {
+                                        boundLabels.isNotEmpty() -> "已连 ${boundLabels.joinToString(" · ")}"
+                                        hasManualTimetable -> "已导入本机课表"
+                                        else -> "未连接课表源"
+                                    },
                                     13,
                                     muted = true,
                                     maxLines = 1,
@@ -327,10 +371,7 @@ fun NativeMeScreen(
                             NChips(
                                 options = options,
                                 value = s.activeTimetableSource ?: s.availableTimetableSources.first(),
-                                onSelect = {
-                                    store.selectTimetableSource(it)
-                                    toggleFeedback()
-                                },
+                                onSelect = { store.selectTimetableSource(it) },
                                 haptic = "toggle",
                             )
                         }
@@ -396,10 +437,11 @@ fun NativeMeScreen(
                                 NText("数据来源", 19, bold = true, maxLines = 1, softWrap = false)
                             }
                             NButton(
-                                label = if (s.syncing) "同步中…" else "立即同步",
+                                label = if (s.syncing || busyAction == "sync") "同步中…" else "立即同步",
                                 enabled = !s.syncing && !busy,
                                 onClick = {
-                                    action {
+                                    if (s.syncing || busyAction != null) return@NButton
+                                    action("sync") {
                                         store.refresh("force")
                                     }
                                 },
@@ -521,8 +563,10 @@ fun NativeMeScreen(
                                 }
                             }
                         }
-                        if (connected) {
-                            NativeMeConnectCard("重新连接本部账号", "", onConnect)
+                        if (hasCampusBound) {
+                            NativeMeConnectCard("重新连接本部账号", "教务或 MySTU 掉线时重新直连", onConnect)
+                        } else if (connected) {
+                            NativeMeConnectCard("连接本部校园账号", "课表、作业、考试与成绩", onConnect)
                         }
                         if (s.rememberSchool) {
                             NCard {
@@ -535,9 +579,9 @@ fun NativeMeScreen(
                                         NText("已加密保存校园密码", 13, muted = true)
                                     }
                                     NButton(
-                                        label = "清除",
+                                        label = if (busyAction == "clear") "清除中…" else "清除",
                                         onClick = {
-                                            action {
+                                            action("clear") {
                                                 withContext(Dispatchers.IO) { store.clearSchool() }
                                                 if (store.state.value.rememberSchool) {
                                                     throw NativeApiError("secure_storage", 0, store.state.value.error ?: "本机学校密码未能清除")
@@ -563,10 +607,7 @@ fun NativeMeScreen(
                     NChips(
                         options = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色"),
                         value = s.theme,
-                        onSelect = {
-                            store.setAppearance(theme = it)
-                            toggleFeedback()
-                        },
+                        onSelect = { store.setAppearance(theme = it) },
                         haptic = "toggle",
                     )
                     NDivider()
@@ -574,10 +615,7 @@ fun NativeMeScreen(
                     NChips(
                         options = listOf("glass" to "液态玻璃", "modern" to "简约"),
                         value = s.style,
-                        onSelect = {
-                            store.setAppearance(style = it)
-                            toggleFeedback()
-                        },
+                        onSelect = { store.setAppearance(style = it) },
                         haptic = "toggle",
                     )
                     NDivider()
@@ -727,6 +765,9 @@ fun NativeMeScreen(
 private fun NativeMeOverview(
     s: NativeState,
     connected: Boolean,
+    hasCampusBound: Boolean,
+    hasMedBound: Boolean,
+    hasManualTimetable: Boolean,
     hasTimetable: Boolean,
     appVersion: String,
     hasUpdate: Boolean,
@@ -735,7 +776,7 @@ private fun NativeMeOverview(
     expiredCount: Int,
     shortSourceNames: Map<String, String>,
     bound: Set<String>,
-    busy: Boolean,
+    busyAction: String?,
     statusMessage: String?,
     statusError: String?,
     confirmReset: Boolean,
@@ -750,18 +791,23 @@ private fun NativeMeOverview(
 ) {
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
+    val navFeedback = nHapticFeedback("navigation")
+    val busy = busyAction != null
     val boundLabels = listOf("jw", "mystu", "med", "manual").filter { it in bound }.mapNotNull { shortSourceNames[it] }
     val headline = when {
         s.preview -> "示例模式"
         s.schoolId.isNotBlank() -> "学号 ${s.schoolId}"
         s.medName.isNotBlank() -> s.medName
         s.medUsername.isNotBlank() -> "医学院 ${s.medUsername}"
+        hasMedBound -> "医学院教务"
+        hasManualTimetable -> "手动课表"
         else -> "未连接账号"
     }
     val statusText = when {
         s.preview -> "点击连接自己的课表"
         expiredCount > 0 -> "登录已过期，点击重连"
         boundLabels.isNotEmpty() -> "已连 ${boundLabels.joinToString(" · ")}"
+        hasManualTimetable -> "已导入本机课表"
         else -> "点击连接课表"
     }
 
@@ -780,6 +826,7 @@ private fun NativeMeOverview(
                 indication = null,
                 role = Role.Button,
             ) {
+                navFeedback()
                 if (s.preview || (!connected && expiredCount == 0)) {
                     onConnect()
                 } else {
@@ -840,10 +887,11 @@ private fun NativeMeOverview(
         NCard {
             NRow(
                 title = "课表与账号",
-                trailing = if (connected) {
-                    s.syncedAt?.let { "${AcademicClock.ago(it)}同步" } ?: "已连接"
-                } else {
-                    "未连接"
+                trailing = when {
+                    s.syncedAt != null && connected -> "${AcademicClock.ago(s.syncedAt)}同步"
+                    hasCampusBound || hasMedBound -> "已连接"
+                    hasManualTimetable -> "已导入"
+                    else -> "未连接"
                 },
                 leadingIcon = "refresh",
                 onClick = { onOpenPanel("sources") },
@@ -857,7 +905,7 @@ private fun NativeMeOverview(
             NDivider()
             NRow(
                 title = "医学院教务",
-                trailing = if ("med" in bound) "已连接" else "",
+                trailing = if (hasMedBound) "已连接" else "",
                 leadingIcon = "shield",
                 onClick = { onNavigate("medical") },
             )
@@ -865,6 +913,7 @@ private fun NativeMeOverview(
                 NDivider()
                 NRow(
                     title = if (exportingToday) "正在导出…" else "导入到 today",
+                    trailing = if (exportingToday) "请稍候" else "",
                     leadingIcon = "external",
                     onClick = onExportToday,
                 )
@@ -897,7 +946,7 @@ private fun NativeMeOverview(
 
     if (s.preview) {
         NButton(
-            label = "退出示例模式",
+            label = if (busyAction == "exitPreview") "正在退出…" else "退出示例模式",
             onClick = onExitPreview,
             enabled = !busy,
             primary = true,
@@ -907,7 +956,7 @@ private fun NativeMeOverview(
     } else {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             NButton(
-                label = "清除校园登录凭据",
+                label = if (busyAction == "clearCredentials") "正在清除…" else "清除校园登录凭据",
                 onClick = onClearCredentials,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
@@ -922,7 +971,7 @@ private fun NativeMeOverview(
                     ) {
                         CompositionLocalProvider(LocalNativeColors provides c.copy(brand = c.danger)) {
                             NButton(
-                                label = if (busy) "正在重置…" else "确认重置",
+                                label = if (busyAction == "resetAll") "正在重置…" else "确认重置",
                                 onClick = onResetAll,
                                 enabled = !busy,
                                 primary = true,
@@ -995,12 +1044,12 @@ private fun NativeMeConnectCard(
     Row(
         Modifier
             .fillMaxWidth()
-            .nativeGlassCard(20)
             .nativeCardAction(
                 onClick = onClick,
                 haptic = NativeButtonHaptic.Navigation,
                 shape = shape,
             )
+            .nativeGlassCard(20)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1092,7 +1141,12 @@ private fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
                             .clip(cardShape)
                             .background(bgColor)
                             .border(if (active) 1.5.dp else 1.dp, if (active) c.brand else c.border, cardShape)
-                            .selectable(selected = active, role = Role.RadioButton) { onSelect(option.key) }
+                            .selectable(
+                                selected = active,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.RadioButton,
+                            ) { onSelect(option.key) }
                             .semantics {
                                 selected = active
                                 contentDescription = "${option.label}（${option.subtitle}）"

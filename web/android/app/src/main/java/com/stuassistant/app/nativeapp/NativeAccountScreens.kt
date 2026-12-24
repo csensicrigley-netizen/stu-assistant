@@ -8,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,8 +21,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -172,8 +175,18 @@ private fun NativeCampusBind(
     var activeChallenge by remember { mutableStateOf<ActiveLocalChallenge?>(null) }
     var challengeInput by remember { mutableStateOf("") }
     var bindJob by remember { mutableStateOf<Job?>(null) }
+    var bindAttempt by remember { mutableIntStateOf(0) }
+    val inputsEditable = !running && result == null
+
+    DisposableEffect(Unit) {
+        onDispose {
+            activeChallenge?.deferred?.complete(null)
+            bindJob?.cancel()
+        }
+    }
 
     fun cancelOngoing(leave: Boolean) {
+        bindAttempt++
         activeChallenge?.deferred?.complete(null)
         activeChallenge = null
         challengeInput = ""
@@ -185,7 +198,7 @@ private fun NativeCampusBind(
     }
 
     BackHandler(enabled = onCancel != null || running) {
-        cancelOngoing(leave = !running || onCancel != null)
+        if (running) cancelOngoing(leave = false) else cancelOngoing(leave = true)
     }
 
     NativeAccountSurface {
@@ -224,13 +237,13 @@ private fun NativeCampusBind(
             }
         }
 
-        NField("学号 / 校园账号", account, { if (!running) account = it.take(40) }, enabled = !running)
-        NField("学校统一认证密码", password, { if (!running) password = it.take(200) }, password = true, enabled = !running)
+        NField("学号 / 校园账号", account, { if (inputsEditable) account = it.take(40) }, enabled = inputsEditable)
+        NField("学校统一认证密码", password, { if (inputsEditable) password = it.take(200) }, password = true, enabled = inputsEditable)
 
         AccountCheckbox(
             checked = agree,
             onCheckedChange = { agree = it },
-            enabled = !running,
+            enabled = inputsEditable,
             label = buildAnnotatedString {
                 withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("本人授权") }
                 append("：我确认使用的是")
@@ -243,7 +256,7 @@ private fun NativeCampusBind(
         AccountCheckbox(
             checked = rememberPassword,
             onCheckedChange = { rememberPassword = it },
-            enabled = !running,
+            enabled = inputsEditable,
             label = AnnotatedString("在本机加密记住校园密码，会话过期时由本机直连重连（不上传服务器，随时可在「我的」中清除）"),
         )
 
@@ -327,10 +340,12 @@ private fun NativeCampusBind(
             NButton(
                 label = "本机直连并同步",
                 onClick = {
+                    if (running) return@NButton
                     when {
                         !agree -> problem = "请先勾选确认本人只读授权。"
                         account.trim().length < 3 || password.isEmpty() -> problem = "请填写校园账号和学校统一认证密码。"
                         else -> {
+                            val attempt = ++bindAttempt
                             running = true
                             problem = null
                             result = null
@@ -341,11 +356,16 @@ private fun NativeCampusBind(
                                 try {
                                     val handler = SchoolChallengeHandler { challenge ->
                                         val deferred = CompletableDeferred<String?>()
-                                        withContext(Dispatchers.Main.immediate) {
-                                            challengeInput = ""
-                                            activeChallenge = ActiveLocalChallenge(challenge, deferred)
+                                        val accepted = withContext(Dispatchers.Main.immediate) {
+                                            if (attempt != bindAttempt) {
+                                                false
+                                            } else {
+                                                challengeInput = ""
+                                                activeChallenge = ActiveLocalChallenge(challenge, deferred)
+                                                true
+                                            }
                                         }
-                                        deferred.await()
+                                        if (!accepted) null else deferred.await()
                                     }
                                     val res = store.bindCampusLocal(
                                         studentId = cleanAccount,
@@ -354,6 +374,7 @@ private fun NativeCampusBind(
                                         services = listOf("jw", "mystu"),
                                         onChallenge = handler,
                                     )
+                                    if (attempt != bindAttempt) return@launch
                                     password = ""
                                     activeChallenge = null
                                     result = res
@@ -361,10 +382,15 @@ private fun NativeCampusBind(
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Exception) {
-                                    activeChallenge = null
-                                    problem = accountError(error)
+                                    if (attempt == bindAttempt) {
+                                        activeChallenge = null
+                                        problem = accountError(error)
+                                    }
                                 } finally {
-                                    running = false
+                                    if (attempt == bindAttempt) {
+                                        bindJob = null
+                                        running = false
+                                    }
                                 }
                             }
                         }
@@ -378,7 +404,7 @@ private fun NativeCampusBind(
 
         if (running) {
             NButton("取消这次连接", { cancelOngoing(leave = false) }, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Utility)
-        } else {
+        } else if (result == null) {
             NButton("稍后再连", { cancelOngoing(leave = true) }, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
         }
     }
@@ -417,6 +443,8 @@ private fun AccountCheckbox(checked: Boolean, onCheckedChange: (Boolean) -> Unit
             .toggleable(
                 value = checked,
                 enabled = enabled,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
                 role = Role.Checkbox,
                 onValueChange = { next -> if (next != checked) { tick(); onCheckedChange(next) } },
             )

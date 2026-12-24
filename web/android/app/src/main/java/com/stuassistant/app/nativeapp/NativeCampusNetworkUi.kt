@@ -576,6 +576,7 @@ internal fun environmentAccentColor(snapshot: CampusNetworkSnapshot): Color {
 @Composable
 private fun CampusNetworkActionButtons(
     recheckLabel: String,
+    compactRecheckLabel: String = recheckLabel,
     recheckEnabled: Boolean,
     onRecheck: () -> Unit,
     offerRule: Boolean,
@@ -584,7 +585,8 @@ private fun CampusNetworkActionButtons(
     offerWebVpn: Boolean,
     onOpenWebVpn: () -> Unit,
 ) {
-    val copyLabel = if (copied) "已复制直连规则" else "复制直连规则"
+    val fullCopyLabel = if (copied) "已复制直连规则" else "复制直连规则"
+    val compactCopyLabel = if (copied) "已复制" else "复制规则"
     when {
         offerRule && offerWebVpn -> {
             Column(
@@ -592,7 +594,7 @@ private fun CampusNetworkActionButtons(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 NButton(
-                    label = copyLabel,
+                    label = fullCopyLabel,
                     onClick = onCopyRule,
                     primary = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -603,14 +605,14 @@ private fun CampusNetworkActionButtons(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     NButton(
-                        label = recheckLabel,
+                        label = compactRecheckLabel,
                         onClick = onRecheck,
                         enabled = recheckEnabled,
                         modifier = Modifier.weight(1f),
                         haptic = NativeButtonHaptic.Utility,
                     )
                     NButton(
-                        label = "打开 WebVPN",
+                        label = "WebVPN",
                         onClick = onOpenWebVpn,
                         modifier = Modifier.weight(1f),
                         haptic = NativeButtonHaptic.Navigation,
@@ -624,14 +626,14 @@ private fun CampusNetworkActionButtons(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 NButton(
-                    label = recheckLabel,
+                    label = compactRecheckLabel,
                     onClick = onRecheck,
                     enabled = recheckEnabled,
                     modifier = Modifier.weight(1f),
                     haptic = NativeButtonHaptic.Utility,
                 )
                 NButton(
-                    label = copyLabel,
+                    label = compactCopyLabel,
                     onClick = onCopyRule,
                     primary = true,
                     modifier = Modifier.weight(1f),
@@ -645,14 +647,14 @@ private fun CampusNetworkActionButtons(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 NButton(
-                    label = recheckLabel,
+                    label = compactRecheckLabel,
                     onClick = onRecheck,
                     enabled = recheckEnabled,
                     modifier = Modifier.weight(1f),
                     haptic = NativeButtonHaptic.Utility,
                 )
                 NButton(
-                    label = "打开 WebVPN",
+                    label = "WebVPN",
                     onClick = onOpenWebVpn,
                     modifier = Modifier.weight(1f),
                     haptic = NativeButtonHaptic.Navigation,
@@ -697,16 +699,28 @@ fun CampusNetworkPreflightBanner(
     val offerRule = shouldOfferDirectProxyRule(snapshot, source)
     val offerWebVpn = shouldOfferWebVpn(snapshot, source)
     var copiedTick by remember { mutableIntStateOf(0) }
+    var copyFailedTick by remember { mutableIntStateOf(0) }
     val copied = copiedTick > 0
+    val copyFailed = copyFailedTick > 0
     val triggerCopy: () -> Unit = {
         if (onCopyDirectRule()) {
+            copyFailedTick = 0
             copiedTick++
+        } else {
+            copiedTick = 0
+            copyFailedTick++
         }
     }
     LaunchedEffect(copiedTick) {
         if (copiedTick > 0) {
             delay(2_600)
             copiedTick = 0
+        }
+    }
+    LaunchedEffect(copyFailedTick) {
+        if (copyFailedTick > 0) {
+            delay(3_200)
+            copyFailedTick = 0
         }
     }
 
@@ -744,8 +758,14 @@ fun CampusNetworkPreflightBanner(
                 enter = campusExpandEnter(reduced),
                 exit = campusCollapseExit(reduced),
             ) {
-                Box(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     DirectRuleSnippetBox(copied = copied, onClick = triggerCopy)
+                    if (copyFailed) {
+                        NText("未能写入剪贴板，请手动输入上方规则", 12, color = c.danger)
+                    }
                 }
             }
         }
@@ -806,16 +826,28 @@ fun CampusNetworkDiagCard(
     val offerRule = shouldOfferDirectProxyRule(snapshot, "campus", sources)
     val offerWebVpn = shouldOfferWebVpn(snapshot, "campus")
     var copiedTick by remember { mutableIntStateOf(0) }
+    var copyFailedTick by remember { mutableIntStateOf(0) }
     val copied = copiedTick > 0
+    val copyFailed = copyFailedTick > 0
     val triggerCopy: () -> Unit = {
         if (onCopyDirectRule()) {
+            copyFailedTick = 0
             copiedTick++
+        } else {
+            copiedTick = 0
+            copyFailedTick++
         }
     }
     LaunchedEffect(copiedTick) {
         if (copiedTick > 0) {
             delay(2_600)
             copiedTick = 0
+        }
+    }
+    LaunchedEffect(copyFailedTick) {
+        if (copyFailedTick > 0) {
+            delay(3_200)
+            copyFailedTick = 0
         }
     }
 
@@ -925,14 +957,21 @@ fun CampusNetworkDiagCard(
                 enter = campusExpandEnter(reduced),
                 exit = campusCollapseExit(reduced),
             ) {
-                Box(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     DirectRuleSnippetBox(copied = copied, onClick = triggerCopy)
+                    if (copyFailed) {
+                        NText("未能写入剪贴板，请手动输入上方规则", 12, color = c.danger)
+                    }
                 }
             }
         }
 
         CampusNetworkActionButtons(
             recheckLabel = if (snapshot.probing) "正在检测…" else "检测学校连接",
+            compactRecheckLabel = if (snapshot.probing) "检测中…" else "重新检测",
             recheckEnabled = !snapshot.probing,
             onRecheck = onRecheck,
             offerRule = offerRule,
