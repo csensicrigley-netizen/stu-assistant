@@ -346,7 +346,9 @@ private fun NativeDialogLayer(
                                         val direction = if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
                                         if (!focusManager.moveFocus(direction)) {
                                             focusManager.clearFocus(force = true)
-                                            entry.focus.requestFocus(direction)
+                                            // Group entry uses 2-D child search. Down starts at its top edge,
+                                            // Up at its bottom edge, preserving forward/reverse wrapping without Next/Previous.
+                                            entry.focus.requestFocus(if (event.isShiftPressed) FocusDirection.Up else FocusDirection.Down)
                                         }
                                     }
                                     true
@@ -481,7 +483,10 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
                     Box(Modifier.size(40.dp, 5.dp).background(colors.border, RoundedRectangle(3.dp)))
                 }
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 12.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .nativeSheetDragHandle(drag, active)
+                        .padding(start = 20.dp, end = 12.dp, bottom = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.weight(1f).semantics { heading() }) { NText(entry.title.value, 24, true) }

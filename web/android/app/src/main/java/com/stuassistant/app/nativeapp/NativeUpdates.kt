@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -169,9 +170,11 @@ private fun updateBadgeColor(tone: Int): Color {
     }
 }
 
-private fun updateSectionErrorText(state: AppUpdateState): String? = when (state.phase) {
+internal fun updateSectionErrorText(state: AppUpdateState): String? = when (state.phase) {
     AppUpdatePhase.ERROR -> state.errorMessage ?: "更新失败"
-    AppUpdatePhase.READY_TO_INSTALL -> state.errorMessage
+    AppUpdatePhase.READY_TO_INSTALL,
+    AppUpdatePhase.AVAILABLE,
+    AppUpdatePhase.IDLE -> state.errorMessage
     else -> null
 }
 
@@ -183,6 +186,7 @@ internal fun launchInstallOrPermission(context: Context, updater: NativeAppUpdat
     } else {
         updater.markAwaitingInstallPermission()
         if (!openUnknownSourcesSettings(context)) {
+            updater.clearAwaitingInstallPermission()
             if (!launchApkInstaller(context, file)) {
                 updater.reportInstallerLaunchFailed()
             }
@@ -199,6 +203,7 @@ private fun triggerManualInstall(context: Context, updater: NativeAppUpdater) {
 private fun CompactGlassCircleButton(
     contentDescriptionText: String,
     onClick: () -> Unit,
+    enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val c = LocalNativeColors.current
@@ -206,8 +211,8 @@ private fun CompactGlassCircleButton(
     val progress = liquidGlassThemeProgress()
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
-    val pressScale = rememberPressScale(pressed, NativeMotion.PressIcon)
-    val commitRelease = NativePressFeedback(source, enabled = true, haptic = NativeButtonHaptic.Utility)
+    val pressScale = rememberPressScale(pressed, NativeMotion.PressIcon, enabled = enabled)
+    val commitRelease = NativePressFeedback(source, enabled = enabled, haptic = NativeButtonHaptic.Utility)
     val surfaceColor = c.surface.copy(alpha = 0.52f - 0.10f * progress)
     val baseModifier = modifier
         .size(44.dp)
@@ -232,6 +237,7 @@ private fun CompactGlassCircleButton(
     Box(
         modifier = styledModifier
             .clickable(
+                enabled = enabled,
                 interactionSource = source,
                 indication = null,
                 role = Role.Button,
@@ -286,12 +292,12 @@ private fun RollingPercentOdometer(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (hundreds != null) {
-            OdometerDigitSlot(digit = hundreds, style = style)
+            key("hundreds") { OdometerDigitSlot(digit = hundreds, style = style) }
         }
         if (tens != null) {
-            OdometerDigitSlot(digit = tens, style = style)
+            key("tens") { OdometerDigitSlot(digit = tens, style = style) }
         }
-        OdometerDigitSlot(digit = ones, style = style)
+        key("ones") { OdometerDigitSlot(digit = ones, style = style) }
         BasicText(
             text = "%",
             style = style,
@@ -932,9 +938,10 @@ private fun BrowserFallbackLink(
     topPadding: Dp = 8.dp,
 ) {
     val context = LocalContext.current
-    var cachedUrl by remember { mutableStateOf(downloadUrl) }
+    val safeDownloadUrl = downloadUrl?.trim()?.takeIf { it.startsWith("https://", ignoreCase = true) }
+    var cachedUrl by remember { mutableStateOf(safeDownloadUrl) }
     var cachedCode by remember { mutableLongStateOf(versionCode) }
-    if (!downloadUrl.isNullOrBlank()) cachedUrl = downloadUrl
+    if (safeDownloadUrl != null) cachedUrl = safeDownloadUrl
     if (versionCode > 0L) cachedCode = versionCode
 
     AnimatedVisibility(
@@ -942,7 +949,7 @@ private fun BrowserFallbackLink(
         enter = updateExpandEnter(reduced),
         exit = updateCollapseExit(reduced),
     ) {
-        val rawUrl = cachedUrl ?: return@AnimatedVisibility
+        val rawUrl = cachedUrl?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: return@AnimatedVisibility
         val url = if (cachedCode > 0L && !rawUrl.contains('?')) "$rawUrl?v=$cachedCode" else rawUrl
         Box(
             modifier = Modifier
@@ -1105,6 +1112,7 @@ private fun MorphingUpdateActionBar(
                             CompactGlassCircleButton(
                                 contentDescriptionText = "取消下载",
                                 onClick = { updater.cancelDownload() },
+                                enabled = showCancel,
                             )
                         }
                     }
@@ -1143,6 +1151,8 @@ private fun MorphingUpdateActionBar(
             }
 
             MorphActionSlot.ERROR_RETRY -> {
+                val checkingNow = state.checking || state.phase == AppUpdatePhase.CHECKING
+                val retryAllowed = activeRelease != null && activeRelease.downloadUrl.isNotBlank()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1159,16 +1169,41 @@ private fun MorphingUpdateActionBar(
                                 .height(50.dp),
                             haptic = NativeButtonHaptic.Utility,
                         )
+                    } else {
+                        NButton(
+                            label = if (checkingNow) "检查中…" else "重新检查",
+                            onClick = { updater.checkForUpdate(manual = true) },
+                            enabled = !checkingNow,
+                            primary = !retryAllowed,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                            haptic = NativeButtonHaptic.Utility,
+                        )
                     }
-                    NButton(
-                        label = "重试",
-                        onClick = { activeRelease?.let(updater::startDownloadAndInstall) },
-                        primary = true,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                        haptic = NativeButtonHaptic.Submit,
-                    )
+                    if (retryAllowed) {
+                        NButton(
+                            label = "重试",
+                            onClick = { updater.startDownloadAndInstall(activeRelease) },
+                            enabled = !checkingNow,
+                            primary = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                            haptic = NativeButtonHaptic.Submit,
+                        )
+                    } else if (showDismissButton) {
+                        NButton(
+                            label = if (checkingNow) "检查中…" else "重新检查",
+                            onClick = { updater.checkForUpdate(manual = true) },
+                            enabled = !checkingNow,
+                            primary = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(50.dp),
+                            haptic = NativeButtonHaptic.Submit,
+                        )
+                    }
                 }
             }
         }
@@ -1183,8 +1218,6 @@ fun NativeUpdateSection(store: NativeStore) {
     val version = remember(updater) { updater.currentVersion() }
     val u by updater.state.collectAsState()
     val rel = u.release
-    var cachedRelease by remember { mutableStateOf(rel) }
-    if (rel != null) cachedRelease = rel
 
     val badge = updateStatusBadge(u)
     val errorText = updateSectionErrorText(u)
@@ -1202,11 +1235,9 @@ fun NativeUpdateSection(store: NativeStore) {
             u.phase == AppUpdatePhase.ERROR
         )
 
-    val showBrowserLink = (rel ?: cachedRelease) != null && (
-        u.showBrowserFallback ||
-            u.phase == AppUpdatePhase.READY_TO_INSTALL ||
-            u.phase == AppUpdatePhase.ERROR
-        )
+    val showBrowserLink = rel != null &&
+        rel.downloadUrl.startsWith("https://", ignoreCase = true) &&
+        u.showBrowserFallback
 
     MeSectionHeader("版本与更新", "spark")
     NCard(animateSize = true, verticalSpacing = 0.dp) {
@@ -1286,7 +1317,7 @@ fun NativeUpdateSection(store: NativeStore) {
 
         MorphingUpdateActionBar(
             state = u,
-            activeRelease = rel ?: cachedRelease,
+            activeRelease = rel,
             updater = updater,
             showDismissButton = false,
             onDismiss = null,
@@ -1296,8 +1327,8 @@ fun NativeUpdateSection(store: NativeStore) {
 
         BrowserFallbackLink(
             visible = showBrowserLink,
-            downloadUrl = (rel ?: cachedRelease)?.downloadUrl,
-            versionCode = (rel ?: cachedRelease)?.versionCode ?: 0L,
+            downloadUrl = rel?.downloadUrl,
+            versionCode = rel?.versionCode ?: 0L,
             reduced = reduced,
             topPadding = 8.dp,
         )
@@ -1381,9 +1412,8 @@ fun NativeUpdatePrompt(
 
         val promptNotes = remember(active.notes) { active.notes.take(3) }
         val showPromptNotes = promptNotes.isNotEmpty() && promptErrorText == null
-        val showBrowserLink = u.showBrowserFallback ||
-            u.phase == AppUpdatePhase.READY_TO_INSTALL ||
-            u.phase == AppUpdatePhase.ERROR
+        val showBrowserLink = active.downloadUrl.startsWith("https://", ignoreCase = true) &&
+            u.showBrowserFallback
 
         CompositionLocalProvider(LocalNativeBackdrop provides backdrop) {
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {

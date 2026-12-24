@@ -260,6 +260,7 @@ class NativeAppUpdaterTest {
             val err = awaitPhase(updater, { it.phase == AppUpdatePhase.ERROR })
             assertEquals(AppUpdatePhase.ERROR, err.phase)
             assertTrue(err.errorMessage.orEmpty().contains("拦截"))
+            assertFalse("Untrusted redirect must not offer browser fallback", err.showBrowserFallback)
 
             val sameOriginRelease = parseAppUpdateRelease(
                 baseUrl,
@@ -978,6 +979,168 @@ class NativeAppUpdaterTest {
         }
     }
 
+    @Test
+    fun untrustedUrlSuppressesDownloadUrlAndBrowserFallback() = runBlocking {
+        val evilCrossOrigin = parseAppUpdateRelease(
+            "https://stu.oyishi.asia",
+            sampleMetaJson(apk = "https://evil.example/stu.apk").getJSONObject("update"),
+        )!!
+        assertEquals("", evilCrossOrigin.downloadUrl)
+
+        val evilHttp = parseAppUpdateRelease(
+            "https://stu.oyishi.asia",
+            sampleMetaJson(apk = "http://stu.oyishi.asia/download/stu.apk").getJSONObject("update"),
+        )!!
+        assertEquals("", evilHttp.downloadUrl)
+
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson(apk = "https://evil.example/stu.apk") },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.startDownloadAndInstall(evilCrossOrigin)
+            val err = updater.state.value
+            assertEquals(AppUpdatePhase.ERROR, err.phase)
+            assertTrue(err.errorMessage.orEmpty().contains("拦截"))
+            assertFalse("Untrusted URL must not offer browser fallback", err.showBrowserFallback)
+            assertEquals("", err.release?.downloadUrl)
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun cancelDuringArchiveVerificationDoesNotLaunchInstaller() = runBlocking {
+        val apkBytes = syntheticApkBytes(2048)
+        val baseUrl = startHttpServer { http ->
+            http.createContext("/download/stu-assistant.apk") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                ex.sendResponseHeaders(200, apkBytes.size.toLong())
+                ex.responseBody.use { it.write(apkBytes) }
+            }
+        }
+        val verifyEntered = CountDownLatch(1)
+        val allowVerifyFinish = CountDownLatch(1)
+        val platform = FakeUpdatePlatform(
+            dir = File(tempDir, "updates"),
+            version = "1.2.2" to 70L,
+            canInstallFlag = AtomicBoolean(true),
+            verifyRef = AtomicReference(ApkVerificationResult.Valid),
+            usableSpaceRef = AtomicLong(2L * 1024L * 1024L * 1024L),
+            pendingInstallRef = AtomicReference(null),
+            onVerifyArchive = {
+                verifyEntered.countDown()
+                allowVerifyFinish.await(5, TimeUnit.SECONDS)
+            },
+        )
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.checkForUpdate(manual = true)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
+            updater.startDownloadAndInstall()
+            assertTrue("Expected archive verification to start", verifyEntered.await(3, TimeUnit.SECONDS))
+
+            updater.cancelDownload()
+            allowVerifyFinish.countDown()
+
+            val afterCancel = awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
+            assertEquals(AppUpdatePhase.AVAILABLE, afterCancel.phase)
+            assertEquals(0L, afterCancel.installSignal)
+            assertNull(afterCancel.verifiedApkPath)
+        } finally {
+            allowVerifyFinish.countDown()
+            updater.close()
+        }
+    }
+
+    @Test
+    fun malformedVersionMetaReportsErrorInsteadOfUpToDate() = runBlocking {
+        val payload = AtomicReference(JSONObject())
+        val platform = fakePlatform()
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { payload.get() },
+            serverProvider = { "https://stu.oyishi.asia" },
+            ioDispatcher = Dispatchers.IO,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.checkForUpdate(manual = true)
+            val missingOutdated = awaitPhase(updater, { !it.checking && it.phase != AppUpdatePhase.CHECKING })
+            assertEquals(AppUpdatePhase.ERROR, missingOutdated.phase)
+            assertFalse(missingOutdated.showBrowserFallback)
+
+            payload.set(JSONObject().put("outdated", true).put("update", JSONObject()))
+            updater.checkForUpdate(manual = true)
+            val malformedUpdate = awaitPhase(updater, { !it.checking && it.phase != AppUpdatePhase.CHECKING })
+            assertEquals(AppUpdatePhase.ERROR, malformedUpdate.phase)
+            assertFalse(malformedUpdate.showBrowserFallback)
+        } finally {
+            updater.close()
+        }
+    }
+
+    @Test
+    fun missingCachedApkSurfacesErrorAndClearAwaitingPermissionResetsPendingState() = runBlocking {
+        val apkBytes = syntheticApkBytes(2048)
+        val baseUrl = startHttpServer { http ->
+            http.createContext("/download/stu-assistant.apk") { ex ->
+                ex.responseHeaders.add("Content-Type", "application/vnd.android.package-archive")
+                ex.sendResponseHeaders(200, apkBytes.size.toLong())
+                ex.responseBody.use { it.write(apkBytes) }
+            }
+        }
+        val canInstall = AtomicBoolean(false)
+        val platform = fakePlatform(canInstall = canInstall)
+        val updater = NativeAppUpdater(
+            platform = platform,
+            fetchVersionMeta = { sampleMetaJson() },
+            serverProvider = { baseUrl },
+            ioDispatcher = Dispatchers.IO,
+            allowLoopbackHttpForTests = true,
+            minApkBytesForTests = 512L,
+            minManualCheckMs = 0L,
+        )
+        try {
+            updater.checkForUpdate(manual = true)
+            awaitPhase(updater, { it.phase == AppUpdatePhase.AVAILABLE })
+            updater.startDownloadAndInstall()
+            val ready = awaitPhase(updater, { it.phase == AppUpdatePhase.READY_TO_INSTALL })
+
+            // Simulate fallback installer path clearing awaiting permission state.
+            updater.markAwaitingInstallPermission()
+            assertNotNull(platform.readPendingInstall())
+            updater.clearAwaitingInstallPermission()
+            assertNull(platform.readPendingInstall())
+            assertNull(updater.onForegroundResumed())
+            assertFalse(updater.state.value.showBrowserFallback)
+
+            // Simulate OS evicting the cached APK before tapping install.
+            assertTrue(File(ready.verifiedApkPath!!).delete())
+            assertNull(updater.requestInstallNow())
+            val afterEviction = updater.state.value
+            assertEquals(AppUpdatePhase.AVAILABLE, afterEviction.phase)
+            assertTrue(
+                "Cache eviction error must surface in UI text",
+                updateSectionErrorText(afterEviction).orEmpty().contains("清理"),
+            )
+        } finally {
+            updater.close()
+        }
+    }
+
     private class FakeUpdatePlatform(
         private val dir: File,
         private val version: Pair<String, Long>,
@@ -985,6 +1148,7 @@ class NativeAppUpdaterTest {
         private val verifyRef: AtomicReference<ApkVerificationResult>,
         private val usableSpaceRef: AtomicLong,
         private val pendingInstallRef: AtomicReference<Pair<Long, Long>?>,
+        private val onVerifyArchive: (() -> Unit)? = null,
     ) : AppUpdatePlatform {
         private val skipped = AtomicLong(0L)
 
@@ -999,7 +1163,10 @@ class NativeAppUpdaterTest {
             apkFile: File,
             release: AppUpdateRelease,
             currentVersionCode: Long,
-        ): ApkVerificationResult = verifyRef.get()
+        ): ApkVerificationResult {
+            onVerifyArchive?.invoke()
+            return verifyRef.get()
+        }
         override fun usableSpaceBytes(dir: File): Long = usableSpaceRef.get()
         override fun readPendingInstall(): Pair<Long, Long>? = pendingInstallRef.get()
         override fun writePendingInstall(versionCode: Long, requestedAtMs: Long) {
