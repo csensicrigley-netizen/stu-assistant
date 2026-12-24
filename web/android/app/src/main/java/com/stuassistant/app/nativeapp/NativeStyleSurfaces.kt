@@ -1,14 +1,14 @@
 package com.stuassistant.app.nativeapp
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -42,8 +44,14 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.disabled
@@ -51,7 +59,9 @@ import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.fastFirstOrNull
 import com.kyant.backdrop.Backdrop
 import com.kyant.shapes.RoundedRectangle
 import com.kyant.shapes.RoundedRectangularShape
@@ -60,6 +70,12 @@ import com.stuassistant.app.glass.LiquidDialogSurface
 import com.stuassistant.app.glass.LiquidSlider
 import com.stuassistant.app.glass.LocalLiquidGlassAccentColor
 import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
+import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
+import com.stuassistant.app.glass.SliderDragValue
+import com.stuassistant.app.glass.liquidGlassThemeProgress
+import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 internal fun isModernStyle(style: String = NATIVE_DEFAULT_STYLE): Boolean =
@@ -90,42 +106,48 @@ internal fun NativeStyledTabs(
         return
     }
     val c = LocalNativeColors.current
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val sharedProgress = LocalLiquidGlassThemeProgress.current
+    val darkProgress = if (sharedProgress != null && LocalLiquidGlassDarkTheme.current == !isLightTheme) {
+        sharedProgress
+    } else if (isLightTheme) {
+        0f
+    } else {
+        1f
+    }
     val count = tabsCount.coerceAtLeast(1)
     val selected = selectedTabIndex().coerceIn(0, count - 1)
-    val outerHeight = if (compact) 46.dp else 64.dp
-    val outerRadius = if (compact) 23.dp else 32.dp
-    val innerRadius = if (compact) 19.dp else 28.dp
+    val latestSelected by rememberUpdatedState(selected)
+    val latestOnTabSelected by rememberUpdatedState(onTabSelected)
+    // Match LiquidBottomTabs' 64.dp geometry so toggling glass <-> modern never shifts layout height.
+    val outerHeight = 64.dp
+    val outerRadius = 32.dp
+    val innerRadius = 28.dp
     val shape = RoundedCornerShape(outerRadius)
     val fill = if (containerColor != Color.Unspecified) {
         containerColor
     } else {
         c.surface
     }
-    val stroke = if (isLightTheme) {
-        c.border.copy(alpha = 0.65f)
-    } else {
-        c.border.copy(alpha = 0.85f)
-    }
+    val stroke = c.border.copy(alpha = 0.65f + 0.20f * darkProgress)
     val indicatorColor by animateColorAsState(
-        targetValue = if (isLightTheme) {
-            accentColor.copy(alpha = 0.14f)
-        } else {
-            accentColor.copy(alpha = 0.24f)
-        },
-        animationSpec = NativeMotion.select(),
+        targetValue = accentColor.copy(alpha = 0.14f + 0.10f * darkProgress),
+        animationSpec = if (reduced) snap() else NativeMotion.select(),
         label = "modern_tab_indicator_color",
+    )
+    var isDragging by remember(count) { mutableStateOf(false) }
+    var dragIndex by remember(count) { mutableFloatStateOf(selected.toFloat()) }
+    val visualIndex by animateFloatAsState(
+        targetValue = if (isDragging) dragIndex else selected.toFloat(),
+        animationSpec = if (reduced || isDragging) snap() else NativeMotion.select(0.001f),
+        label = "modern_tab_index",
     )
     Box(
         modifier = modifier
             .height(outerHeight)
             .shadow(
-                elevation = if (compact) {
-                    0.dp
-                } else if (isLightTheme) {
-                    8.dp
-                } else {
-                    12.dp
-                },
+                elevation = if (compact) 0.dp else (8f + 4f * darkProgress).dp,
                 shape = shape,
                 ambientColor = Color.Black.copy(alpha = 0.08f),
                 spotColor = Color.Black.copy(alpha = 0.14f),
@@ -135,17 +157,108 @@ internal fun NativeStyledTabs(
             .border(0.75.dp, stroke, shape)
             .padding(4.dp),
     ) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
+        BoxWithConstraints(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(count, isLtr) {
+                    if (count <= 1) return@pointerInput
+                    val touchSlop = viewConfiguration.touchSlop
+                    val horizontalLockSlop = touchSlop * 0.5f
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(
+                            requireUnconsumed = true,
+                            pass = PointerEventPass.Initial,
+                        )
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val tabWidthPx = widthPx / count
+                        val maxIdx = (count - 1).toFloat()
+                        var pointerId = down.id
+                        var downX = down.position.x
+                        var downY = down.position.y
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lockedHorizontal = false
+                        val startSelected = latestSelected
+                        val logicalDownX = if (isLtr) downX else widthPx - downX
+                        val startedOnSelected = (logicalDownX / tabWidthPx).toInt().coerceIn(0, count - 1) == startSelected
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
+                                if (change.isConsumed) break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    val otherDown = event.changes.fastFirstOrNull { it.pressed }
+                                    if (otherDown != null) {
+                                        pointerId = otherDown.id
+                                        downX = otherDown.position.x - totalDx
+                                        downY = otherDown.position.y - totalDy
+                                        continue
+                                    }
+                                    if (lockedHorizontal) {
+                                        change.consume()
+                                        val target = dragIndex.roundToInt().coerceIn(0, count - 1)
+                                        isDragging = false
+                                        if (target != latestSelected) {
+                                            latestOnTabSelected(target)
+                                        }
+                                    }
+                                    break
+                                }
+
+                                val nextDx = change.position.x - downX
+                                val nextDy = change.position.y - downY
+                                if (nextDx == totalDx && nextDy == totalDy) continue
+                                totalDx = nextDx
+                                totalDy = nextDy
+                                val absX = abs(totalDx)
+                                val absY = abs(totalDy)
+
+                                if (!lockedHorizontal) {
+                                    if (absY >= touchSlop && absY > absX) {
+                                        break
+                                    }
+                                    val shouldLockHorizontal = if (startedOnSelected) {
+                                        (absX >= horizontalLockSlop && absX > absY * 1.4f) ||
+                                            (absX >= touchSlop && absX >= absY)
+                                    } else {
+                                        absX >= touchSlop && absX > absY
+                                    }
+                                    if (shouldLockHorizontal) {
+                                        lockedHorizontal = true
+                                        isDragging = true
+                                        change.consume()
+                                        dragIndex = if (startedOnSelected) {
+                                            val dir = if (isLtr) 1f else -1f
+                                            (startSelected + totalDx / tabWidthPx * dir).coerceIn(0f, maxIdx)
+                                        } else {
+                                            val lx = if (isLtr) change.position.x else widthPx - change.position.x
+                                            (lx / tabWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                                        }
+                                    }
+                                } else {
+                                    change.consume()
+                                    dragIndex = if (startedOnSelected) {
+                                        val dir = if (isLtr) 1f else -1f
+                                        (startSelected + totalDx / tabWidthPx * dir).coerceIn(0f, maxIdx)
+                                    } else {
+                                        val lx = if (isLtr) change.position.x else widthPx - change.position.x
+                                        (lx / tabWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                                    }
+                                }
+                            }
+                        } finally {
+                            isDragging = false
+                        }
+                    }
+                },
+        ) {
             val tabWidth: Dp = maxWidth / count
-            val indicatorOffset by animateDpAsState(
-                targetValue = tabWidth * selected,
-                animationSpec = NativeMotion.dpSelect(),
-                label = "modern_tab_offset",
-            )
             val indicatorShape = RoundedCornerShape(innerRadius)
             Box(
                 Modifier
-                    .offset(x = indicatorOffset)
+                    .offset(x = tabWidth * visualIndex)
                     .width(tabWidth)
                     .fillMaxHeight()
                     .clip(indicatorShape)
@@ -209,16 +322,12 @@ internal fun NativeStyledDialogSurface(
         return
     }
     val c = LocalNativeColors.current
-    val dark = LocalLiquidGlassDarkTheme.current ?: isSystemInDarkTheme()
-    val stroke = if (!dark) {
-        c.border.copy(alpha = 0.72f)
-    } else {
-        c.border.copy(alpha = 0.88f)
-    }
+    val darkProgress = liquidGlassThemeProgress()
+    val stroke = c.border.copy(alpha = 0.72f + 0.16f * darkProgress)
     Column(
         modifier = modifier
             .shadow(
-                elevation = if (!dark) 14.dp else 20.dp,
+                elevation = (14f + 6f * darkProgress).dp,
                 shape = shape,
                 ambientColor = Color.Black.copy(alpha = 0.14f),
                 spotColor = Color.Black.copy(alpha = 0.22f),
@@ -257,43 +366,58 @@ internal fun NativeStyledSlider(
         return
     }
     val c = LocalNativeColors.current
-    val dark = LocalLiquidGlassDarkTheme.current ?: isSystemInDarkTheme()
+    val density = LocalDensity.current
+    val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val darkProgress = liquidGlassThemeProgress()
     val accentColor = LocalLiquidGlassAccentColor.current ?: c.brand
+    val latestValue by rememberUpdatedState(value)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnValueChangeFinished by rememberUpdatedState(onValueChangeFinished)
+    val currentOnValueChangeCancelled by rememberUpdatedState(onValueChangeCancelled)
     val min = valueRange.start
     val max = valueRange.endInclusive
     val span = (max - min).takeIf { it > 0f } ?: 1f
-    val clamped = value().coerceIn(min, max)
+    val clamped = latestValue().coerceIn(min, max)
     val fraction = ((clamped - min) / span).coerceIn(0f, 1f)
+    var widthPx by remember { mutableFloatStateOf(1f) }
+    var isDragging by remember(enabled, min, max, isLtr) { mutableStateOf(false) }
+    val dragInput = remember(min, max) { SliderDragValue(valueRange) }
     val animatedFraction by animateFloatAsState(
         targetValue = fraction,
-        animationSpec = NativeMotion.select(0.001f),
+        animationSpec = if (reduced || isDragging) snap() else NativeMotion.select(0.001f),
         label = "modern_slider_fraction",
     )
-    var widthPx by remember { mutableFloatStateOf(1f) }
-    val trackBg = if (!dark) {
-        c.ink.copy(alpha = 0.12f)
-    } else {
-        Color.White.copy(alpha = 0.14f)
-    }
+    val thumbRadiusPx = with(density) { 11.dp.toPx() }
+    val thumbGrabHalfPx = max(thumbRadiusPx * 2f, with(density) { 24.dp.toPx() })
+    val trackBg = lerp(c.ink.copy(alpha = 0.12f), Color.White.copy(alpha = 0.14f), darkProgress)
     val thumbStroke = accentColor.copy(alpha = 0.45f)
 
-    fun updateFromX(x: Float) {
-        val ratio = (x / widthPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
-        val raw = min + ratio * span
-        val stepped = if (visibilityThreshold > 0f) {
-            (raw / visibilityThreshold).roundToInt() * visibilityThreshold
-        } else {
-            raw
-        }
-        currentOnValueChange(stepped.coerceIn(min, max))
+    fun usableBounds(): Pair<Float, Float> {
+        val left = thumbRadiusPx
+        val right = (widthPx - thumbRadiusPx).coerceAtLeast(left + 1f)
+        return left to (right - left).coerceAtLeast(1f)
+    }
+
+    fun valueForPositionX(x: Float): Float {
+        if (!x.isFinite()) return latestValue().coerceIn(min, max)
+        val (left, usable) = usableBounds()
+        val rawRatio = ((x - left) / usable).coerceIn(0f, 1f)
+        val ratio = if (isLtr) rawRatio else 1f - rawRatio
+        return (min + ratio * span).coerceIn(min, max)
+    }
+
+    fun isOnThumb(x: Float): Boolean {
+        val (left, usable) = usableBounds()
+        val currentFraction = ((latestValue().coerceIn(min, max) - min) / span).coerceIn(0f, 1f)
+        val thumbCenterX = if (isLtr) left + usable * currentFraction else left + usable * (1f - currentFraction)
+        return abs(x - thumbCenterX) <= thumbGrabHalfPx
     }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(36.dp)
+            .defaultMinSize(minHeight = 56.dp)
             .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
             .semantics {
                 progressBarRangeInfo = ProgressBarRangeInfo(clamped, valueRange, 0)
@@ -307,24 +431,130 @@ internal fun NativeStyledSlider(
                     }
                 }
             }
-            .pointerInput(enabled, min, max, visibilityThreshold) {
+            .pointerInput(enabled, min, max, isLtr, thumbRadiusPx, widthPx) {
                 if (!enabled) return@pointerInput
-                detectTapGestures { pos ->
-                    updateFromX(pos.x)
-                    currentOnValueChangeFinished()
+                val touchSlop = viewConfiguration.touchSlop
+                val horizontalLockSlop = touchSlop * 0.5f
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true)
+                    val startedOnThumb = isOnThumb(down.position.x)
+                    var pointerId = down.id
+                    var downX = down.position.x
+                    var downY = down.position.y
+                    var lastAppliedX = downX
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedHorizontal = false
+                    var didDrag = false
+                    var emittedDraft = false
+                    var finished = false
+
+                    if (startedOnThumb) {
+                        dragInput.start(latestValue())
+                        isDragging = true
+                    }
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
+                            if (change.isConsumed) break
+                            if (change.changedToUpIgnoreConsumed()) {
+                                val otherDown = event.changes.fastFirstOrNull { it.pressed }
+                                if (otherDown != null) {
+                                    pointerId = otherDown.id
+                                    lastAppliedX = otherDown.position.x
+                                    downX = otherDown.position.x - totalDx
+                                    downY = otherDown.position.y - totalDy
+                                    continue
+                                }
+                                if (!lockedHorizontal && abs(totalDy) > abs(totalDx) && abs(totalDy) > touchSlop * 0.5f) {
+                                    break
+                                }
+                                if (startedOnThumb || lockedHorizontal) {
+                                    if (didDrag) {
+                                        currentOnValueChange(dragInput.value)
+                                        currentOnValueChangeFinished()
+                                    }
+                                } else {
+                                    val targetValue = valueForPositionX(change.position.x)
+                                    currentOnValueChange(targetValue)
+                                    currentOnValueChangeFinished()
+                                }
+                                change.consume()
+                                finished = true
+                                break
+                            }
+
+                            val nextDx = change.position.x - downX
+                            val nextDy = change.position.y - downY
+                            if (nextDx == totalDx && nextDy == totalDy && change.position.x == lastAppliedX) continue
+
+                            totalDx = nextDx
+                            totalDy = nextDy
+                            val absX = abs(totalDx)
+                            val absY = abs(totalDy)
+                            val usablePx = usableBounds().second.roundToInt().coerceAtLeast(1)
+
+                            if (!lockedHorizontal) {
+                                if (absY >= touchSlop && absY > absX) {
+                                    break
+                                }
+                                val shouldLockHorizontal =
+                                    (absX >= horizontalLockSlop && absX > absY * 1.4f) ||
+                                        (absX >= touchSlop && absX >= absY)
+                                if (shouldLockHorizontal) {
+                                    lockedHorizontal = true
+                                    change.consume()
+                                    if (!startedOnThumb) {
+                                        val targetValue = valueForPositionX(change.position.x)
+                                        dragInput.start(targetValue)
+                                        lastAppliedX = change.position.x
+                                        isDragging = true
+                                        didDrag = true
+                                        emittedDraft = true
+                                        currentOnValueChange(dragInput.value)
+                                    } else {
+                                        val stepX = change.position.x - lastAppliedX
+                                        if (stepX != 0f) {
+                                            lastAppliedX = change.position.x
+                                            didDrag = true
+                                            emittedDraft = true
+                                            currentOnValueChange(dragInput.dragBy(stepX, usablePx, isLtr))
+                                        }
+                                    }
+                                } else if (startedOnThumb && absX >= absY) {
+                                    val stepX = change.position.x - lastAppliedX
+                                    if (stepX != 0f) {
+                                        lastAppliedX = change.position.x
+                                        didDrag = true
+                                        emittedDraft = true
+                                        currentOnValueChange(dragInput.dragBy(stepX, usablePx, isLtr))
+                                    }
+                                }
+                            } else {
+                                change.consume()
+                                val stepX = change.position.x - lastAppliedX
+                                if (stepX != 0f) {
+                                    lastAppliedX = change.position.x
+                                    didDrag = true
+                                    emittedDraft = true
+                                    currentOnValueChange(dragInput.dragBy(stepX, usablePx, isLtr))
+                                }
+                            }
+                        }
+                    } finally {
+                        if (!finished) {
+                            if (isDragging || emittedDraft) {
+                                isDragging = false
+                                currentOnValueChangeCancelled()
+                            }
+                        } else {
+                            isDragging = false
+                        }
+                    }
                 }
-            }
-            .pointerInput(enabled, min, max, visibilityThreshold) {
-                if (!enabled) return@pointerInput
-                detectHorizontalDragGestures(
-                    onDragStart = { pos -> updateFromX(pos.x) },
-                    onDragEnd = { currentOnValueChangeFinished() },
-                    onDragCancel = { onValueChangeCancelled() },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        updateFromX(change.position.x)
-                    },
-                )
             },
         contentAlignment = Alignment.Center,
     ) {
@@ -339,7 +569,7 @@ internal fun NativeStyledSlider(
             val right = (size.width - thumbRadius).coerceAtLeast(left + 1f)
             val usable = right - left
             val centerY = size.height / 2f
-            val activeX = left + usable * animatedFraction
+            val activeX = if (isLtr) left + usable * animatedFraction else right - usable * animatedFraction
 
             drawRoundRect(
                 color = trackBg,
@@ -347,12 +577,16 @@ internal fun NativeStyledSlider(
                 size = Size(usable, trackHeight),
                 cornerRadius = CornerRadius(trackHeight / 2f, trackHeight / 2f),
             )
-            drawRoundRect(
-                color = accentColor,
-                topLeft = Offset(left, centerY - trackHeight / 2f),
-                size = Size((activeX - left).coerceAtLeast(trackHeight), trackHeight),
-                cornerRadius = CornerRadius(trackHeight / 2f, trackHeight / 2f),
-            )
+            val activeStart = if (isLtr) left else activeX
+            val activeWidth = if (isLtr) activeX - left else right - activeX
+            if (activeWidth > 0.5f) {
+                drawRoundRect(
+                    color = accentColor,
+                    topLeft = Offset(activeStart, centerY - trackHeight / 2f),
+                    size = Size(activeWidth, trackHeight),
+                    cornerRadius = CornerRadius(trackHeight / 2f, trackHeight / 2f),
+                )
+            }
             drawCircle(
                 color = Color.Black.copy(alpha = 0.14f),
                 radius = thumbRadius + 1.dp.toPx(),
@@ -367,7 +601,7 @@ internal fun NativeStyledSlider(
                 color = thumbStroke,
                 radius = thumbRadius - 1.dp.toPx(),
                 center = Offset(activeX, centerY),
-                style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.dp.toPx()),
+                style = Stroke(width = 2.dp.toPx()),
             )
         }
     }

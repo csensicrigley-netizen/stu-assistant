@@ -17,31 +17,102 @@ import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.util.fastFirstOrNull
+import kotlin.math.abs
 
 suspend fun PointerInputScope.inspectDragGestures(
     onDragStart: (down: PointerInputChange) -> Unit = {},
     onDragEnd: (change: PointerInputChange) -> Unit = {},
     onDragCancel: () -> Unit = {},
+    lockHorizontalAxis: Boolean = false,
     onDrag: (change: PointerInputChange, dragAmount: Offset) -> Unit
 ) {
     awaitEachGesture {
-        val initialDown = awaitFirstDown(false, PointerEventPass.Initial)
+        if (!lockHorizontalAxis) {
+            val initialDown = awaitFirstDown(false, PointerEventPass.Initial)
 
-        val down = awaitFirstDown(false)
-        val drag = initialDown
+            val down = awaitFirstDown(false)
+            val drag = initialDown
 
-        onDragStart(down)
-        onDrag(drag, Offset.Zero)
-        val upEvent =
-            drag(
-                pointerId = drag.id,
-                onDrag = { onDrag(it, it.positionChange()) }
-            )
-        if (upEvent == null) {
-            onDragCancel()
+            onDragStart(down)
+            onDrag(drag, Offset.Zero)
+            val upEvent =
+                drag(
+                    pointerId = drag.id,
+                    onDrag = { onDrag(it, it.positionChange()) }
+                )
+            if (upEvent == null) {
+                onDragCancel()
+            } else {
+                onDragEnd(upEvent)
+            }
         } else {
-            onDragEnd(upEvent)
+            val down = awaitFirstDown(requireUnconsumed = true)
+            val touchSlop = viewConfiguration.touchSlop
+            val horizontalLockSlop = touchSlop * 0.5f
+
+            onDragStart(down)
+            val upEvent =
+                horizontalLockedDrag(
+                    pointerId = down.id,
+                    touchSlop = touchSlop,
+                    horizontalLockSlop = horizontalLockSlop,
+                    onDrag = onDrag,
+                )
+            if (upEvent == null) {
+                onDragCancel()
+            } else {
+                onDragEnd(upEvent)
+            }
         }
+    }
+}
+
+private suspend inline fun AwaitPointerEventScope.horizontalLockedDrag(
+    pointerId: PointerId,
+    touchSlop: Float,
+    horizontalLockSlop: Float,
+    onDrag: (PointerInputChange, Offset) -> Unit,
+): PointerInputChange? {
+    val isPointerUp = currentEvent.changes.fastFirstOrNull { it.id == pointerId }?.pressed != true
+    if (isPointerUp) {
+        return null
+    }
+    var pointer = pointerId
+    var totalDx = 0f
+    var totalDy = 0f
+    var lockedHorizontal = false
+
+    while (true) {
+        val change = awaitDragOrUp(pointer) ?: return null
+        if (change.isConsumed) {
+            return null
+        }
+        if (change.changedToUpIgnoreConsumed()) {
+            if (!lockedHorizontal && abs(totalDy) > abs(totalDx) && abs(totalDy) > touchSlop * 0.5f) {
+                return null
+            }
+            change.consume()
+            return change
+        }
+        val delta = change.positionChange()
+        if (!lockedHorizontal) {
+            totalDx += delta.x
+            totalDy += delta.y
+            val absX = abs(totalDx)
+            val absY = abs(totalDy)
+            if (absY >= touchSlop && absY > absX) {
+                return null
+            }
+            if ((absX >= horizontalLockSlop && absX > absY * 1.4f) || (absX >= touchSlop && absX >= absY)) {
+                lockedHorizontal = true
+                change.consume()
+                onDrag(change, Offset(totalDx, 0f))
+            }
+        } else {
+            change.consume()
+            onDrag(change, delta)
+        }
+        pointer = change.id
     }
 }
 

@@ -52,6 +52,7 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 @Composable
 fun LiquidToggle(
@@ -75,42 +76,64 @@ fun LiquidToggle(
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val dragWidth = with(density) { 20f.dp.toPx() }
     val animationScope = rememberCoroutineScope()
-    var didDrag by remember { mutableStateOf(false) }
-    var fraction by remember { mutableFloatStateOf(if (selected()) 1f else 0f) }
+    var didDrag by remember(dragWidth, isLtr, reducedMotion, enabled) { mutableStateOf(false) }
+    var isDragging by remember(dragWidth, isLtr, reducedMotion, enabled) { mutableStateOf(false) }
+    var fraction by remember(dragWidth, isLtr, reducedMotion, enabled) {
+        mutableFloatStateOf(if (latestSelected()) 1f else 0f)
+    }
     val dampedDragAnimation = remember(animationScope, dragWidth, isLtr, reducedMotion, enabled) {
         DampedDragAnimation(
             animationScope = animationScope,
-            initialValue = fraction,
+            initialValue = if (latestSelected()) 1f else 0f,
             valueRange = 0f..1f,
             visibilityThreshold = 0.001f,
             initialScale = 1f,
             pressedScale = if (reducedMotion) 1f else 1.5f,
             reducedMotion = reducedMotion,
-            onDragStarted = { didDrag = false },
+            onDragStarted = {
+                didDrag = false
+                isDragging = true
+                fraction = if (latestSelected()) 1f else 0f
+            },
             onDragStopped = {
-                if (didDrag) {
-                    fraction = if (targetValue >= 0.5f) 1f else 0f
-                    latestOnSelect(fraction == 1f)
-                    didDrag = false
-                } else {
-                    fraction = if (latestSelected()) 0f else 1f
-                    latestOnSelect(fraction == 1f)
+                val current = latestSelected()
+                val desired = if (didDrag) fraction >= 0.5f else !current
+                didDrag = false
+                isDragging = false
+                if (desired != current) {
+                    latestOnSelect(desired)
+                }
+                val target = if (desired) 1f else 0f
+                fraction = target
+                if (desired != current) {
+                    animationScope.launch {
+                        awaitFrame()
+                        if (!isDragging) {
+                            val actual = if (latestSelected()) 1f else 0f
+                            if (fraction != actual || targetValue != actual) {
+                                fraction = actual
+                                updateValue(actual)
+                            }
+                        }
+                    }
                 }
             },
             onDragCancelled = {
                 didDrag = false
+                isDragging = false
                 fraction = if (latestSelected()) 1f else 0f
-                animateToValue(fraction)
+                updateValue(fraction)
             },
             onDrag = { _, dragAmount ->
-                if (!didDrag) {
-                    didDrag = dragAmount.x != 0f
+                if (dragAmount.x != 0f) {
+                    didDrag = true
+                    val delta = dragAmount.x / dragWidth
+                    fraction =
+                        if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f)
+                        else (fraction - delta).fastCoerceIn(0f, 1f)
                 }
-                val delta = dragAmount.x / dragWidth
-                fraction =
-                    if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f)
-                    else (fraction - delta).fastCoerceIn(0f, 1f)
-            }
+            },
+            lockHorizontalAxis = true,
         )
     }
     LaunchedEffect(dampedDragAnimation) {
@@ -119,13 +142,15 @@ fun LiquidToggle(
                 dampedDragAnimation.updateValue(fraction)
             }
     }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(dampedDragAnimation) {
         snapshotFlow { latestSelected() }
             .collectLatest { isSelected ->
-                val target = if (isSelected) 1f else 0f
-                if (target != fraction) {
-                    fraction = target
-                    dampedDragAnimation.animateToValue(target)
+                if (!isDragging) {
+                    val target = if (isSelected) 1f else 0f
+                    if (target != fraction || dampedDragAnimation.targetValue != target) {
+                        fraction = target
+                        dampedDragAnimation.animateToValue(target)
+                    }
                 }
             }
     }
@@ -133,14 +158,16 @@ fun LiquidToggle(
     val trackBackdrop = rememberLayerBackdrop()
 
     Box(
-        modifier.semantics(mergeDescendants = true) {
-            role = Role.Switch
-            toggleableState = if (latestSelected()) ToggleableState.On else ToggleableState.Off
-            if (!enabled) disabled() else onClick {
-                latestOnSelect(!latestSelected())
-                true
-            }
-        },
+        modifier
+            .then(if (enabled) dampedDragAnimation.modifier else Modifier)
+            .semantics(mergeDescendants = true) {
+                role = Role.Switch
+                toggleableState = if (latestSelected()) ToggleableState.On else ToggleableState.Off
+                if (!enabled) disabled() else onClick {
+                    latestOnSelect(!latestSelected())
+                    true
+                }
+            },
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -163,7 +190,6 @@ fun LiquidToggle(
                         if (isLtr) lerp(padding, padding + dragWidth, fraction)
                         else lerp(-padding, -(padding + dragWidth), fraction)
                 }
-                .then(if (enabled) dampedDragAnimation.modifier else Modifier)
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(
                         backdrop,

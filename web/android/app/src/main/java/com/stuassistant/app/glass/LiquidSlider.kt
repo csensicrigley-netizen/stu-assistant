@@ -7,7 +7,8 @@
 package com.stuassistant.app.glass
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,12 +27,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.disabled
@@ -41,7 +47,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
-import androidx.compose.ui.util.fastRoundToInt
+import androidx.compose.ui.util.fastFirstOrNull
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -56,6 +62,7 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.flow.collectLatest
+import kotlin.math.abs
 
 @Composable
 fun LiquidSlider(
@@ -97,7 +104,8 @@ fun LiquidSlider(
         contentAlignment = Alignment.CenterStart
     ) {
         val trackWidth = constraints.maxWidth
-
+        val density = LocalDensity.current
+        val thumbWidthPx = with(density) { 40f.dp.toPx() }
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
         var didDrag by remember(trackWidth, isLtr, valueRange, reducedMotion, enabled) { mutableStateOf(false) }
@@ -115,33 +123,10 @@ fun LiquidSlider(
                 initialScale = 1f,
                 pressedScale = if (reducedMotion) 1f else 1.5f,
                 reducedMotion = reducedMotion,
-                onDragStarted = {
-                    didDrag = false
-                    dragInput.start(latestValue())
-                    dragValue = dragInput.value
-                    isDragging = true
-                },
-                onDragStopped = {
-                    if (didDrag) {
-                        latestOnValueChange(dragInput.value)
-                        latestOnValueChangeFinished()
-                    }
-                    didDrag = false
-                    isDragging = false
-                },
-                onDragCancelled = {
-                    didDrag = false
-                    latestOnValueChangeCancelled()
-                    isDragging = false
-                    animateToValue(latestValue().coerceIn(valueRange))
-                },
-                onDrag = { _, dragAmount ->
-                    if (dragAmount.x != 0f) {
-                        didDrag = true
-                        dragValue = dragInput.dragBy(dragAmount.x, trackWidth, isLtr)
-                        latestOnValueChange(dragValue)
-                    }
-                }
+                onDragStarted = {},
+                onDragStopped = {},
+                onDragCancelled = {},
+                onDrag = { _, _ -> },
             )
         }
         LaunchedEffect(dampedDragAnimation) {
@@ -155,38 +140,48 @@ fun LiquidSlider(
                 }
         }
 
+        fun valueForPositionX(x: Float): Float {
+            if (trackWidth <= 0 || !x.isFinite()) return latestValue().coerceIn(valueRange)
+            val fraction = (x / trackWidth.toFloat()).fastCoerceIn(0f, 1f)
+            return (if (isLtr) {
+                valueRange.start + (valueRange.endInclusive - valueRange.start) * fraction
+            } else {
+                valueRange.endInclusive - (valueRange.endInclusive - valueRange.start) * fraction
+            }).coerceIn(valueRange)
+        }
+
+        fun isOnThumb(x: Float): Boolean {
+            val progress = dampedDragAnimation.progress.fastCoerceIn(0f, 1f)
+            val minOffset = -thumbWidthPx / 4f
+            val maxOffset = (trackWidth - thumbWidthPx * 3f / 4f).coerceAtLeast(minOffset)
+            val thumbOffset = (-thumbWidthPx / 2f + trackWidth * progress).fastCoerceIn(minOffset, maxOffset)
+            val thumbCenterX = if (isLtr) {
+                thumbOffset + thumbWidthPx / 2f
+            } else {
+                trackWidth - (thumbOffset + thumbWidthPx / 2f)
+            }
+            return abs(x - thumbCenterX) <= thumbWidthPx * 0.6f
+        }
+
         Box(Modifier.layerBackdrop(trackBackdrop)) {
             Box(
                 Modifier
                     .clip(Capsule())
                     .background(trackColor)
-                    .pointerInput(animationScope, enabled, trackWidth, isLtr, valueRange) {
-                        if (!enabled) return@pointerInput
-                        detectTapGestures { position ->
-                            val delta = (valueRange.endInclusive - valueRange.start) * (position.x / trackWidth)
-                            val targetValue =
-                                (if (isLtr) valueRange.start + delta
-                                else valueRange.endInclusive - delta)
-                                    .coerceIn(valueRange)
-                            dampedDragAnimation.animateToValue(targetValue)
-                            latestOnValueChange(targetValue)
-                            latestOnValueChangeFinished()
-                        }
-                    }
                     .height(6f.dp)
                     .fillMaxWidth()
-            )
-
-            Box(
-                Modifier
-                    .clip(Capsule())
-                    .background(accentColor)
-                    .height(6f.dp)
-                    .layout { measurable, constraints ->
-                        val placeable = measurable.measure(constraints)
-                        val width = (constraints.maxWidth * dampedDragAnimation.progress).fastRoundToInt()
-                        layout(width, placeable.height) {
-                            placeable.place(0, 0)
+                    .drawWithContent {
+                        drawContent()
+                        val fillWidth = (size.width * dampedDragAnimation.progress).fastCoerceIn(0f, size.width)
+                        if (fillWidth > 0f) {
+                            val radius = size.height / 2f
+                            val left = if (isLtr) 0f else size.width - fillWidth
+                            drawRoundRect(
+                                color = accentColor,
+                                topLeft = Offset(left, 0f),
+                                size = Size(fillWidth, size.height),
+                                cornerRadius = CornerRadius(radius, radius),
+                            )
                         }
                     }
             )
@@ -195,11 +190,12 @@ fun LiquidSlider(
         Box(
             Modifier
                 .graphicsLayer {
+                    val minOffset = -size.width / 4f
+                    val maxOffset = (trackWidth - size.width * 3f / 4f).coerceAtLeast(minOffset)
                     translationX =
                         (-size.width / 2f + trackWidth * dampedDragAnimation.progress)
-                            .fastCoerceIn(-size.width / 4f, trackWidth - size.width * 3f / 4f) * if (isLtr) 1f else -1f
+                            .fastCoerceIn(minOffset, maxOffset) * if (isLtr) 1f else -1f
                 }
-                .then(if (enabled) dampedDragAnimation.modifier else Modifier)
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(
                         backdrop,
@@ -256,6 +252,158 @@ fun LiquidSlider(
                     }
                 )
                 .size(40f.dp, 24f.dp)
+        )
+
+        // Stationary full-area gesture overlay so pointer deltas never suffer moving-layer
+        // coordinate drift, full 56dp height accepts taps/scrubs, and horizontal drags lock
+        // cleanly against ancestor vertical scrolling.
+        Box(
+            Modifier
+                .matchParentSize()
+                .pointerInput(dampedDragAnimation, enabled, trackWidth, isLtr, valueRange) {
+                    if (!enabled || trackWidth <= 0) return@pointerInput
+                    val touchSlop = viewConfiguration.touchSlop
+                    val horizontalLockSlop = touchSlop * 0.5f
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        val startedOnThumb = isOnThumb(down.position.x)
+                        var pointerId = down.id
+                        var downX = down.position.x
+                        var downY = down.position.y
+                        var lastAppliedX = downX
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var lockedHorizontal = false
+                        var pressedVisual = false
+                        var emittedDraft = false
+                        var finished = false
+
+                        if (startedOnThumb) {
+                            didDrag = false
+                            dragInput.start(latestValue())
+                            dragValue = dragInput.value
+                            isDragging = true
+                            dampedDragAnimation.press()
+                            pressedVisual = true
+                        }
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
+                                if (change.isConsumed) break
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    val otherDown = event.changes.fastFirstOrNull { it.pressed }
+                                    if (otherDown != null) {
+                                        pointerId = otherDown.id
+                                        lastAppliedX = otherDown.position.x
+                                        downX = otherDown.position.x - totalDx
+                                        downY = otherDown.position.y - totalDy
+                                        continue
+                                    }
+                                    if (!lockedHorizontal && abs(totalDy) > abs(totalDx) && abs(totalDy) > touchSlop * 0.5f) {
+                                        break
+                                    }
+                                    if (startedOnThumb || lockedHorizontal) {
+                                        if (didDrag) {
+                                            latestOnValueChange(dragInput.value)
+                                            latestOnValueChangeFinished()
+                                        }
+                                    } else {
+                                        val targetValue = valueForPositionX(change.position.x)
+                                        dampedDragAnimation.animateToValue(targetValue)
+                                        latestOnValueChange(targetValue)
+                                        latestOnValueChangeFinished()
+                                    }
+                                    change.consume()
+                                    finished = true
+                                    break
+                                }
+
+                                val nextDx = change.position.x - downX
+                                val nextDy = change.position.y - downY
+                                if (nextDx == totalDx && nextDy == totalDy && change.position.x == lastAppliedX) continue
+
+                                totalDx = nextDx
+                                totalDy = nextDy
+                                val absX = abs(totalDx)
+                                val absY = abs(totalDy)
+
+                                if (!lockedHorizontal) {
+                                    if (absY >= touchSlop && absY > absX) {
+                                        break
+                                    }
+                                    val shouldLockHorizontal =
+                                        (absX >= horizontalLockSlop && absX > absY * 1.4f) ||
+                                            (absX >= touchSlop && absX >= absY)
+                                    if (shouldLockHorizontal) {
+                                        lockedHorizontal = true
+                                        change.consume()
+                                        if (!startedOnThumb) {
+                                            val targetValue = valueForPositionX(change.position.x)
+                                            dragInput.start(targetValue)
+                                            dragValue = dragInput.value
+                                            lastAppliedX = change.position.x
+                                            isDragging = true
+                                            didDrag = true
+                                            emittedDraft = true
+                                            dampedDragAnimation.press()
+                                            pressedVisual = true
+                                            latestOnValueChange(dragValue)
+                                        } else {
+                                            val stepX = change.position.x - lastAppliedX
+                                            if (stepX != 0f) {
+                                                lastAppliedX = change.position.x
+                                                didDrag = true
+                                                emittedDraft = true
+                                                dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                                latestOnValueChange(dragValue)
+                                            }
+                                        }
+                                    } else if (startedOnThumb && absX >= absY) {
+                                        val stepX = change.position.x - lastAppliedX
+                                        if (stepX != 0f) {
+                                            lastAppliedX = change.position.x
+                                            didDrag = true
+                                            emittedDraft = true
+                                            dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                            latestOnValueChange(dragValue)
+                                        }
+                                    }
+                                } else {
+                                    change.consume()
+                                    val stepX = change.position.x - lastAppliedX
+                                    if (stepX != 0f) {
+                                        lastAppliedX = change.position.x
+                                        didDrag = true
+                                        emittedDraft = true
+                                        dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                        latestOnValueChange(dragValue)
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (!finished) {
+                                didDrag = false
+                                if (isDragging || emittedDraft) {
+                                    isDragging = false
+                                    latestOnValueChangeCancelled()
+                                    dampedDragAnimation.updateValue(latestValue().coerceIn(valueRange))
+                                }
+                                if (pressedVisual) {
+                                    dampedDragAnimation.release()
+                                }
+                            } else {
+                                didDrag = false
+                                isDragging = false
+                                if (pressedVisual) {
+                                    dampedDragAnimation.release()
+                                }
+                            }
+                        }
+                    }
+                }
         )
     }
 }
