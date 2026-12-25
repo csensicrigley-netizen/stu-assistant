@@ -5,13 +5,16 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -26,9 +29,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -42,7 +47,10 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
@@ -70,6 +78,8 @@ import com.stuassistant.app.glass.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import kotlin.math.roundToInt
 
 data class NativeColors(
     val bg: Color,
@@ -85,7 +95,7 @@ data class NativeColors(
     val line: Color get() = border
 }
 
-val LocalNativeColors = staticCompositionLocalOf {
+val LocalNativeColors = compositionLocalOf {
     NativeColors(
         Color(0xFFFFF0F1),
         Color(0xFFFFFCFC),
@@ -95,6 +105,14 @@ val LocalNativeColors = staticCompositionLocalOf {
         Color(0xFFAB3A47),
         Color(0xFFE8DCE0),
     )
+}
+internal data class CachedTimetableDoc(val raw: JSONObject?, val doc: AcademicTimetableDoc?)
+internal val LocalNativeTimetableDoc = compositionLocalOf<CachedTimetableDoc?> { null }
+@Composable
+internal fun rememberNormalizedTimetable(raw: JSONObject?): AcademicTimetableDoc? {
+    val cached = LocalNativeTimetableDoc.current
+    if (cached != null && cached.raw === raw) return cached.doc
+    return remember(raw) { AcademicTimetable.normalize(raw) }
 }
 val LocalNativeBackdrop = staticCompositionLocalOf<Backdrop> { error("Native backdrop owner missing") }
 val LocalNativeFeedback = staticCompositionLocalOf<NativeFeedbackSink?> { null }
@@ -279,7 +297,7 @@ fun NPage(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (contentKey == null) {
-        NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = null) {
+        NPageShell(title = title, eyebrow = eyebrow, actions = actions, scroll = rememberScrollState()) {
             content()
         }
     } else {
@@ -304,29 +322,99 @@ fun <T : Any> NPage(
     contentForward: Boolean = true,
     content: @Composable ColumnScope.(T) -> Unit,
 ) {
+    NPage(
+        contentKey = contentKey,
+        titleFor = { title },
+        eyebrowFor = { eyebrow },
+        actionsFor = { actions },
+        contentForward = contentForward,
+        content = content,
+    )
+}
+
+/**
+ * Full-viewport sub-page transition container where each keyed panel owns its own header
+ * (title + actions) and its own independent [ScrollState]. Eliminates scroll-to-top teleports,
+ * `SizeTransform` height jitter inside `verticalScroll`, header snaps, and underdamped bounce.
+ */
+@Composable
+fun <T : Any> NPage(
+    contentKey: T,
+    titleFor: (T) -> String,
+    eyebrowFor: (T) -> String = { "" },
+    actionsFor: (T) -> (@Composable RowScope.() -> Unit)? = { null },
+    contentForward: Boolean = true,
+    preserveScrollKeys: Set<T> = emptySet(),
+    content: @Composable ColumnScope.(T) -> Unit,
+) {
     val reduced = LocalLiquidGlassReducedMotion.current
     val forward by rememberUpdatedState(contentForward)
-    NPageShell(title = title, eyebrow = eyebrow, actions = actions, scrollResetKey = contentKey) {
-        AnimatedContent(
-            targetState = contentKey,
-            transitionSpec = {
-                if (reduced) {
-                    (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                } else {
-                    val dir = if (forward) 1 else -1
-                    (slideInHorizontally(animationSpec = NativeMotion.enterOffset()) { (it / 7) * dir } +
-                        NativeMotion.fadeIn(190)).togetherWith(
-                        slideOutHorizontally(animationSpec = NativeMotion.exit(150)) { (-it / 9) * dir } +
-                            NativeMotion.fadeOut(130),
-                    ).using(SizeTransform(clip = false))
+    val density = LocalDensity.current.density
+    val outerActive = LocalNativePageActive.current
+    val preservedScrolls = remember { HashMap<T, ScrollState>() }
+    val exitEase = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f) }
+
+    AnimatedContent(
+        targetState = contentKey,
+        modifier = Modifier.fillMaxSize().clipToBounds(),
+        transitionSpec = {
+            if (reduced) {
+                (EnterTransition.None togetherWith ExitTransition.None).using(null)
+            } else if (forward) {
+                val enterShift = (28f * density).roundToInt()
+                val exitShift = (-14f * density).roundToInt()
+                (slideInHorizontally(animationSpec = spring(dampingRatio = 1.0f, stiffness = 680f)) { enterShift } +
+                    fadeIn(animationSpec = tween(durationMillis = 145, easing = FastOutSlowInEasing)))
+                    .togetherWith(
+                        slideOutHorizontally(animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing)) { exitShift } +
+                            fadeOut(animationSpec = tween(durationMillis = 165, easing = exitEase)),
+                    )
+                    .apply { targetContentZIndex = 1f }
+                    .using(null)
+            } else {
+                val enterShift = (-14f * density).roundToInt()
+                val exitShift = (28f * density).roundToInt()
+                (slideInHorizontally(animationSpec = spring(dampingRatio = 1.0f, stiffness = 680f)) { enterShift } +
+                    fadeIn(animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing), initialAlpha = 0.45f))
+                    .togetherWith(
+                        slideOutHorizontally(animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing)) { exitShift } +
+                            fadeOut(animationSpec = tween(durationMillis = 165, easing = exitEase)),
+                    )
+                    .apply { targetContentZIndex = 0f }
+                    .using(null)
+            }
+        },
+        label = "npage-subcontent",
+    ) { state ->
+        val isActivePane = state == contentKey
+        val paneScroll = if (state in preserveScrollKeys) {
+            remember(state) { preservedScrolls.getOrPut(state) { ScrollState(0) } }
+        } else {
+            remember(state) { ScrollState(0) }
+        }
+        val paneModifier = if (isActivePane) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxSize()
+                .focusProperties {
+                    canFocus = false
+                    onEnter = { cancelFocusChange() }
                 }
-            },
-            label = "npage-subcontent",
-        ) { state ->
-            key(state) {
-                Column(
-                    Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                .clearAndSetSemantics {}
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                    }
+                }
+        }
+        Box(paneModifier) {
+            CompositionLocalProvider(LocalNativePageActive provides (outerActive && isActivePane)) {
+                NPageShell(
+                    title = titleFor(state),
+                    eyebrow = eyebrowFor(state),
+                    actions = actionsFor(state),
+                    scroll = paneScroll,
                 ) {
                     content(state)
                 }
@@ -340,17 +428,11 @@ private fun NPageShell(
     title: String,
     eyebrow: String,
     actions: (@Composable RowScope.() -> Unit)?,
-    scrollResetKey: Any?,
+    scroll: ScrollState,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val scroll = rememberScrollState()
     val c = LocalNativeColors.current
     val topEdgeDepth = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 40.dp
-    LaunchedEffect(scrollResetKey) {
-        if (scrollResetKey != null && scroll.value > 0) {
-            scroll.scrollTo(0)
-        }
-    }
 
     Box(
         Modifier

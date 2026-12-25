@@ -141,9 +141,10 @@ val LocalNativeBottomBarSuppressor = staticCompositionLocalOf<NativeBottomBarSup
 @Composable
 internal fun NativeSuppressBottomBar(active: Boolean) {
     val controller = LocalNativeBottomBarSuppressor.current ?: return
+    val effective = active && LocalNativePageActive.current
     val owner = remember { Any() }
-    DisposableEffect(controller, owner, active) {
-        controller.set(owner, active)
+    DisposableEffect(controller, owner, effective) {
+        controller.set(owner, effective)
         onDispose { controller.set(owner, false) }
     }
 }
@@ -483,7 +484,8 @@ internal fun ItemsScalePopover(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val reduced = LocalLiquidGlassReducedMotion.current
     val tick = nSelectionFeedback()
-    BackHandler(enabled = open) { onDismiss() }
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive && open) { onDismiss() }
 
     AnimatedVisibility(
         visible = open,
@@ -611,7 +613,8 @@ internal fun ItemsMonthDrawer(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val reduced = LocalLiquidGlassReducedMotion.current
     val tick = nSelectionFeedback()
-    BackHandler(enabled = open) { onDismiss() }
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive && open) { onDismiss() }
 
     AnimatedVisibility(
         visible = open,

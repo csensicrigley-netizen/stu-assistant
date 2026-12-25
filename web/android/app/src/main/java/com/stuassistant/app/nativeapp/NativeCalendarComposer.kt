@@ -72,9 +72,11 @@ internal fun NativeCalendarComposer(
     s: NativeState,
     inputBackdrop: Backdrop = LocalNativeBackdrop.current,
     initialDraft: CalendarComposerDraft? = null,
+    active: Boolean = true,
     close: () -> Unit,
 ) {
     val c = LocalNativeColors.current
+    val reduced = com.stuassistant.app.glass.LocalLiquidGlassReducedMotion.current
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
@@ -121,7 +123,7 @@ internal fun NativeCalendarComposer(
             phase != "input" -> { job?.cancel(); phase = "input"; error = null }
             else -> { keyboard?.hide(); close() } }
     }
-    BackHandler { back() }
+    BackHandler(enabled = active) { back() }
     fun change(index: Int, value: JSONObject) {
         packed = JSONArray(drafts.mapIndexed { i, old -> if (i == index) value else old }).toString()
     }
@@ -230,8 +232,11 @@ internal fun NativeCalendarComposer(
                         }
                         AnimatedContent(when { precise != null -> "time"; options -> "options"; phase == "loading" -> "loading"; else -> "timeline" },
                             modifier = Modifier.weight(1f).fillMaxWidth(),
-                            transitionSpec = { (fadeIn(tween(280)) + slideInHorizontally(tween(280)) { it / 12 }) togetherWith
-                                (fadeOut(tween(180)) + slideOutHorizontally(tween(240)) { -it / 12 }) }, label = "calendar-content-mode") { mode ->
+                            transitionSpec = {
+                                if (reduced) EnterTransition.None togetherWith ExitTransition.None
+                                else (fadeIn(tween(180)) + slideInHorizontally(spring(dampingRatio = 1.0f, stiffness = 480f)) { it / 14 }) togetherWith
+                                    (fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { -it / 14 })
+                            }, label = "calendar-content-mode") { mode ->
                             when (mode) {
                                 "loading" -> CalendarPendingTimeline()
                                 "time" -> precise?.let { mark -> CalendarPrecise(mark, { start, end ->
@@ -239,7 +244,7 @@ internal fun NativeCalendarComposer(
                                     keyboard?.hide(); precise = null
                                 }) }
                                 "options" -> drafts.getOrNull(selected)?.let { draft ->
-                                    CalendarItemOptions(draft, reviewNeeded, { change(selected, it) }, { options = false; keyboard?.hide() })
+                                    CalendarItemOptions(draft, reviewNeeded, active, { change(selected, it) }, { options = false; keyboard?.hide() })
                                 }
                                 else -> if (drafts.isNotEmpty()) {
                                     val existing = calendarMarks(records.filter { !it.optBoolean("done") }.map { it.getJSONObject("draft") }, "local") +
@@ -308,20 +313,22 @@ internal fun NativeCalendarComposer(
 }
 
 /** Each editor replaces the middle region; no form grows underneath a fixed footer. */
-@Composable private fun CalendarItemOptions(draft: JSONObject, review: Boolean, change: (JSONObject) -> Unit, close: () -> Unit) {
+@Composable private fun CalendarItemOptions(draft: JSONObject, review: Boolean, active: Boolean, change: (JSONObject) -> Unit, close: () -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
+    val reduced = com.stuassistant.app.glass.LocalLiquidGlassReducedMotion.current
     var field by rememberSaveable { mutableStateOf("") }
     var value by rememberSaveable { mutableStateOf("") }
     val details = draft.optJSONObject("details") ?: JSONObject()
     val reminders = academicObjects(draft.optJSONArray("reminders"))
     fun update(key: String, value: Any) { change(JSONObject(draft.toString()).put(key, value)) }
-    BackHandler(field.isNotEmpty()) { field = ""; keyboard?.hide() }
+    BackHandler(active && field.isNotEmpty()) { field = ""; keyboard?.hide() }
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.fillMaxWidth().height(40.dp).clickable { if (field.isEmpty()) close() else { field = ""; keyboard?.hide() } }, contentAlignment = Alignment.CenterStart) {
             NTitle(if (field.isEmpty()) "事件选项" else field, 22)
         }
         AnimatedContent(field, modifier = Modifier.weight(1f).fillMaxWidth(), transitionSpec = {
-            (fadeIn(tween(240)) + slideInHorizontally(tween(240)) { it / 14 }) togetherWith fadeOut(tween(160))
+            if (reduced) EnterTransition.None togetherWith ExitTransition.None
+            else (fadeIn(tween(180)) + slideInHorizontally(spring(dampingRatio = 1.0f, stiffness = 480f)) { it / 14 }) togetherWith fadeOut(tween(140))
         }, label = "calendar-field") { target ->
             Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when (target) {

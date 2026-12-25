@@ -138,7 +138,8 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
         }
     }}
 
-    BackHandler {
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive) {
         if(busy!=null)return@BackHandler
         when(step) {
             2->go(1)
@@ -153,7 +154,14 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                 NText("${if(i<step)"✓"else i+1} $label",13,bold=i==step,muted=i!=step,maxLines=1,softWrap=false,tabularNums=true)
             }
         }
-        when(step) {
+        NativeDirectionalContent(
+            targetState = step,
+            orderOf = { it },
+            modifier = Modifier.fillMaxWidth(),
+            label = "import-wizard-step",
+        ) { activeStep ->
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                when(activeStep) {
             0->{
                 val colors = LocalNativeColors.current
                 importSchools.forEach {(id,name,hint)->
@@ -310,6 +318,8 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                 else if(errors.isNotEmpty())NText("也可以先导进去，回头把那几行改好再导入一次 —— 同一学期是整份覆盖，不会留两份。",14,muted=true)
             }
             3->{NCard {NText("✓ 课表已经加密存到本机",18,true);NText("$savedAt · ${importSchools.firstOrNull{it.first==school}?.second.orEmpty()} · ${doc?.courses?.size?:0} 门课。从这一秒起它和自动同步的课表走同一套页面、同一套作息时间，全程不上传服务器。",14,muted=true)};NButton("去看课表 →",{onNavigate("week")},primary=true,modifier=Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Navigation);NText("录错了随时回来重录：同一学期再导入一次就是整份覆盖，不会留两份。",14,muted=true)}
+                }
+            }
         }
         NText("节次时刻按教务处作息表算：13 节、5 个大节，第二、四、五大节各 155 分钟，晚课 19:20 开始。录进去的课仅加密存在这台手机里。",14,muted=true)
     }

@@ -1,6 +1,8 @@
 package com.stuassistant.app.nativeapp
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.lang.ref.SoftReference
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -55,6 +57,26 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private object FeedbackQrCache {
+    @Volatile
+    private var ref: SoftReference<ImageBitmap>? = null
+
+    @Volatile
+    var failed: Boolean = false
+
+    fun get(): ImageBitmap? = ref?.get()
+
+    fun put(bitmap: ImageBitmap?) {
+        if (bitmap != null) {
+            ref = SoftReference(bitmap)
+            failed = false
+        } else {
+            ref = null
+            failed = true
+        }
+    }
+}
+
 /** Pure-local Me screen: local source management, appearance, privacy disclosure and local reset. */
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
@@ -86,7 +108,17 @@ fun NativeMeScreen(
     val normalizedInitialPanel = initialPanel.takeIf { it in validPanels } ?: "main"
     var panel by rememberSaveable { mutableStateOf(normalizedInitialPanel) }
     var lastInitialPanel by rememberSaveable { mutableStateOf(normalizedInitialPanel) }
-    var lastRootResetTick by remember { mutableIntStateOf(rootResetTick) }
+    var lastRootResetTick by rememberSaveable { mutableIntStateOf(rootResetTick) }
+    // Resolve pending root resets or external sub-panel changes synchronously before NPage
+    // composes so remounting via SaveableStateProvider (e.g. me:sources -> medical -> tap "我的")
+    // never renders a stale Frame 1 or triggers a double slide transition.
+    val pendingRootReset = rootResetTick != lastRootResetTick
+    val pendingInitialSwitch = !pendingRootReset && normalizedInitialPanel != lastInitialPanel
+    val effectivePanel = when {
+        pendingRootReset -> "main"
+        pendingInitialSwitch -> normalizedInitialPanel
+        else -> panel
+    }
     fun clearTransientState() {
         message = null
         actionError = null
@@ -96,29 +128,30 @@ fun NativeMeScreen(
     fun returnToMainPanel() {
         clearTransientState()
         panel = "main"
+        lastInitialPanel = "main"
+        lastRootResetTick = rootResetTick
         if (normalizedInitialPanel != "main") {
             onNavigate("me")
         }
     }
-    LaunchedEffect(normalizedInitialPanel) {
-        if (normalizedInitialPanel != lastInitialPanel) {
+    LaunchedEffect(rootResetTick, normalizedInitialPanel) {
+        if (rootResetTick != lastRootResetTick) {
+            lastRootResetTick = rootResetTick
+            if (panel != "main" || normalizedInitialPanel != "main") {
+                returnToMainPanel()
+            } else {
+                lastInitialPanel = "main"
+            }
+        } else if (normalizedInitialPanel != lastInitialPanel) {
             lastInitialPanel = normalizedInitialPanel
             clearTransientState()
             panel = normalizedInitialPanel
         }
     }
-    LaunchedEffect(rootResetTick) {
-        if (rootResetTick != lastRootResetTick) {
-            lastRootResetTick = rootResetTick
-            if (panel != "main") {
-                returnToMainPanel()
-            }
-        }
-    }
     val foregroundActive = campusForeground()
     var sourcesNowMs by remember { mutableLongStateOf(AcademicClock.nowMillis()) }
-    LaunchedEffect(panel, foregroundActive) {
-        if (panel != "sources" || !foregroundActive) return@LaunchedEffect
+    LaunchedEffect(effectivePanel, foregroundActive) {
+        if (effectivePanel != "sources" || !foregroundActive) return@LaunchedEffect
         while (true) {
             sourcesNowMs = AcademicClock.nowMillis()
             delay(60_000)
@@ -159,8 +192,10 @@ fun NativeMeScreen(
     val hasMedBound = !s.preview && ("med" in bound || s.medLinked)
     val hasManualTimetable = !s.preview && ("manual" in bound || (hasTimetable && !hasCampusBound && !hasMedBound))
     val connected = hasCampusBound || hasMedBound || hasManualTimetable
-    val expired = s.sources.filter {
-        it.optString("state") == "need_login" && it.optString("source") in bound
+    val expired = remember(s.sources, bound) {
+        s.sources.filter {
+            it.optString("state") == "need_login" && it.optString("source") in bound
+        }
     }
 
     fun action(kind: String, block: suspend () -> Unit) {
@@ -181,35 +216,38 @@ fun NativeMeScreen(
         }
     }
 
-    CampusAutoProbeEffect(store, s, enabled = panel == "sources")
+    CampusAutoProbeEffect(store, s, enabled = effectivePanel == "sources")
 
-    BackHandler(enabled = panel != "main") {
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive && effectivePanel != "main") {
         returnToMainPanel()
     }
 
-    val pageTitle = when (panel) {
-        "sources" -> "课表与账号"
-        "appearance" -> "外观与触感"
-        "about" -> "关于 STU 助手"
-        else -> "我的"
-    }
-
     NPage(
-        title = pageTitle,
-        eyebrow = "",
-        actions = if (panel != "main") {
-            {
-                NButton(
-                    label = "返回",
-                    onClick = { returnToMainPanel() },
-                    haptic = NativeButtonHaptic.Navigation,
-                )
+        contentKey = effectivePanel,
+        titleFor = { activePanel ->
+            when (activePanel) {
+                "sources" -> "课表与账号"
+                "appearance" -> "外观与触感"
+                "about" -> "关于 STU 助手"
+                else -> "我的"
             }
-        } else {
-            null
         },
-        contentKey = panel,
-        contentForward = panel != "main",
+        actionsFor = { activePanel ->
+            if (activePanel != "main") {
+                {
+                    NButton(
+                        label = "返回",
+                        onClick = { returnToMainPanel() },
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                }
+            } else {
+                null
+            }
+        },
+        contentForward = effectivePanel != "main",
+        preserveScrollKeys = setOf("main"),
     ) { activePanel ->
         when (activePanel) {
             "main" -> NativeMeOverview(
@@ -234,8 +272,10 @@ fun NativeMeScreen(
                 onConnect = onConnect,
                 onNavigate = onNavigate,
                 onOpenPanel = { target ->
-                    if (target in validPanels && target != panel) {
+                    if (target in validPanels && target != effectivePanel) {
                         clearTransientState()
+                        lastRootResetTick = rootResetTick
+                        lastInitialPanel = normalizedInitialPanel
                         panel = target
                     }
                 },
@@ -637,12 +677,27 @@ fun NativeMeScreen(
                 NativeUpdateSection(store)
                 MeSectionHeader("反馈群", "chat")
                 NCard {
-                    val qrState by produceState<Pair<Boolean, ImageBitmap?>>(initialValue = false to null, context) {
+                    val cachedQr = FeedbackQrCache.get()
+                    val qrState by produceState<Pair<Boolean, ImageBitmap?>>(
+                        initialValue = (cachedQr != null || FeedbackQrCache.failed) to cachedQr,
+                        context,
+                    ) {
+                        val existing = FeedbackQrCache.get()
+                        if (existing != null) {
+                            value = true to existing
+                            return@produceState
+                        }
+                        if (FeedbackQrCache.failed) {
+                            value = true to null
+                            return@produceState
+                        }
                         val decoded = withContext(Dispatchers.IO) {
-                            runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
-                                .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it)?.asImageBitmap() } }
+                            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.RGB_565 }
+                            runCatching { context.assets.open("feedback-group.png").use { BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap() } }
+                                .recoverCatching { context.assets.open("public/feedback-group.png").use { BitmapFactory.decodeStream(it, null, opts)?.asImageBitmap() } }
                                 .getOrNull()
                         }
+                        FeedbackQrCache.put(decoded)
                         value = true to decoded
                     }
                     val (qrLoaded, bitmap) = qrState

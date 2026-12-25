@@ -1,8 +1,10 @@
 package com.stuassistant.app.nativeapp
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,18 +26,21 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -45,10 +50,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -58,13 +66,13 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastFirstOrNull
 import com.kyant.backdrop.Backdrop
 import com.kyant.shapes.RoundedRectangle
 import com.kyant.shapes.RoundedRectangularShape
+import com.stuassistant.app.glass.DragLockDecision
 import com.stuassistant.app.glass.LiquidBottomTabs
 import com.stuassistant.app.glass.LiquidDialogSurface
 import com.stuassistant.app.glass.LiquidSlider
@@ -73,10 +81,18 @@ import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.glass.SliderDragValue
+import com.stuassistant.app.glass.TabDragMath
+import com.stuassistant.app.glass.awaitFrame
 import com.stuassistant.app.glass.liquidGlassThemeProgress
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+/** Live tab index hovered by the user's finger while dragging Modern tabs; null at rest. */
+internal val LocalNativeTabDragPreviewIndex = compositionLocalOf<Int?> { null }
 
 internal fun isModernStyle(style: String = NATIVE_DEFAULT_STYLE): Boolean =
     style == "modern"
@@ -101,13 +117,16 @@ internal fun NativeStyledTabs(
             backdrop = backdrop,
             tabsCount = tabsCount,
             modifier = modifier,
+            yieldToVerticalScroll = compact,
             content = content,
         )
         return
     }
     val c = LocalNativeColors.current
+    val density = LocalDensity.current
     val reduced = LocalLiquidGlassReducedMotion.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val animationScope = rememberCoroutineScope()
     val sharedProgress = LocalLiquidGlassThemeProgress.current
     val darkProgress = if (sharedProgress != null && LocalLiquidGlassDarkTheme.current == !isLightTheme) {
         sharedProgress
@@ -136,14 +155,50 @@ internal fun NativeStyledTabs(
         animationSpec = if (reduced) snap() else NativeMotion.select(),
         label = "modern_tab_indicator_color",
     )
+
+    val indicatorAnim = remember(count) { Animatable(selected.toFloat()) }
+    val dragLiftAnim = remember(count) { Animatable(0f) }
+    var indicatorTarget by remember(count) { mutableFloatStateOf(selected.toFloat()) }
     var isDragging by remember(count) { mutableStateOf(false) }
-    var dragIndex by remember(count) { mutableFloatStateOf(selected.toFloat()) }
-    val visualIndex by animateFloatAsState(
-        targetValue = if (isDragging) dragIndex else selected.toFloat(),
-        animationSpec = if (reduced || isDragging) snap() else NativeMotion.select(0.001f),
-        label = "modern_tab_index",
-    )
-    Box(
+    var dragStartedOnSelected by remember(count) { mutableStateOf(true) }
+    var dragTarget by remember(count) { mutableFloatStateOf(selected.toFloat()) }
+    var dragPreviewIndex by remember(count) { mutableStateOf<Int?>(null) }
+    var indicatorJob by remember(count) { mutableStateOf<Job?>(null) }
+    var liftJob by remember(count) { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(count, selected, reduced) {
+        if (!isDragging) {
+            val target = selected.toFloat()
+            if (indicatorTarget != target || (!indicatorAnim.isRunning && abs(indicatorAnim.value - target) > 0.001f)) {
+                indicatorTarget = target
+                indicatorJob?.cancel()
+                indicatorJob = animationScope.launch {
+                    if (reduced) {
+                        indicatorAnim.snapTo(target)
+                    } else {
+                        indicatorAnim.animateTo(target, NativeMotion.select(0.001f))
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(count, isDragging, reduced) {
+        if (!isDragging) return@LaunchedEffect
+        val catchUpSpec = spring<Float>(dampingRatio = 1f, stiffness = 1200f, visibilityThreshold = 0.001f)
+        snapshotFlow { dragTarget }
+            .collectLatest { pos ->
+                indicatorTarget = pos
+                indicatorJob?.cancel()
+                if (reduced || dragStartedOnSelected || abs(indicatorAnim.value - pos) < 0.03f) {
+                    indicatorAnim.snapTo(pos)
+                } else {
+                    indicatorAnim.animateTo(pos, catchUpSpec)
+                }
+            }
+    }
+
+    BoxWithConstraints(
         modifier = modifier
             .height(outerHeight)
             .shadow(
@@ -154,34 +209,47 @@ internal fun NativeStyledTabs(
             )
             .clip(shape)
             .background(fill, shape)
-            .border(0.75.dp, stroke, shape)
-            .padding(4.dp),
+            .border(0.75.dp, stroke, shape),
+        contentAlignment = Alignment.CenterStart,
     ) {
-        BoxWithConstraints(
+        val paddingPx = with(density) { 4.dp.toPx() }
+        val maxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val contentWidthPx = (maxWidthPx - paddingPx * 2f).coerceAtLeast(1f)
+        val tabWidthPx = (contentWidthPx / count).coerceAtLeast(1f)
+        val dir = if (isLtr) 1f else -1f
+
+        Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(count, isLtr) {
+                .pointerInput(count, isLtr, compact, contentWidthPx, paddingPx, reduced) {
                     if (count <= 1) return@pointerInput
                     val touchSlop = viewConfiguration.touchSlop
-                    val horizontalLockSlop = touchSlop * 0.5f
 
                     awaitEachGesture {
                         val down = awaitFirstDown(
                             requireUnconsumed = true,
                             pass = PointerEventPass.Initial,
                         )
-                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
-                        val tabWidthPx = widthPx / count
-                        val maxIdx = (count - 1).toFloat()
                         var pointerId = down.id
                         var downX = down.position.x
                         var downY = down.position.y
                         var totalDx = 0f
                         var totalDy = 0f
                         var lockedHorizontal = false
+                        var abortedVertical = false
+                        var finished = false
                         val startSelected = latestSelected
-                        val logicalDownX = if (isLtr) downX else widthPx - downX
-                        val startedOnSelected = (logicalDownX / tabWidthPx).toInt().coerceIn(0, count - 1) == startSelected
+                        val downTab = TabDragMath.tabIndexForX(
+                            pointerX = downX,
+                            paddingStartPx = paddingPx,
+                            contentWidthPx = contentWidthPx,
+                            tabsCount = count,
+                            isLtr = isLtr,
+                        )
+                        val startedOnSelected = downTab == startSelected
+                        var dragPos = startSelected.toFloat()
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, Offset(downX, 0f))
 
                         try {
                             while (true) {
@@ -189,20 +257,99 @@ internal fun NativeStyledTabs(
                                 val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
                                 if (change.isConsumed) break
                                 if (change.changedToUpIgnoreConsumed()) {
+                                    if (event.type != PointerEventType.Release) break
                                     val otherDown = event.changes.fastFirstOrNull { it.pressed }
                                     if (otherDown != null) {
                                         pointerId = otherDown.id
                                         downX = otherDown.position.x - totalDx
                                         downY = otherDown.position.y - totalDy
+                                        velocityTracker.resetTracking()
+                                        velocityTracker.addPosition(
+                                            otherDown.uptimeMillis,
+                                            Offset(otherDown.position.x, 0f),
+                                        )
                                         continue
                                     }
                                     if (lockedHorizontal) {
                                         change.consume()
-                                        val target = dragIndex.roundToInt().coerceIn(0, count - 1)
+                                        val velocityX = velocityTracker.calculateVelocity().x
+                                        val target = TabDragMath.resolveDragTargetIndex(
+                                            dragPosition = dragPos,
+                                            velocityPxPerSec = velocityX,
+                                            totalDx = totalDx,
+                                            tabWidthPx = tabWidthPx,
+                                            tabsCount = count,
+                                            isLtr = isLtr,
+                                        )
+                                        val targetFloat = target.toFloat()
+                                        indicatorTarget = targetFloat
                                         isDragging = false
+                                        dragPreviewIndex = null
+                                        indicatorJob?.cancel()
+                                        indicatorJob = animationScope.launch {
+                                            if (reduced) {
+                                                indicatorAnim.snapTo(targetFloat)
+                                            } else {
+                                                indicatorAnim.animateTo(targetFloat, NativeMotion.select(0.001f))
+                                            }
+                                        }
+                                        liftJob?.cancel()
+                                        liftJob = animationScope.launch {
+                                            if (reduced) {
+                                                dragLiftAnim.snapTo(0f)
+                                            } else {
+                                                dragLiftAnim.animateTo(0f, NativeMotion.release(0.001f))
+                                            }
+                                        }
                                         if (target != latestSelected) {
                                             latestOnTabSelected(target)
+                                            animationScope.launch {
+                                                awaitFrame()
+                                                if (!isDragging) {
+                                                    val actual = latestSelected.toFloat()
+                                                    if (indicatorTarget != actual) {
+                                                        indicatorTarget = actual
+                                                        indicatorJob?.cancel()
+                                                        indicatorJob = animationScope.launch {
+                                                            if (reduced) {
+                                                                indicatorAnim.snapTo(actual)
+                                                            } else {
+                                                                indicatorAnim.animateTo(
+                                                                    actual,
+                                                                    NativeMotion.select(0.001f),
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
+                                        finished = true
+                                    } else {
+                                        val finalEvent = awaitPointerEvent(PointerEventPass.Final)
+                                        val finalChange = finalEvent.changes.fastFirstOrNull { it.id == pointerId }
+                                        val inBounds = finalChange != null &&
+                                            finalChange.position.x in 0f..size.width.toFloat() &&
+                                            finalChange.position.y in 0f..size.height.toFloat()
+                                        if (
+                                            finalEvent.type == PointerEventType.Release &&
+                                            finalChange != null &&
+                                            !finalChange.isConsumed &&
+                                            !abortedVertical &&
+                                            inBounds &&
+                                            abs(totalDx) < touchSlop &&
+                                            abs(totalDy) < touchSlop
+                                        ) {
+                                            val tappedIndex = TabDragMath.tabIndexForX(
+                                                pointerX = finalChange.position.x,
+                                                paddingStartPx = paddingPx,
+                                                contentWidthPx = contentWidthPx,
+                                                tabsCount = count,
+                                                isLtr = isLtr,
+                                            )
+                                            latestOnTabSelected(tappedIndex)
+                                        }
+                                        finished = true
                                     }
                                     break
                                 }
@@ -212,66 +359,121 @@ internal fun NativeStyledTabs(
                                 if (nextDx == totalDx && nextDy == totalDy) continue
                                 totalDx = nextDx
                                 totalDy = nextDy
-                                val absX = abs(totalDx)
-                                val absY = abs(totalDy)
+                                velocityTracker.addPosition(change.uptimeMillis, Offset(change.position.x, 0f))
 
                                 if (!lockedHorizontal) {
-                                    if (absY >= touchSlop && absY > absX) {
-                                        break
-                                    }
-                                    val shouldLockHorizontal = if (startedOnSelected) {
-                                        (absX >= horizontalLockSlop && absX > absY * 1.4f) ||
-                                            (absX >= touchSlop && absX >= absY)
-                                    } else {
-                                        absX >= touchSlop && absX > absY
-                                    }
-                                    if (shouldLockHorizontal) {
-                                        lockedHorizontal = true
-                                        isDragging = true
-                                        change.consume()
-                                        dragIndex = if (startedOnSelected) {
-                                            val dir = if (isLtr) 1f else -1f
-                                            (startSelected + totalDx / tabWidthPx * dir).coerceIn(0f, maxIdx)
-                                        } else {
-                                            val lx = if (isLtr) change.position.x else widthPx - change.position.x
-                                            (lx / tabWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                                    when (
+                                        TabDragMath.evaluateHorizontalLock(
+                                            totalDx = totalDx,
+                                            totalDy = totalDy,
+                                            touchSlop = touchSlop,
+                                            yieldToVerticalScroll = compact,
+                                            startedOnSelected = startedOnSelected,
+                                        )
+                                    ) {
+                                        DragLockDecision.ABORT_VERTICAL -> {
+                                            abortedVertical = true
+                                            break
                                         }
+                                        DragLockDecision.LOCK_HORIZONTAL -> {
+                                            lockedHorizontal = true
+                                            dragStartedOnSelected = startedOnSelected
+                                            dragPos = TabDragMath.dragPositionForTabBar(
+                                                startedOnSelected = startedOnSelected,
+                                                startSelectedIndex = startSelected,
+                                                totalDx = totalDx,
+                                                pointerX = change.position.x,
+                                                paddingStartPx = paddingPx,
+                                                contentWidthPx = contentWidthPx,
+                                                tabsCount = count,
+                                                isLtr = isLtr,
+                                            )
+                                            dragTarget = dragPos
+                                            dragPreviewIndex = dragPos.roundToInt().coerceIn(0, count - 1)
+                                            isDragging = true
+                                            change.consume()
+                                            if (!reduced) {
+                                                liftJob?.cancel()
+                                                liftJob = animationScope.launch {
+                                                    dragLiftAnim.animateTo(1f, NativeMotion.press(0.001f))
+                                                }
+                                            }
+                                        }
+                                        DragLockDecision.PENDING -> Unit
                                     }
                                 } else {
                                     change.consume()
-                                    dragIndex = if (startedOnSelected) {
-                                        val dir = if (isLtr) 1f else -1f
-                                        (startSelected + totalDx / tabWidthPx * dir).coerceIn(0f, maxIdx)
-                                    } else {
-                                        val lx = if (isLtr) change.position.x else widthPx - change.position.x
-                                        (lx / tabWidthPx - 0.5f).coerceIn(0f, maxIdx)
+                                    dragPos = TabDragMath.dragPositionForTabBar(
+                                        startedOnSelected = startedOnSelected,
+                                        startSelectedIndex = startSelected,
+                                        totalDx = totalDx,
+                                        pointerX = change.position.x,
+                                        paddingStartPx = paddingPx,
+                                        contentWidthPx = contentWidthPx,
+                                        tabsCount = count,
+                                        isLtr = isLtr,
+                                    )
+                                    dragTarget = dragPos
+                                    val preview = dragPos.roundToInt().coerceIn(0, count - 1)
+                                    if (dragPreviewIndex != preview) {
+                                        dragPreviewIndex = preview
                                     }
                                 }
                             }
                         } finally {
-                            isDragging = false
+                            if (!finished) {
+                                isDragging = false
+                                dragPreviewIndex = null
+                                if (lockedHorizontal) {
+                                    val actual = latestSelected.toFloat()
+                                    indicatorTarget = actual
+                                    indicatorJob?.cancel()
+                                    indicatorJob = animationScope.launch {
+                                        if (reduced) {
+                                            indicatorAnim.snapTo(actual)
+                                        } else {
+                                            indicatorAnim.animateTo(actual, NativeMotion.select(0.001f))
+                                        }
+                                    }
+                                }
+                                liftJob?.cancel()
+                                liftJob = animationScope.launch {
+                                    if (reduced) {
+                                        dragLiftAnim.snapTo(0f)
+                                    } else {
+                                        dragLiftAnim.animateTo(0f, NativeMotion.release(0.001f))
+                                    }
+                                }
+                            }
                         }
                     }
-                },
+                }
+                .padding(4.dp),
         ) {
-            val tabWidth: Dp = maxWidth / count
             val indicatorShape = RoundedCornerShape(innerRadius)
             Box(
                 Modifier
-                    .offset(x = tabWidth * visualIndex)
-                    .width(tabWidth)
+                    .fillMaxWidth(1f / count)
                     .fillMaxHeight()
+                    .graphicsLayer {
+                        translationX = indicatorAnim.value * tabWidthPx * dir
+                        val lift = if (reduced) 0f else dragLiftAnim.value
+                        scaleX = 1f + 0.03f * lift
+                        scaleY = 1f + 0.045f * lift
+                    }
                     .clip(indicatorShape)
                     .background(indicatorColor, indicatorShape)
                     .border(0.75.dp, accentColor.copy(alpha = 0.28f), indicatorShape),
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .selectableGroup(),
-                verticalAlignment = Alignment.CenterVertically,
-                content = content,
-            )
+            CompositionLocalProvider(LocalNativeTabDragPreviewIndex provides dragPreviewIndex) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .selectableGroup(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    content = content,
+                )
+            }
         }
     }
 }
@@ -461,6 +663,7 @@ internal fun NativeStyledSlider(
                             val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
                             if (change.isConsumed) break
                             if (change.changedToUpIgnoreConsumed()) {
+                                if (event.type != PointerEventType.Release) break
                                 val otherDown = event.changes.fastFirstOrNull { it.pressed }
                                 if (otherDown != null) {
                                     pointerId = otherDown.id

@@ -105,6 +105,7 @@ fun LiquidToggle(
                 }
                 val target = if (desired) 1f else 0f
                 fraction = target
+                settleToValue(target)
                 if (desired != current) {
                     animationScope.launch {
                         awaitFrame()
@@ -112,7 +113,7 @@ fun LiquidToggle(
                             val actual = if (latestSelected()) 1f else 0f
                             if (fraction != actual || targetValue != actual) {
                                 fraction = actual
-                                updateValue(actual)
+                                settleToValue(actual)
                             }
                         }
                     }
@@ -122,7 +123,7 @@ fun LiquidToggle(
                 didDrag = false
                 isDragging = false
                 fraction = if (latestSelected()) 1f else 0f
-                updateValue(fraction)
+                settleToValue(fraction)
             },
             onDrag = { _, dragAmount ->
                 if (dragAmount.x != 0f) {
@@ -139,7 +140,9 @@ fun LiquidToggle(
     LaunchedEffect(dampedDragAnimation) {
         snapshotFlow { fraction }
             .collectLatest { fraction ->
-                dampedDragAnimation.updateValue(fraction)
+                if (dampedDragAnimation.targetValue != fraction) {
+                    dampedDragAnimation.updateValue(fraction)
+                }
             }
     }
     LaunchedEffect(dampedDragAnimation) {

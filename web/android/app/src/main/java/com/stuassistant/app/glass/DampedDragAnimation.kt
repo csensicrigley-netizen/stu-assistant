@@ -50,8 +50,11 @@ class DampedDragAnimation(
     private val scaleYAnimationSpec =
         if (reducedMotion) snap<Float>() else spring(0.7f, 250f, 0.001f)
 
+    private val valueSpan =
+        (valueRange.endInclusive - valueRange.start).coerceAtLeast(0f)
+
     private val valueAnimation =
-        Animatable(initialValue, visibilityThreshold)
+        Animatable(initialValue.coerceIn(valueRange), visibilityThreshold)
     private val velocityAnimation =
         Animatable(0f, 5f)
     private val pressProgressAnimation =
@@ -65,20 +68,23 @@ class DampedDragAnimation(
 
     private val velocityTracker = VelocityTracker()
 
+    private var _targetValue: Float = initialValue.coerceIn(valueRange)
     private var pressJob: Job? = null
     private var releaseJob: Job? = null
     private var valueJob: Job? = null
     private var velocityJob: Job? = null
 
     val value: Float get() = valueAnimation.value
-    val progress: Float get() = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
-    val targetValue: Float get() = valueAnimation.targetValue
+    val progress: Float get() = if (valueSpan > 0f) (value - valueRange.start) / valueSpan else 0f
+    val targetValue: Float get() = _targetValue
     val pressProgress: Float get() = pressProgressAnimation.value
     val scaleX: Float get() = scaleXAnimation.value
     val scaleY: Float get() = scaleYAnimation.value
     val velocity: Float get() = velocityAnimation.value
 
-    val modifier: Modifier = Modifier.pointerInput(Unit) {
+    // Key pointerInput on `this` so recreating DampedDragAnimation (e.g. on width,
+    // layout direction, reduced-motion, or enabled changes) always binds to the new instance.
+    val modifier: Modifier = Modifier.pointerInput(this) {
         inspectDragGestures(
             onDragStart = { down ->
                 onDragStarted(down.position)
@@ -114,10 +120,10 @@ class DampedDragAnimation(
         releaseJob?.cancel()
         releaseJob = animationScope.launch {
             awaitFrame()
-            if (value != targetValue) {
-                val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
+            val threshold = maxOf(valueSpan * 0.025f, visibilityThreshold)
+            if (abs(valueAnimation.value - _targetValue) >= threshold) {
                 snapshotFlow { valueAnimation.value }
-                    .filter { abs(it - valueAnimation.targetValue) < threshold }
+                    .filter { abs(it - _targetValue) < threshold }
                     .first()
             }
             pressJob?.cancel()
@@ -133,10 +139,15 @@ class DampedDragAnimation(
     }
 
     fun updateValue(value: Float) {
-        val targetValue = value.coerceIn(valueRange)
+        val target = value.coerceIn(valueRange)
+        _targetValue = target
         valueJob?.cancel()
         valueJob = animationScope.launch {
-            valueAnimation.animateTo(targetValue, valueAnimationSpec) { updateVelocity() }
+            if (reducedMotion) {
+                valueAnimation.animateTo(target, valueAnimationSpec)
+            } else {
+                valueAnimation.animateTo(target, valueAnimationSpec) { updateVelocity() }
+            }
             if (velocityAnimation.value != 0f || velocityAnimation.targetValue != 0f) {
                 velocityJob?.cancel()
                 velocityJob = animationScope.launch {
@@ -146,14 +157,31 @@ class DampedDragAnimation(
         }
     }
 
+    /** Settles smoothly to [value] without re-inflating press state or kicking drag velocity. */
+    fun settleToValue(value: Float) {
+        val target = value.coerceIn(valueRange)
+        _targetValue = target
+        valueJob?.cancel()
+        valueJob = animationScope.launch {
+            valueAnimation.animateTo(target, valueAnimationSpec)
+        }
+        if (velocityAnimation.value != 0f || velocityAnimation.targetValue != 0f) {
+            velocityJob?.cancel()
+            velocityJob = animationScope.launch {
+                velocityAnimation.animateTo(0f, velocityAnimationSpec)
+            }
+        }
+    }
+
     fun animateToValue(value: Float) {
+        val target = value.coerceIn(valueRange)
+        _targetValue = target
         animationScope.launch {
             mutatorMutex.mutate {
                 press()
-                val targetValue = value.coerceIn(valueRange)
                 valueJob?.cancel()
                 valueJob = animationScope.launch {
-                    valueAnimation.animateTo(targetValue, valueAnimationSpec)
+                    valueAnimation.animateTo(target, valueAnimationSpec)
                 }
                 if (velocity != 0f || velocityAnimation.targetValue != 0f) {
                     velocityJob?.cancel()
@@ -167,11 +195,13 @@ class DampedDragAnimation(
     }
 
     private fun updateVelocity() {
+        if (reducedMotion || valueSpan <= 0f) return
         velocityTracker.addPosition(
             Clock.System.now().toEpochMilliseconds(),
             Offset(value, 0f)
         )
-        val targetVelocity = velocityTracker.calculateVelocity().x / (valueRange.endInclusive - valueRange.start)
+        val targetVelocity = velocityTracker.calculateVelocity().x / valueSpan
+        if (!targetVelocity.isFinite()) return
         velocityJob?.cancel()
         velocityJob = animationScope.launch { velocityAnimation.animateTo(targetVelocity, velocityAnimationSpec) }
     }

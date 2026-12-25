@@ -541,13 +541,16 @@ private fun AcademicRibbon(
 @Composable
 fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -> Unit, onConnect: () -> Unit) {
     val now = academicNow(20_000)
-    val doc = remember(s.timetable) { AcademicTimetable.normalize(s.timetable) }
+    val doc = rememberNormalizedTimetable(s.timetable)
     val plan = remember(doc, now.date) { AcademicTimetable.planFor(doc, now.date) }
-    val pos = AcademicCalendar.position(now.date)
+    val pos = remember(now.date) { AcademicCalendar.position(now.date) }
     val blocks = plan.blocks
     val current = blocks.firstOrNull { now.minutes >= it.startMin && now.minutes < it.endMin }
     val next = blocks.firstOrNull { it.startMin > now.minutes }
-    val later = if (current == null && next == null) AcademicTimetable.nextClass(doc, now.date, 24 * 60) else null
+    val needLater = current == null && next == null
+    val later = remember(doc, now.date, needLater) {
+        if (needLater) AcademicTimetable.nextClass(doc, now.date, 24 * 60) else null
+    }
     val waiting = !s.sample && doc == null
     val tasks = remember(s.tasks, s.done, now.ms) {
         s.tasks.map(AcademicRecords::task)
@@ -559,27 +562,29 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
         s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)
     }
     val lastSuccessMs = remember(s.sources, s.syncedAt) { campusLastSuccessMs(s) }
-    val milestones = AcademicCalendar.milestones(now.date, 2)
+    val milestones = remember(now.date) { AcademicCalendar.milestones(now.date, 2) }
+    val reconnectSources = remember(s.sources, s.boundSources, s.user) {
+        val bound = s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
+        s.sources.filter { it.optString("state") == "need_login" && it.optString("source") in bound }
+            .map { it.optString("source") }
+    }
+    val reconnect = remember(reconnectSources) { reconnectSources.map { AcademicRecords.source(it) } }
     var open by remember { mutableStateOf<AcademicCourseSelection?>(null) }
     var showDigest by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     val openComposer = LocalCalendarComposer.current
 
-    val dateLine = "${AcademicClock.monthDay(now.date)} ${AcademicClock.weekdayText(now.weekday)}" +
-        if (pos != null) " · 第 ${pos.week} 周 · ${pos.phase?.label.orEmpty()}" else ""
+    val dateLine = remember(now.date, now.weekday, pos) {
+        "${AcademicClock.monthDay(now.date)} ${AcademicClock.weekdayText(now.weekday)}" +
+            if (pos != null) " · 第 ${pos.week} 周 · ${pos.phase?.label.orEmpty()}" else ""
+    }
 
     NPage(
         title = "今天",
         eyebrow = dateLine,
         actions = { AcademicMode(store, s, onConnect) { error = it } },
     ) {
-        val reconnectSources = run {
-            val bound = s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
-            s.sources.filter { it.optString("state") == "need_login" && it.optString("source") in bound }
-                .map { it.optString("source") }
-        }
-        val reconnect = reconnectSources.map { AcademicRecords.source(it) }
         if (reconnect.isNotEmpty()) NCard {
             val onlyMed = reconnectSources.all { it == "med" }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -852,7 +857,7 @@ private fun AcademicNowCard(
             modifier = Modifier.matchParentSize(),
             transitionSpec = {
                 if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                else (fadeIn(tween(180)) togetherWith fadeOut(tween(140))).using(null)
+                else (fadeIn(tween(150, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(150, easing = FastOutSlowInEasing))).using(null)
             },
             label = "today card surface",
         ) { hue ->
@@ -883,8 +888,8 @@ private fun AcademicNowCard(
             modifier = Modifier.fillMaxWidth(),
             transitionSpec = {
                 if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                else (fadeIn(tween(170)) togetherWith fadeOut(tween(125)))
-                    .using(SizeTransform { _, _ -> tween(220) })
+                else (fadeIn(tween(150, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(150, easing = FastOutSlowInEasing)))
+                    .using(SizeTransform { _, _ -> tween(200, easing = FastOutSlowInEasing) })
             },
             // Countdown and progress use the current minute without restarting the card transition.
             contentKey = {
@@ -1468,8 +1473,8 @@ private fun AcademicWeekStrip(
 @Composable
 fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) -> Unit, onConnect: () -> Unit) {
     val now = academicNow()
-    val position = AcademicCalendar.position(now.date)
-    val term = position?.term ?: AcademicCalendar.currentOrNext(now.date)
+    val position = remember(now.date) { AcademicCalendar.position(now.date) }
+    val term = remember(now.date, position) { position?.term ?: AcademicCalendar.currentOrNext(now.date) }
     val pager = key(term.id) {
         rememberPagerState(initialPage = (position?.week ?: 1) - 1) { term.totalWeeks }
     }
@@ -1478,7 +1483,7 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
     var open by remember { mutableStateOf<AcademicCourseSelection?>(null) }
     var showNotes by rememberSaveable { mutableStateOf(false) }
     var showWeekSpectrum by rememberSaveable { mutableStateOf(false) }
-    val doc = remember(s.timetable) { AcademicTimetable.normalize(s.timetable) }
+    val doc = rememberNormalizedTimetable(s.timetable)
     val colors = LocalNativeColors.current
     val reduced = LocalLiquidGlassReducedMotion.current
     val scope = rememberCoroutineScope()
@@ -1682,8 +1687,8 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                         targetState = day,
                         transitionSpec = {
                             if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                            else (fadeIn(tween(150)) togetherWith fadeOut(tween(110)))
-                                .using(SizeTransform { _, _ -> tween(180) })
+                            else (fadeIn(tween(140, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(140, easing = FastOutSlowInEasing)))
+                                .using(SizeTransform(clip = false) { _, _ -> tween(180, easing = FastOutSlowInEasing) })
                         },
                         label = "weekday agenda",
                     ) { selectedDay ->

@@ -271,8 +271,9 @@ internal fun CampusAutoProbeEffect(
     state: NativeState,
     enabled: Boolean = true,
 ) {
-    LaunchedEffect(enabled, state.preview, state.campusNetwork.route.revision) {
-        if (!enabled || state.preview || !shouldAutoProbeOnScreen(state.campusNetwork)) return@LaunchedEffect
+    val active = enabled && LocalNativePageActive.current
+    LaunchedEffect(active, state.preview, state.campusNetwork.route.revision) {
+        if (!active || state.preview || !shouldAutoProbeOnScreen(state.campusNetwork)) return@LaunchedEffect
         val settleMs = store.routeSettleRemainingMs()
         if (settleMs > 0L) {
             delay(settleMs)

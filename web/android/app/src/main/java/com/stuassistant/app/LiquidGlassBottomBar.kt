@@ -36,13 +36,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.stuassistant.app.glass.LiquidBottomTab
-import com.stuassistant.app.glass.LiquidBottomTabs
+import com.stuassistant.app.glass.LocalLiquidBottomTabAccentPass
 import com.stuassistant.app.glass.LocalLiquidGlassAccentColor
 import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.nativeapp.LocalNativeColors
 import com.stuassistant.app.nativeapp.LocalNativeStyle
+import com.stuassistant.app.nativeapp.LocalNativeTabDragPreviewIndex
 import com.stuassistant.app.nativeapp.NATIVE_DEFAULT_PALETTE
 import com.stuassistant.app.nativeapp.NATIVE_DEFAULT_STYLE
 import com.stuassistant.app.nativeapp.NativeColors
@@ -117,9 +118,10 @@ fun LiquidGlassBottomBar(
                 accentColor = colors.accent,
                 containerColor = if (modern) colors.surface else Color.Unspecified,
             ) {
-                state.tabs.forEach { tab ->
+                val dragPreviewIndex = if (modern) LocalNativeTabDragPreviewIndex.current else null
+                state.tabs.forEachIndexed { index, tab ->
                     val isSelected = tab.key == state.current
-                    val tabColor = if (isSelected) colors.accent else colors.ink
+                    val isVisuallyHighlighted = if (dragPreviewIndex != null) index == dragPreviewIndex else isSelected
                     val tabModifier = Modifier.testTag("native-tab-${tab.key}").semantics {
                         selected = isSelected
                         contentDescription = if (tab.badge > 0) {
@@ -127,11 +129,14 @@ fun LiquidGlassBottomBar(
                         } else tab.label
                     }
                     val tabContent: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
+                        val inGlassAccentPass = !modern && LocalLiquidBottomTabAccentPass.current
+                        val activeGlyph = inGlassAccentPass || (modern && isVisuallyHighlighted)
+                        val tabColor = if (activeGlyph) colors.accent else colors.ink
                         NativeIcon(
                             name = tab.key,
                             color = tabColor,
                             size = 22.dp,
-                            strokeWidth = if (isSelected) 1.98f else 1.78f,
+                            strokeWidth = if (activeGlyph) 1.98f else 1.78f,
                         )
                         BasicText(
                             text = tab.label,
@@ -142,7 +147,7 @@ fun LiquidGlassBottomBar(
                                 fontFamily = NativeFontFamily,
                                 fontSize = 11.5.sp,
                                 lineHeight = 14.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = if (activeGlyph) FontWeight.SemiBold else FontWeight.Medium,
                                 platformStyle = PlatformTextStyle(includeFontPadding = false),
                                 lineHeightStyle = LineHeightStyle(
                                     alignment = LineHeightStyle.Alignment.Center,

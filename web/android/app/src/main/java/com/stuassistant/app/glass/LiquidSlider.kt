@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -294,6 +295,7 @@ fun LiquidSlider(
                                 val change = event.changes.fastFirstOrNull { it.id == pointerId } ?: break
                                 if (change.isConsumed) break
                                 if (change.changedToUpIgnoreConsumed()) {
+                                    if (event.type != PointerEventType.Release) break
                                     val otherDown = event.changes.fastFirstOrNull { it.pressed }
                                     if (otherDown != null) {
                                         pointerId = otherDown.id
@@ -307,6 +309,7 @@ fun LiquidSlider(
                                     }
                                     if (startedOnThumb || lockedHorizontal) {
                                         if (didDrag) {
+                                            dampedDragAnimation.settleToValue(dragInput.value)
                                             latestOnValueChange(dragInput.value)
                                             latestOnValueChangeFinished()
                                         }
@@ -389,7 +392,7 @@ fun LiquidSlider(
                                 if (isDragging || emittedDraft) {
                                     isDragging = false
                                     latestOnValueChangeCancelled()
-                                    dampedDragAnimation.updateValue(latestValue().coerceIn(valueRange))
+                                    dampedDragAnimation.settleToValue(latestValue().coerceIn(valueRange))
                                 }
                                 if (pressedVisual) {
                                     dampedDragAnimation.release()

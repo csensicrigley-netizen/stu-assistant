@@ -50,7 +50,7 @@ internal object NativeMotion {
         spring(dampingRatio = 0.86f, stiffness = 360.0f, visibilityThreshold = visibilityThreshold)
 
     fun <T> page(visibilityThreshold: T? = null): SpringSpec<T> =
-        spring(dampingRatio = 0.9f, stiffness = 340.0f, visibilityThreshold = visibilityThreshold)
+        spring(dampingRatio = 1.0f, stiffness = 420.0f, visibilityThreshold = visibilityThreshold)
 
     fun <T> dialog(visibilityThreshold: T? = null): SpringSpec<T> =
         spring(dampingRatio = 0.8f, stiffness = 440.0f, visibilityThreshold = visibilityThreshold)
@@ -62,7 +62,7 @@ internal object NativeMotion {
         spring(dampingRatio = 1.0f, stiffness = 500.0f, visibilityThreshold = IntSize(1, 1))
 
     fun enterOffset(): SpringSpec<IntOffset> =
-        spring(dampingRatio = 0.86f, stiffness = 380.0f, visibilityThreshold = IntOffset(1, 1))
+        spring(dampingRatio = 1.0f, stiffness = 460.0f, visibilityThreshold = IntOffset(1, 1))
 
     fun fadeIn(durationMillis: Int = 180): EnterTransition =
         fadeIn(animationSpec = tween(durationMillis = durationMillis, easing = FastOutSlowIn))

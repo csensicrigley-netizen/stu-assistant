@@ -66,12 +66,17 @@ fun NativeCampusScreen(
     onSectionChange: (String) -> Unit = {},
 ) {
     val sectionOrder = listOf("home", "notices", "life", "calendar")
-    var section by rememberSaveable {
-        mutableStateOf(initialSection.takeIf { it in sectionOrder } ?: "home")
-    }
+    val normalizedInitial = initialSection.takeIf { it in sectionOrder } ?: "home"
+    var section by rememberSaveable { mutableStateOf(normalizedInitial) }
+    var lastExternalSection by rememberSaveable { mutableStateOf(normalizedInitial) }
     var showAllServices by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(initialSection) {
-        section = initialSection.takeIf { it in sectionOrder } ?: "home"
+    val chargingCache = remember { mutableStateOf<List<CampusCharge>>(emptyList()) }
+    val busCache = remember { mutableStateOf<JSONObject?>(null) }
+    LaunchedEffect(normalizedInitial) {
+        if (normalizedInitial != lastExternalSection) {
+            lastExternalSection = normalizedInitial
+            section = normalizedInitial
+        }
     }
     CampusAutoProbeEffect(store, s, enabled = section == "life" || (section == "home" && showAllServices))
     val active = campusForeground()
@@ -81,12 +86,14 @@ fun NativeCampusScreen(
     fun selectSection(next: String) {
         if (next != section) {
             section = next
+            lastExternalSection = next
             onSectionChange(next)
         }
     }
     NPage("校园", "", actions = { CampusModePill(store, s, onConnect) { syncError = it } }) {
         NError(syncError)
         val c = LocalNativeColors.current
+        val reduced = LocalLiquidGlassReducedMotion.current
         val tick = nSelectionFeedback()
         val tabs = listOf("home" to "常用", "notices" to "通知", "life" to "生活", "calendar" to "校历")
         Column(Modifier.fillMaxWidth()) {
@@ -101,17 +108,17 @@ fun NativeCampusScreen(
                     val tabScale = rememberPressScale(tabPressed, NativeMotion.PressCell)
                     val tabColor by animateColorAsState(
                         targetValue = if (selected) c.ink else c.muted,
-                        animationSpec = NativeMotion.select(),
+                        animationSpec = if (reduced) snap() else NativeMotion.select(),
                         label = "campus-tab-ink",
                     )
                     val barAlpha by animateFloatAsState(
                         targetValue = if (selected) 1f else 0f,
-                        animationSpec = NativeMotion.select(0.001f),
+                        animationSpec = if (reduced) snap() else NativeMotion.select(0.001f),
                         label = "campus-tab-bar-alpha",
                     )
                     val barScale by animateFloatAsState(
                         targetValue = if (selected) 1f else 0.35f,
-                        animationSpec = NativeMotion.pop(0.001f),
+                        animationSpec = if (reduced) snap() else NativeMotion.select(0.001f),
                         label = "campus-tab-bar-scale",
                     )
                     Column(
@@ -180,7 +187,7 @@ fun NativeCampusScreen(
                             onToggleAllServices = { showAllServices = !showAllServices },
                             onSelectSection = ::selectSection,
                         )
-                        "life" -> CampusLife(store, s, now, active)
+                        "life" -> CampusLife(store, s, now, active, chargingCache, busCache)
                         "calendar" -> CampusCalendar(now)
                         else -> CampusNotices(s, now)
                     }
@@ -407,6 +414,7 @@ private fun CampusHome(
 @Composable
 internal fun campusForeground(): Boolean {
     val view = LocalView.current
+    val pageActive = LocalNativePageActive.current
     var foreground by remember(view) { mutableStateOf(view.isShown && view.hasWindowFocus()) }
     DisposableEffect(view) {
         val focusListener = ViewTreeObserver.OnWindowFocusChangeListener {
@@ -419,7 +427,7 @@ internal fun campusForeground(): Boolean {
             if (observer.isAlive) observer.removeOnWindowFocusChangeListener(focusListener)
         }
     }
-    return foreground
+    return foreground && pageActive
 }
 
 @Composable
@@ -804,18 +812,27 @@ private fun campusSampleCharging(device: CampusDevice): CampusCharge {
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
-private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, active: Boolean) {
+private fun CampusLife(
+    store: NativeStore,
+    s: NativeState,
+    now: AcademicMoment,
+    active: Boolean,
+    chargingCache: MutableState<List<CampusCharge>>? = null,
+    busCache: MutableState<JSONObject?>? = null,
+) {
     val c = LocalNativeColors.current
     val themeProgress = liquidGlassThemeProgress()
     val tones = currentNativeSemanticTones()
     val selectTick = nSelectionFeedback()
 
-    var charging by remember { mutableStateOf<List<CampusCharge>>(emptyList()) }
+    var charging by remember { mutableStateOf(chargingCache?.value.orEmpty()) }
     var place by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(store, s.server, active) {
         if (!active) return@LaunchedEffect
         while (true) {
-            charging = campusFetchCharging(store, s.server)
+            val fetched = campusFetchCharging(store, s.server)
+            charging = fetched
+            chargingCache?.value = fetched
             delay(120_000)
         }
     }
@@ -1107,7 +1124,7 @@ private fun CampusLife(store: NativeStore, s: NativeState, now: AcademicMoment, 
         }
     }
 
-    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf) }
+    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf, busCache) }
 
     CampusSection("到桑浦山校区", icon = "pin") {
         NCard {
@@ -1244,15 +1261,18 @@ private fun CampusBusBoard(
     now: AcademicMoment,
     active: Boolean,
     leafColor: Color,
+    busCache: MutableState<JSONObject?>? = null,
 ) {
     val c = LocalNativeColors.current
-    var data by remember { mutableStateOf<JSONObject?>(null) }
+    var data by remember { mutableStateOf(busCache?.value) }
     var error by remember { mutableStateOf(false) }
     LaunchedEffect(store, server, active) {
         if (!active) return@LaunchedEffect
         while (true) {
             try {
-                data = store.request("/v1/public/bus", auth = false)
+                val fetched = store.request("/v1/public/bus", auth = false)
+                data = fetched
+                busCache?.value = fetched
                 error = false
             } catch (cancel: CancellationException) {
                 throw cancel

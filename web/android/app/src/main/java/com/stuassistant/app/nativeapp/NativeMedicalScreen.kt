@@ -124,7 +124,8 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
         }
     }
 
-    BackHandler {onNavigate("me")}
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive) { onNavigate("me") }
     NPage("连接医学院教务","医学院 · 本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
         Column(Modifier.fillMaxWidth()) {
             NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)

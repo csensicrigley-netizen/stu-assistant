@@ -412,8 +412,9 @@ internal fun ItemsEventEditSheet(
         onClose()
     }
 
+    val pageActive = LocalNativePageActive.current
     val drag = key(item.id) { rememberNativeSheetDrag(active = open, dismissDistance = 56.dp, onDismiss = ::dismiss) }
-    BackHandler(enabled = open) {
+    BackHandler(enabled = pageActive && open) {
         if (typingMode) hideKeyboard() else dismiss()
     }
 
@@ -1044,8 +1045,9 @@ internal fun ItemsQuickAddSheet(
         onDismissLatest()
     }
 
+    val pageActive = LocalNativePageActive.current
     val drag = rememberNativeSheetDrag(active = visible, dismissDistance = 56.dp, onDismiss = ::dismiss)
-    BackHandler(enabled = visible) {
+    BackHandler(enabled = pageActive && visible) {
         if (pickerOpen) pickerOpen = false else dismiss()
     }
 
@@ -1334,7 +1336,7 @@ private fun ItemsTimeRangePicker(start: Int, end: Int, onPick: (Int, Int) -> Uni
 }
 
 private fun itemsSheetEnter(reduced: Boolean): EnterTransition =
-    if (reduced) EnterTransition.None else slideInVertically(spring(dampingRatio = 0.9f, stiffness = 380f)) { it }
+    if (reduced) EnterTransition.None else slideInVertically(spring(dampingRatio = 1.0f, stiffness = 420f)) { it }
 
 private fun itemsSheetExit(reduced: Boolean): ExitTransition =
     if (reduced) ExitTransition.None else slideOutVertically(tween(210, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))) { it }

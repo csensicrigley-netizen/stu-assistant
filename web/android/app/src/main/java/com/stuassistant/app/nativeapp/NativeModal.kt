@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.snap
@@ -398,7 +399,13 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
     // These values belong to AnimatedVisibility's Transition, so it retains the
     // content through both animations; independent animateAsState would not do so.
     val panelProgress by transition.animateFloat(
-        transitionSpec = { if (reducedMotion) snap() else spring(dampingRatio = .8333333f, stiffness = 400f) },
+        transitionSpec = {
+            when {
+                reducedMotion -> snap()
+                targetState == EnterExitState.Visible -> spring(dampingRatio = 1.0f, stiffness = 420f)
+                else -> tween(durationMillis = 200, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))
+            }
+        },
         label = "sheet slide",
     ) { if (it == EnterExitState.Visible) 1f else 0f }
     val scrimProgress = transition.animateFloat(
@@ -427,7 +434,7 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
                 backdrop,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     // Include IME padding in the layer's own-height exit distance.
-                    .graphicsLayer { translationY = (1f - panelProgress) * size.height + drag.offsetPx }
+                    .graphicsLayer { translationY = (1f - panelProgress.coerceIn(0f, 1f)) * size.height + drag.offsetPx }
                     .imePadding()
                     .widthIn(max = 600.dp).fillMaxWidth().heightIn(max = maxHeight * .88f)
                     .focusProperties {

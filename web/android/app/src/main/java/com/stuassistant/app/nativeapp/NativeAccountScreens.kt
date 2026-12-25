@@ -3,7 +3,23 @@ package com.stuassistant.app.nativeapp
 import android.graphics.BitmapFactory
 import android.util.Base64
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.roundToInt
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -66,6 +82,7 @@ fun NativeWelcomeScreen(
     store: NativeStore,
     s: NativeState,
     start: String = "hello",
+    active: Boolean = true,
     onDone: () -> Unit,
     onCancel: (() -> Unit)? = null,
     onNavigate: ((String) -> Unit)? = null,
@@ -73,63 +90,101 @@ fun NativeWelcomeScreen(
     var step by remember(store, start) { mutableStateOf(if (start == "bind") "bind" else "hello") }
     val done by rememberUpdatedState(onDone)
     val cancel by rememberUpdatedState(onCancel)
-    when (step) {
-        "bind" -> NativeCampusBind(
-            store = store,
-            s = s,
-            onDone = { done() },
-            onCancel = {
-                if (start == "bind" && cancel != null) cancel?.invoke()
-                else step = "hello"
-            },
-        )
-        else -> {
-            BackHandler(enabled = cancel != null) { cancel?.invoke() }
-            NativeAccountSurface {
-                NativeLogo()
-                NTitle("下一节课在哪，\n作业几点截止。", 32, 40.32f)
-                NText("纯本地运行，免注册助手账号。教务课表、MySTU 作业、成绩与个人事项均经 Android Keystore 加密保存在这台手机上。", muted = true)
-                NCard {
-                    NRow("本机直连学校", "学号、密码与会话仅从手机直连学校系统，不经过开发者服务器", leadingIcon = "shield")
-                    NDivider()
-                    NRow("实时课程与教室", "现在该去哪间教室、还有几分钟，离线也能随时看", leadingIcon = "clock")
-                    NDivider()
-                    NRow("事项与考试倒数", "个人安排与作业截止统一管理，数据仅留在本机", leadingIcon = "items")
-                }
-                NButton(
-                    label = "本地直连本部校园账号",
-                    onClick = { step = "bind" },
-                    primary = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    haptic = NativeButtonHaptic.Navigation,
-                )
-                if (onNavigate != null) {
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val density = LocalDensity.current.density
+    val exitEase = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f) }
+    AnimatedContent(
+        targetState = step,
+        modifier = Modifier.fillMaxSize().clipToBounds(),
+        transitionSpec = {
+            if (reduced) {
+                (EnterTransition.None togetherWith ExitTransition.None).using(null)
+            } else if (targetState == "bind") {
+                val enterShift = (28f * density).roundToInt()
+                val exitShift = (-14f * density).roundToInt()
+                (slideInHorizontally(spring(dampingRatio = 1.0f, stiffness = 500f)) { enterShift } +
+                    fadeIn(tween(150, easing = FastOutSlowInEasing)))
+                    .togetherWith(
+                        slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { exitShift } +
+                            fadeOut(tween(170, easing = exitEase)),
+                    )
+                    .apply { targetContentZIndex = 1f }
+                    .using(null)
+            } else {
+                val enterShift = (-14f * density).roundToInt()
+                val exitShift = (28f * density).roundToInt()
+                (slideInHorizontally(spring(dampingRatio = 1.0f, stiffness = 500f)) { enterShift } +
+                    fadeIn(tween(140, easing = FastOutSlowInEasing), initialAlpha = 0.45f))
+                    .togetherWith(
+                        slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { exitShift } +
+                            fadeOut(tween(170, easing = exitEase)),
+                    )
+                    .apply { targetContentZIndex = 0f }
+                    .using(null)
+            }
+        },
+        label = "welcome-step",
+    ) { activeStep ->
+        val stepActive = active && activeStep == step
+        when (activeStep) {
+            "bind" -> NativeCampusBind(
+                store = store,
+                s = s,
+                active = stepActive,
+                onDone = { done() },
+                onCancel = {
+                    if (start == "bind" && cancel != null) cancel?.invoke()
+                    else step = "hello"
+                },
+            )
+            else -> {
+                BackHandler(enabled = stepActive && cancel != null) { cancel?.invoke() }
+                NativeAccountSurface {
+                    NativeLogo()
+                    NTitle("下一节课在哪，\n作业几点截止。", 32, 40.32f)
+                    NText("纯本地运行，免注册助手账号。教务课表、MySTU 作业、成绩与个人事项均经 Android Keystore 加密保存在这台手机上。", muted = true)
+                    NCard {
+                        NRow("本机直连学校", "学号、密码与会话仅从手机直连学校系统，不经过开发者服务器", leadingIcon = "shield")
+                        NDivider()
+                        NRow("实时课程与教室", "现在该去哪间教室、还有几分钟，离线也能随时看", leadingIcon = "clock")
+                        NDivider()
+                        NRow("事项与考试倒数", "个人安排与作业截止统一管理，数据仅留在本机", leadingIcon = "items")
+                    }
                     NButton(
-                        label = "本地直连医学院教务",
-                        onClick = { onNavigate("medical") },
+                        label = "本地直连本部校园账号",
+                        onClick = { step = "bind" },
+                        primary = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        haptic = NativeButtonHaptic.Navigation,
+                    )
+                    if (onNavigate != null) {
+                        NButton(
+                            label = "本地直连医学院教务",
+                            onClick = { onNavigate("medical") },
+                            modifier = Modifier.fillMaxWidth(),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                        NButton(
+                            label = "手动导入课表（离线）",
+                            onClick = { onNavigate("import") },
+                            modifier = Modifier.fillMaxWidth(),
+                            haptic = NativeButtonHaptic.Navigation,
+                        )
+                    }
+                    NButton(
+                        label = "先看看示例",
+                        onClick = { store.enterPreview(); done() },
                         modifier = Modifier.fillMaxWidth(),
                         haptic = NativeButtonHaptic.Navigation,
                     )
                     NButton(
-                        label = "手动导入课表（离线）",
-                        onClick = { onNavigate("import") },
+                        label = "暂不连接，直接进入主页",
+                        onClick = { (cancel ?: done)() },
                         modifier = Modifier.fillMaxWidth(),
-                        haptic = NativeButtonHaptic.Navigation,
+                        haptic = NativeButtonHaptic.Utility,
                     )
+                    NText("个人开源项目，与汕头大学官方无关。服务器仅提供公开通知、公交、充电桩、公告与版本检查。", 13, muted = true)
                 }
-                NButton(
-                    label = "先看看示例",
-                    onClick = { store.enterPreview(); done() },
-                    modifier = Modifier.fillMaxWidth(),
-                    haptic = NativeButtonHaptic.Navigation,
-                )
-                NButton(
-                    label = "暂不连接，直接进入主页",
-                    onClick = { (cancel ?: done)() },
-                    modifier = Modifier.fillMaxWidth(),
-                    haptic = NativeButtonHaptic.Utility,
-                )
-                NText("个人开源项目，与汕头大学官方无关。服务器仅提供公开通知、公交、充电桩、公告与版本检查。", 13, muted = true)
             }
         }
     }
@@ -152,6 +207,7 @@ private data class ActiveLocalChallenge(
 private fun NativeCampusBind(
     store: NativeStore,
     s: NativeState,
+    active: Boolean = true,
     onDone: () -> Unit,
     onCancel: (() -> Unit)?,
 ) {
@@ -197,7 +253,7 @@ private fun NativeCampusBind(
         if (leave) (cancel ?: done)() else problem = "已取消这次连接，你可以重新发起。"
     }
 
-    BackHandler(enabled = onCancel != null || running) {
+    BackHandler(enabled = active && (onCancel != null || running)) {
         if (running) cancelOngoing(leave = false) else cancelOngoing(leave = true)
     }
 

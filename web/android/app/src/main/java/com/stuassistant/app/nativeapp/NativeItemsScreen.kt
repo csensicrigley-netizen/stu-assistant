@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
@@ -67,6 +68,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -132,13 +134,14 @@ fun NativeCalendarItemsScreen(
     s: NativeState,
     onConnect: () -> Unit,
     route: String = "items",
+    cachedRecords: MutableState<List<JSONObject>?>? = null,
 ) {
     var records by remember(s.preview) {
         mutableStateOf(
             if (s.preview) {
                 ItemsDrafts.samplePreviewRecords(s.calendarFocusDate ?: AcademicClock.moment().date)
             } else {
-                emptyList()
+                cachedRecords?.value.orEmpty()
             },
         )
     }
@@ -148,11 +151,16 @@ fun NativeCalendarItemsScreen(
     val scope = rememberCoroutineScope()
     val openAiComposer = LocalCalendarComposer.current
 
+    fun publishRecords(next: List<JSONObject>) {
+        records = next
+        if (!s.preview) cachedRecords?.value = next
+    }
+
     LaunchedEffect(s.calendarRevision, s.preview, pendingWrites == 0) {
         if (!s.preview && pendingWrites == 0) {
             try {
                 val loaded = store.calendarItems()
-                if (pendingWrites == 0) records = loaded
+                if (pendingWrites == 0) publishRecords(loaded)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
@@ -190,9 +198,11 @@ fun NativeCalendarItemsScreen(
             error = error,
             onOpenAiComposer = { draft -> if (s.preview) onConnect() else openAiComposer(draft) },
             onSetRecordDone = { id, done ->
-                records = records.map { r ->
-                    if (r.optString("id") == id) JSONObject(r.toString()).put("done", done) else r
-                }
+                publishRecords(
+                    records.map { r ->
+                        if (r.optString("id") == id) JSONObject(r.toString()).put("done", done) else r
+                    },
+                )
                 persistCalendar { account -> store.setCalendarDone(id, done, account) }
             },
             onTogglePlan = { plan ->
@@ -213,7 +223,7 @@ fun NativeCalendarItemsScreen(
             onSetCourseDone = store::setTaskDone,
             busyPlanIds = busyPlans,
             onDeleteRecord = { id ->
-                records = records.filterNot { it.optString("id") == id }
+                publishRecords(records.filterNot { it.optString("id") == id })
                 persistCalendar { account -> store.removeCalendar(id, account) }
             },
             onDeletePlan = { plan ->
@@ -232,9 +242,11 @@ fun NativeCalendarItemsScreen(
                 }
             },
             onUpdateRecordDraft = { id, draft ->
-                records = records.map { r ->
-                    if (r.optString("id") == id) JSONObject(r.toString()).put("draft", JSONObject(draft.toString())) else r
-                }
+                publishRecords(
+                    records.map { r ->
+                        if (r.optString("id") == id) JSONObject(r.toString()).put("draft", JSONObject(draft.toString())) else r
+                    },
+                )
                 persistCalendar { account -> store.updateCalendarDraft(id, draft, account) }
             },
             onUpsertRecord = { record, index ->
@@ -244,7 +256,7 @@ fun NativeCalendarItemsScreen(
                 if (idx >= 0) list[idx] = record
                 else if (index != null) list.add(index.coerceIn(0, list.size), record)
                 else list.add(record)
-                records = list
+                publishRecords(list)
                 persistCalendar { account -> store.upsertCalendarRecord(record, index, account) }
             },
         )
@@ -327,7 +339,7 @@ internal fun NativeItemsPage(
     }
     val latestModels by rememberUpdatedState(models)
     val latestDoneIds by rememberUpdatedState(s.done)
-    val doc = remember(s.timetable) { AcademicTimetable.normalize(s.timetable) }
+    val doc = rememberNormalizedTimetable(s.timetable)
     val tasks = remember(s.tasks) { s.tasks.map(AcademicRecords::task).distinctBy(::itemsTaskKey) }
     val exams = remember(s.exams) { s.exams.map(AcademicRecords::exam).distinctBy(AcademicExam::id) }
     val grades = remember(s.grades) { s.grades.map(AcademicRecords::grade) }
@@ -812,10 +824,10 @@ internal fun NativeItemsPage(
     // Academic push layer animation (0f = main Items, 1f = Academic layer pushed on top)
     val acadProgress = remember { Animatable(if (acadOpen) 1f else 0f) }
     var acadDragProgress by remember { mutableStateOf<Float?>(null) }
-    val academicProgress = acadDragProgress ?: acadProgress.value
+    val academicProgress = (acadDragProgress ?: acadProgress.value).coerceIn(0f, 1f)
     LaunchedEffect(acadOpen, reduced) {
         if (reduced) acadProgress.snapTo(if (acadOpen) 1f else 0f)
-        else acadProgress.animateTo(if (acadOpen) 1f else 0f, spring(dampingRatio = 0.86f, stiffness = 460f))
+        else acadProgress.animateTo(if (acadOpen) 1f else 0f, spring(dampingRatio = 1.0f, stiffness = 460f, visibilityThreshold = 0.001f))
     }
 
     // Clean Backdrop graph: baseBackdrop -> itemsContentBackdrop -> itemsChromeBackdrop (overlays ONLY)
@@ -1360,6 +1372,7 @@ internal fun NativeItemsPage(
         // SECONDARY PUSH LAYER (`学业`: Exams + Grades + Interactive Left-Edge Swipe-Back)
         if (acadOpen || academicProgress > 0.005f) {
             ItemsAcademicPushOverlay(
+                open = acadOpen,
                 progress = academicProgress,
                 screenWidthPx = screenWidthPx,
                 backdrop = itemsChromeBackdrop,
@@ -1377,7 +1390,7 @@ internal fun NativeItemsPage(
                         acadDragProgress = null
                         if (shouldClose) acadOpen = false
                         else if (reduced) acadProgress.snapTo(1f)
-                        else acadProgress.animateTo(1f, spring(dampingRatio = 0.86f, stiffness = 460f))
+                        else acadProgress.animateTo(1f, spring(dampingRatio = 1.0f, stiffness = 460f, visibilityThreshold = 0.001f))
                     }
                 },
                 onJumpToExamDate = { date ->
@@ -1407,13 +1420,13 @@ private fun itemsPaneTransition(from: Int, to: Int, reduced: Boolean, pxPerDp: F
     if (reduced) return EnterTransition.None togetherWith ExitTransition.None
     fun ord(p: Int) = if (p == 3) 0 else p
     val dir = ord(to).compareTo(ord(from))
-    val exitEase = CubicBezierEasing(0.32f, 0f, 0.67f, 1f)
+    val exitEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
     return if (dir == 0) {
-        (fadeIn(tween(200)) + scaleIn(spring(0.86f, 460f), initialScale = 1.02f)) togetherWith
-            (fadeOut(tween(120, easing = exitEase)) + scaleOut(tween(120, easing = exitEase), targetScale = 0.975f))
+        (fadeIn(tween(150, easing = FastOutSlowInEasing)) + scaleIn(spring(1.0f, 480f), initialScale = 1.015f)) togetherWith
+            (fadeOut(tween(160, easing = exitEase)) + scaleOut(tween(160, easing = exitEase), targetScale = 0.985f))
     } else {
-        (fadeIn(tween(180)) + slideInHorizontally(spring(0.86f, 460f)) { (dir * 22f * pxPerDp).roundToInt() }) togetherWith
-            (fadeOut(tween(120, easing = exitEase)) + slideOutHorizontally(tween(120, easing = exitEase)) { (-dir * 16f * pxPerDp).roundToInt() })
+        (fadeIn(tween(150, easing = FastOutSlowInEasing)) + slideInHorizontally(spring(1.0f, 480f)) { (dir * 20f * pxPerDp).roundToInt() }) togetherWith
+            (fadeOut(tween(160, easing = exitEase)) + slideOutHorizontally(tween(160, easing = FastOutSlowInEasing)) { (-dir * 14f * pxPerDp).roundToInt() })
     }
 }
 
@@ -2018,6 +2031,7 @@ private fun ItemsHomeworkListView(
 
 @Composable
 private fun ItemsAcademicPushOverlay(
+    open: Boolean,
     progress: Float,
     screenWidthPx: Float,
     backdrop: Backdrop,
@@ -2039,7 +2053,8 @@ private fun ItemsAcademicPushOverlay(
     var dedupRetake by rememberSaveable { mutableStateOf(true) }
     var semester by rememberSaveable { mutableStateOf("all") }
 
-    BackHandler(enabled = progress > 0.3f) { onClose() }
+    val pageActive = LocalNativePageActive.current
+    BackHandler(enabled = pageActive && open) { onClose() }
 
     val edgePx = with(density) { 44.dp.toPx() }
     val orbPrimary = c.brand.copy(alpha = if (dark) 0.22f else 0.15f)
@@ -2048,7 +2063,7 @@ private fun ItemsAcademicPushOverlay(
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { translationX = (1f - progress) * screenWidthPx }
+            .graphicsLayer { translationX = (1f - progress.coerceIn(0f, 1f)) * screenWidthPx }
             .shadow(16.dp, ambientColor = Color.Black.copy(0.24f))
             .background(c.bg)
             .drawWithCache {

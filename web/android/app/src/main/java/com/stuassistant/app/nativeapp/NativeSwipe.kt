@@ -123,6 +123,7 @@ internal fun Modifier.ergonomicHorizontalSwipe(
                     }
                 }
 
+                var committedSwipe = false
                 if (lockedHorizontal && !rejected) {
                     val vx = velocityTracker.calculateVelocity().x
                     val triggerPrev = latestCanPrev.value &&
@@ -131,9 +132,11 @@ internal fun Modifier.ergonomicHorizontalSwipe(
                         (totalDx < -distanceThresholdPx || (totalDx < -slop * 1.5f && vx < -velocityThresholdPx))
 
                     if (triggerPrev) {
+                        committedSwipe = true
                         tick()
                         latestPrev.value()
                     } else if (triggerNext) {
+                        committedSwipe = true
                         tick()
                         latestNext.value()
                     }
@@ -141,7 +144,9 @@ internal fun Modifier.ergonomicHorizontalSwipe(
 
                 if (dragOffsetPx != 0f) {
                     settleJob[0]?.cancel()
-                    if (latestReduced.value) {
+                    if (latestReduced.value || committedSwipe) {
+                        // Hand off directly to the incoming directional transition so the
+                        // gesture settle spring never collides with the page enter spring.
                         dragOffsetPx = 0f
                     } else {
                         val startOffset = dragOffsetPx
@@ -149,7 +154,7 @@ internal fun Modifier.ergonomicHorizontalSwipe(
                             animate(
                                 initialValue = startOffset,
                                 targetValue = 0f,
-                                animationSpec = spring(dampingRatio = 0.82f, stiffness = 560f),
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 560f),
                             ) { value, _ -> dragOffsetPx = value }
                         }
                     }
@@ -211,7 +216,7 @@ internal fun <T> NativeDirectionalContent(
         } else if (progress.value < 1f) {
             progress.animateTo(
                 targetValue = 1f,
-                animationSpec = spring(dampingRatio = 0.85f, stiffness = 520f, visibilityThreshold = 0.002f),
+                animationSpec = spring(dampingRatio = 1.0f, stiffness = 520f, visibilityThreshold = 0.002f),
             )
         }
     }
@@ -222,9 +227,9 @@ internal fun <T> NativeDirectionalContent(
             val rawProgress = progress.value
             val p = if (reduced) 1f else rawProgress
             val clamped = p.coerceIn(0f, 1f)
-            translationX = activeDirection * slideDistancePx * (1f - p)
-            alpha = 0.38f + 0.62f * clamped
-            val scale = 0.992f + 0.008f * clamped
+            translationX = activeDirection * slideDistancePx * (1f - clamped)
+            alpha = 0.78f + 0.22f * clamped
+            val scale = 0.994f + 0.006f * clamped
             scaleX = scale
             scaleY = scale
         },
