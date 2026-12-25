@@ -24,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -98,15 +99,17 @@ fun LiquidBottomTabs(
             }
         }
 
+        val latestSelectedTabIndex by rememberUpdatedState(selectedTabIndex)
+        val latestOnTabSelected by rememberUpdatedState(onTabSelected)
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
-        var currentIndex by remember(selectedTabIndex) {
+        var currentIndex by remember {
             mutableIntStateOf(selectedTabIndex())
         }
         val dampedDragAnimation = remember(animationScope, reducedMotion, tabWidth, isLtr, tabsCount) {
             DampedDragAnimation(
                 animationScope = animationScope,
-                initialValue = selectedTabIndex().toFloat(),
+                initialValue = latestSelectedTabIndex().toFloat(),
                 valueRange = 0f..(tabsCount - 1).toFloat(),
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
@@ -116,7 +119,7 @@ fun LiquidBottomTabs(
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                     currentIndex = targetIndex
-                    onTabSelected(targetIndex)
+                    latestOnTabSelected(targetIndex)
                     animateToValue(targetIndex.toFloat())
                     animationScope.launch {
                         offsetAnimation.animateTo(
@@ -126,7 +129,7 @@ fun LiquidBottomTabs(
                     }
                 },
                 onDragCancelled = {
-                    animateToValue(currentIndex.toFloat())
+                    updateValue(currentIndex.toFloat())
                     animationScope.launch { offsetAnimation.snapTo(0f) }
                 },
                 onDrag = { _, dragAmount ->
@@ -137,11 +140,12 @@ fun LiquidBottomTabs(
                     animationScope.launch {
                         offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
                     }
-                }
+                },
+                lockHorizontalAxis = true,
             )
         }
-        LaunchedEffect(selectedTabIndex) {
-            snapshotFlow { selectedTabIndex() }
+        LaunchedEffect(Unit) {
+            snapshotFlow { latestSelectedTabIndex() }
                 .collectLatest { index ->
                     currentIndex = index
                 }
@@ -246,8 +250,8 @@ fun LiquidBottomTabs(
                         if (isLtr) dampedDragAnimation.value * tabWidth + panelOffset
                         else size.width - (dampedDragAnimation.value + 1f) * tabWidth + panelOffset
                 }
-                .then(interactiveHighlight.gestureModifier)
                 .then(dampedDragAnimation.modifier)
+                .then(interactiveHighlight.gestureModifier)
                 .drawBackdrop(
                     backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
                     shape = { Capsule() },

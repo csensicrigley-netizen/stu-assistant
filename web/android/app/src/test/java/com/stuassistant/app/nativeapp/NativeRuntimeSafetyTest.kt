@@ -126,6 +126,23 @@ class NativeRuntimeSafetyTest {
     }
 
     @Test
+    fun meSubpanelRoutes_shareMeTabWithoutFullPageTransition() {
+        for (route in listOf("me", "me:sources", "me:appearance", "me:about")) {
+            val page = NativePageRoute(route, "home")
+            assertEquals("Route $route must stay inside me tab", "me", page.tab)
+            assertEquals("Route $route must share me tab index", 4, page.index)
+        }
+    }
+
+    @Test
+    fun launcherThemeSync_mapsEachThemeModeToExpectedAlias() {
+        assertEquals(LauncherThemeSync.ALIAS_SYSTEM, LauncherThemeSync.targetAliasForTheme("system"))
+        assertEquals(LauncherThemeSync.ALIAS_LIGHT, LauncherThemeSync.targetAliasForTheme("light"))
+        assertEquals(LauncherThemeSync.ALIAS_DARK, LauncherThemeSync.targetAliasForTheme("dark"))
+        assertEquals(LauncherThemeSync.ALIAS_SYSTEM, LauncherThemeSync.targetAliasForTheme("unknown"))
+    }
+
+    @Test
     fun campusChargingDevices_excludeUtilitiesCenterAndAreAllVerified() {
         assertEquals(14, campusDevices.size)
         assertTrue(campusDevices.none { it.location == "水电中心" || it.code == "4GR00008477" })

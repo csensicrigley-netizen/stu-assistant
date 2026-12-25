@@ -11,9 +11,11 @@ import com.stuassistant.app.R
  * Synchronizes both:
  * 1. Android 12+ (API 31+) system-persisted StartingWindow splash theme (`SplashScreen.setSplashScreenTheme`),
  *    applied immediately whenever `themeMode` ("system" | "light" | "dark") is observed;
- * 2. Desktop launcher icon via `<activity-alias>` + `PackageManager.setComponentEnabledSetting`,
- *    committed safely in `Activity.onStop()` (`!isChangingConfigurations`) so toggling appearance inside
- *    Settings never triggers AOSP's foreground task finish on the currently active alias.
+ * 2. Desktop launcher icon via `<activity-alias>` targeting `.LauncherEntryActivity` +
+ *    `PackageManager.setComponentEnabledSetting`, committed in `Activity.onStop()`
+ *    (`!isChangingConfigurations`). Because `.LauncherEntryActivity` immediately forwards to
+ *    `.NativeActivity` and finishes, disabling the previous alias never matches the running task's
+ *    component identity and never triggers AOSP's `finish-imm:disabled-package`.
  */
 internal object LauncherThemeSync {
     private const val NAMESPACE = "com.stuassistant.app"

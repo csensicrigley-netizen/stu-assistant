@@ -17,6 +17,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -35,6 +36,7 @@ class DampedDragAnimation(
     val onDragStopped: DampedDragAnimation.() -> Unit,
     val onDragCancelled: DampedDragAnimation.() -> Unit,
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
+    val lockHorizontalAxis: Boolean = true,
 ) {
 
     private val valueAnimationSpec =
@@ -63,6 +65,11 @@ class DampedDragAnimation(
 
     private val velocityTracker = VelocityTracker()
 
+    private var pressJob: Job? = null
+    private var releaseJob: Job? = null
+    private var valueJob: Job? = null
+    private var velocityJob: Job? = null
+
     val value: Float get() = valueAnimation.value
     val progress: Float get() = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
     val targetValue: Float get() = valueAnimation.targetValue
@@ -84,15 +91,19 @@ class DampedDragAnimation(
             onDragCancel = {
                 onDragCancelled()
                 release()
-            }
-        ) { change, dragAmount ->
+            },
+            lockHorizontalAxis = lockHorizontalAxis,
+        ) { _, dragAmount ->
             onDrag(size, dragAmount)
         }
     }
 
     fun press() {
+        releaseJob?.cancel()
+        releaseJob = null
         velocityTracker.resetTracking()
-        animationScope.launch {
+        pressJob?.cancel()
+        pressJob = animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
             launch { scaleXAnimation.animateTo(pressedScale, scaleXAnimationSpec) }
             launch { scaleYAnimation.animateTo(pressedScale, scaleYAnimationSpec) }
@@ -100,7 +111,8 @@ class DampedDragAnimation(
     }
 
     fun release() {
-        animationScope.launch {
+        releaseJob?.cancel()
+        releaseJob = animationScope.launch {
             awaitFrame()
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
@@ -108,16 +120,29 @@ class DampedDragAnimation(
                     .filter { abs(it - valueAnimation.targetValue) < threshold }
                     .first()
             }
+            pressJob?.cancel()
+            pressJob = null
             launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
             launch { scaleXAnimation.animateTo(initialScale, scaleXAnimationSpec) }
             launch { scaleYAnimation.animateTo(initialScale, scaleYAnimationSpec) }
+            if (velocityAnimation.value != 0f || velocityAnimation.targetValue != 0f) {
+                velocityJob?.cancel()
+                velocityJob = launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+            }
         }
     }
 
     fun updateValue(value: Float) {
         val targetValue = value.coerceIn(valueRange)
-        animationScope.launch {
-            launch { valueAnimation.animateTo(targetValue, valueAnimationSpec) { updateVelocity() } }
+        valueJob?.cancel()
+        valueJob = animationScope.launch {
+            valueAnimation.animateTo(targetValue, valueAnimationSpec) { updateVelocity() }
+            if (velocityAnimation.value != 0f || velocityAnimation.targetValue != 0f) {
+                velocityJob?.cancel()
+                velocityJob = animationScope.launch {
+                    velocityAnimation.animateTo(0f, velocityAnimationSpec)
+                }
+            }
         }
     }
 
@@ -126,9 +151,15 @@ class DampedDragAnimation(
             mutatorMutex.mutate {
                 press()
                 val targetValue = value.coerceIn(valueRange)
-                launch { valueAnimation.animateTo(targetValue, valueAnimationSpec) }
-                if (velocity != 0f) {
-                    launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+                valueJob?.cancel()
+                valueJob = animationScope.launch {
+                    valueAnimation.animateTo(targetValue, valueAnimationSpec)
+                }
+                if (velocity != 0f || velocityAnimation.targetValue != 0f) {
+                    velocityJob?.cancel()
+                    velocityJob = animationScope.launch {
+                        velocityAnimation.animateTo(0f, velocityAnimationSpec)
+                    }
                 }
                 release()
             }
@@ -141,7 +172,8 @@ class DampedDragAnimation(
             Offset(value, 0f)
         )
         val targetVelocity = velocityTracker.calculateVelocity().x / (valueRange.endInclusive - valueRange.start)
-        animationScope.launch { velocityAnimation.animateTo(targetVelocity, velocityAnimationSpec) }
+        velocityJob?.cancel()
+        velocityJob = animationScope.launch { velocityAnimation.animateTo(targetVelocity, velocityAnimationSpec) }
     }
 }
 

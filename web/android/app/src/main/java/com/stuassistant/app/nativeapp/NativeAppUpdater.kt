@@ -192,11 +192,6 @@ internal fun parseAppUpdateRelease(
     if (versionName.isBlank() || versionCode <= 0L) return null
     val rawApk = json.optString("apk").trim().ifBlank { "/download/stu-assistant.apk" }
     val validatedUrl = resolveAndValidateApkUrl(server, rawApk, allowLoopbackHttp)
-    val fallbackUrl = if (rawApk.startsWith("https://", ignoreCase = true) || rawApk.startsWith("http://", ignoreCase = true)) {
-        rawApk
-    } else {
-        server.trimEnd('/') + "/" + rawApk.trimStart('/')
-    }
     val notes = buildList {
         val arr = json.optJSONArray("notes")
         if (arr != null) {
@@ -213,7 +208,7 @@ internal fun parseAppUpdateRelease(
         versionName = versionName,
         versionCode = versionCode,
         apkPathOrUrl = rawApk,
-        downloadUrl = validatedUrl?.toString() ?: fallbackUrl,
+        downloadUrl = validatedUrl?.toString().orEmpty(),
         notes = notes,
         mandatory = json.optBoolean("mandatory", false),
         sha256 = sha256,
@@ -544,7 +539,11 @@ internal class AndroidAppUpdatePlatform(
     }
 }
 
-private class TerminalDownloadException(message: String, cause: Throwable? = null) : IOException(message, cause)
+private class TerminalDownloadException(
+    message: String,
+    val allowBrowserFallback: Boolean = true,
+    cause: Throwable? = null,
+) : IOException(message, cause)
 
 private data class PartMeta(
     val versionCode: Long,
@@ -638,6 +637,7 @@ class NativeAppUpdater internal constructor(
     private val stateLock = Any()
     private val activeCall = AtomicReference<Call?>(null)
     private var downloadJob: Job? = null
+    private var downloadGeneration: Long = 0L
     private var checkJob: Job? = null
     private var awaitingInstallPermission = false
     private var closed = false
@@ -681,6 +681,7 @@ class NativeAppUpdater internal constructor(
                     phase = if (keepCurrentLayout) cur.phase else AppUpdatePhase.CHECKING,
                     checking = true,
                     errorMessage = if (keepCurrentLayout) cur.errorMessage else null,
+                    showBrowserFallback = if (keepCurrentLayout) cur.showBrowserFallback else false,
                 )
             }
             checkJob = scope.launch {
@@ -705,6 +706,7 @@ class NativeAppUpdater internal constructor(
                                 manualCheckCompleted = true,
                                 checking = false,
                                 bytesPerSecond = 0L,
+                                showBrowserFallback = false,
                             )
                         }
                     }
@@ -727,15 +729,34 @@ class NativeAppUpdater internal constructor(
                                 manualCheckCompleted = true,
                                 checking = false,
                                 bytesPerSecond = 0L,
+                                showBrowserFallback = false,
                             )
                         }
                     }
                     return@launch
                 }
-                val release = if (result.optBoolean("outdated")) {
+                val hasOutdatedField = result.has("outdated") && !result.isNull("outdated")
+                val isOutdated = hasOutdatedField && result.optBoolean("outdated", false)
+                val release = if (isOutdated) {
                     parseAppUpdateRelease(server, result.optJSONObject("update"), allowLoopbackHttpForTests)
                 } else {
                     null
+                }
+                if (!hasOutdatedField || (isOutdated && release == null)) {
+                    if (manual) {
+                        awaitManualSettle()
+                        updateState {
+                            it.copy(
+                                phase = AppUpdatePhase.ERROR,
+                                errorMessage = "检查更新失败，服务器返回格式异常",
+                                manualCheckCompleted = true,
+                                checking = false,
+                                bytesPerSecond = 0L,
+                                showBrowserFallback = false,
+                            )
+                        }
+                    }
+                    return@launch
                 }
                 if (release == null || release.versionCode <= verCode) {
                     cleanupStaleCaches()
@@ -809,148 +830,157 @@ class NativeAppUpdater internal constructor(
             if (validatedUrl == null) {
                 _state.value = _state.value.copy(
                     phase = AppUpdatePhase.ERROR,
-                    release = release,
+                    release = release.copy(downloadUrl = ""),
                     bytesPerSecond = 0L,
                     checking = false,
                     errorMessage = "下载地址不受信任，已拦截",
-                    showBrowserFallback = true,
+                    showBrowserFallback = false,
                 )
                 return
             }
             val (_, currentCode) = platform.currentVersion()
             val finalFile = cachedApkFile(release.versionCode)
+            val myGen = ++downloadGeneration
             downloadJob = scope.launch {
-                startupCleanupJob.join()
-
                 val dir = platform.updatesDir()
                 val partFile = File(dir, "stu-assistant-v${release.versionCode}.apk.part")
                 val partMetaFile = File(dir, "stu-assistant-v${release.versionCode}.apk.part.meta")
+                var deletePartsOnCancel = false
 
-                // Reuse already-downloaded APK for this exact version if it passes full verification.
-                if (finalFile.isFile) {
-                    updateState {
-                        it.copy(
-                            phase = AppUpdatePhase.VERIFYING,
+                try {
+                    startupCleanupJob.join()
+                    ensureDownloadActive(myGen)
+
+                    // Reuse already-downloaded APK for this exact version if it passes full verification.
+                    if (finalFile.isFile) {
+                        updateStateForGeneration(myGen) {
+                            it.copy(
+                                phase = AppUpdatePhase.VERIFYING,
+                                release = release,
+                                downloadedBytes = finalFile.length(),
+                                totalBytes = finalFile.length(),
+                                bytesPerSecond = 0L,
+                                checking = false,
+                                errorMessage = null,
+                                showBrowserFallback = false,
+                            )
+                        }
+                        val reused = verifyCompleteApk(
+                            file = finalFile,
                             release = release,
-                            downloadedBytes = finalFile.length(),
-                            totalBytes = finalFile.length(),
-                            bytesPerSecond = 0L,
-                            checking = false,
-                            errorMessage = null,
-                            showBrowserFallback = false,
+                            currentCode = currentCode,
+                            computedSha256 = null,
+                            expectedContentLength = -1L,
                         )
-                    }
-                    val reused = verifyCompleteApk(
-                        file = finalFile,
-                        release = release,
-                        currentCode = currentCode,
-                        computedSha256 = null,
-                        expectedContentLength = -1L,
-                    )
-                    if (reused is ApkVerificationResult.Valid) {
-                        deletePartFiles(partFile, partMetaFile)
-                        transitionAfterVerified(release, finalFile)
-                        return@launch
-                    } else {
-                        runCatching { finalFile.delete() }
-                    }
-                }
-
-                if (!dir.exists() && !dir.mkdirs()) {
-                    failDownload(release, "无法创建缓存目录")
-                    return@launch
-                }
-
-                cleanupOtherPartFiles(keepVersionCode = release.versionCode)
-
-                var resumeOffset = 0L
-                var resumeMeta: PartMeta? = null
-                val existingMeta = readPartMeta(partMetaFile)
-                val existingLen = if (partFile.isFile) partFile.length() else 0L
-                val metaMatches = existingMeta != null &&
-                    existingMeta.versionCode == release.versionCode &&
-                    existingMeta.url == validatedUrl.toString() &&
-                    (release.expectedSizeBytes == null || existingMeta.totalBytes <= 0L || existingMeta.totalBytes == release.expectedSizeBytes) &&
-                    (release.sha256 == null || existingMeta.expectedSha256 == null || existingMeta.expectedSha256 == release.sha256)
-
-                if (metaMatches && existingMeta.totalBytes > 0L && existingLen == existingMeta.totalBytes) {
-                    updateState {
-                        it.copy(
-                            phase = AppUpdatePhase.VERIFYING,
-                            release = release,
-                            downloadedBytes = existingLen,
-                            totalBytes = existingMeta.totalBytes,
-                            bytesPerSecond = 0L,
-                            checking = false,
-                            errorMessage = null,
-                            showBrowserFallback = false,
-                        )
-                    }
-                    val basicCheck = verifyDownloadedApkFile(
-                        file = partFile,
-                        release = release,
-                        computedSha256 = null,
-                        expectedContentLength = existingMeta.totalBytes,
-                        minApkBytes = minApkBytesForTests,
-                        maxApkBytes = maxApkBytesForTests,
-                    )
-                    if (basicCheck is ApkVerificationResult.Valid) {
-                        if (finalFile.exists()) runCatching { finalFile.delete() }
-                        if (partFile.renameTo(finalFile)) {
-                            runCatching { partMetaFile.delete() }
-                            val archiveCheck = platform.verifyArchive(finalFile, release, currentCode)
-                            if (archiveCheck is ApkVerificationResult.Valid) {
-                                cleanupOtherCachedApks(keepVersionCode = release.versionCode)
-                                transitionAfterVerified(release, finalFile)
-                                return@launch
-                            }
+                        ensureDownloadActive(myGen)
+                        if (reused is ApkVerificationResult.Valid) {
+                            deletePartFiles(partFile, partMetaFile)
+                            transitionAfterVerified(myGen, release, finalFile)
+                            return@launch
+                        } else {
                             runCatching { finalFile.delete() }
                         }
                     }
-                    deletePartFiles(partFile, partMetaFile)
-                } else if (
-                    metaMatches &&
-                    existingLen in 1L until maxApkBytesForTests &&
-                    (existingMeta.totalBytes <= 0L || existingLen < existingMeta.totalBytes) &&
-                    existingMeta.strongValidator() != null
-                ) {
-                    resumeOffset = existingLen
-                    resumeMeta = existingMeta
-                } else {
-                    deletePartFiles(partFile, partMetaFile)
-                }
 
-                // Pre-flight disk space check before opening HTTP connection.
-                val knownExpectedTotal = release.expectedSizeBytes
-                    ?: resumeMeta?.totalBytes?.takeIf { it > 0L }
-                val requiredPreFlight = if (knownExpectedTotal != null) {
-                    (knownExpectedTotal - resumeOffset).coerceAtLeast(0L) + UPDATE_MIN_FREE_MARGIN_BYTES
-                } else {
-                    UPDATE_UNKNOWN_SIZE_MIN_FREE_BYTES
-                }
-                if (platform.usableSpaceBytes(dir) < requiredPreFlight) {
-                    deletePartFiles(partFile, partMetaFile)
-                    failDownload(release, "存储空间不足，请清理后重试")
-                    return@launch
-                }
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        failDownload(release, "无法创建缓存目录", gen = myGen)
+                        return@launch
+                    }
 
-                updateState {
-                    it.copy(
-                        phase = AppUpdatePhase.DOWNLOADING,
-                        release = release,
-                        downloadedBytes = resumeOffset,
-                        totalBytes = knownExpectedTotal ?: -1L,
-                        bytesPerSecond = 0L,
-                        verifiedApkPath = null,
-                        checking = false,
-                        errorMessage = null,
-                        showBrowserFallback = false,
-                    )
-                }
+                    cleanupOtherPartFiles(keepVersionCode = release.versionCode)
+                    ensureDownloadActive(myGen)
 
-                try {
+                    var resumeOffset = 0L
+                    var resumeMeta: PartMeta? = null
+                    val existingMeta = readPartMeta(partMetaFile)
+                    val existingLen = if (partFile.isFile) partFile.length() else 0L
+                    val metaMatches = existingMeta != null &&
+                        existingMeta.versionCode == release.versionCode &&
+                        existingMeta.url == validatedUrl.toString() &&
+                        (release.expectedSizeBytes == null || existingMeta.totalBytes <= 0L || existingMeta.totalBytes == release.expectedSizeBytes) &&
+                        (release.sha256 == null || existingMeta.expectedSha256 == null || existingMeta.expectedSha256 == release.sha256)
+
+                    if (metaMatches && existingMeta.totalBytes > 0L && existingLen == existingMeta.totalBytes) {
+                        deletePartsOnCancel = true
+                        updateStateForGeneration(myGen) {
+                            it.copy(
+                                phase = AppUpdatePhase.VERIFYING,
+                                release = release,
+                                downloadedBytes = existingLen,
+                                totalBytes = existingMeta.totalBytes,
+                                bytesPerSecond = 0L,
+                                checking = false,
+                                errorMessage = null,
+                                showBrowserFallback = false,
+                            )
+                        }
+                        val basicCheck = verifyDownloadedApkFile(
+                            file = partFile,
+                            release = release,
+                            computedSha256 = null,
+                            expectedContentLength = existingMeta.totalBytes,
+                            minApkBytes = minApkBytesForTests,
+                            maxApkBytes = maxApkBytesForTests,
+                        )
+                        ensureDownloadActive(myGen)
+                        if (basicCheck is ApkVerificationResult.Valid) {
+                            if (finalFile.exists()) runCatching { finalFile.delete() }
+                            if (partFile.renameTo(finalFile)) {
+                                runCatching { partMetaFile.delete() }
+                                val archiveCheck = platform.verifyArchive(finalFile, release, currentCode)
+                                ensureDownloadActive(myGen)
+                                if (archiveCheck is ApkVerificationResult.Valid) {
+                                    cleanupOtherCachedApks(keepVersionCode = release.versionCode)
+                                    transitionAfterVerified(myGen, release, finalFile)
+                                    return@launch
+                                }
+                                runCatching { finalFile.delete() }
+                            }
+                        }
+                        deletePartFiles(partFile, partMetaFile)
+                    } else if (
+                        metaMatches &&
+                        existingLen in 1L until maxApkBytesForTests &&
+                        (existingMeta.totalBytes <= 0L || existingLen < existingMeta.totalBytes) &&
+                        existingMeta.strongValidator() != null
+                    ) {
+                        resumeOffset = existingLen
+                        resumeMeta = existingMeta
+                    } else {
+                        deletePartFiles(partFile, partMetaFile)
+                    }
+
+                    // Pre-flight disk space check before opening HTTP connection.
+                    val knownExpectedTotal = release.expectedSizeBytes
+                        ?: resumeMeta?.totalBytes?.takeIf { it > 0L }
+                    val requiredPreFlight = if (knownExpectedTotal != null) {
+                        (knownExpectedTotal - resumeOffset).coerceAtLeast(0L) + UPDATE_MIN_FREE_MARGIN_BYTES
+                    } else {
+                        UPDATE_UNKNOWN_SIZE_MIN_FREE_BYTES
+                    }
+                    if (platform.usableSpaceBytes(dir) < requiredPreFlight) {
+                        deletePartFiles(partFile, partMetaFile)
+                        failDownload(release, "存储空间不足，请清理后重试", gen = myGen)
+                        return@launch
+                    }
+
+                    deletePartsOnCancel = true
+                    updateStateForGeneration(myGen) {
+                        it.copy(
+                            phase = AppUpdatePhase.DOWNLOADING,
+                            release = release,
+                            downloadedBytes = resumeOffset,
+                            totalBytes = knownExpectedTotal ?: -1L,
+                            bytesPerSecond = 0L,
+                            verifiedApkPath = null,
+                            checking = false,
+                            errorMessage = null,
+                            showBrowserFallback = false,
+                        )
+                    }
+
                     val serverUrl = server.trimEnd('/').toHttpUrlOrNull()
-                        ?: throw TerminalDownloadException("更新服务器地址无效")
+                        ?: throw TerminalDownloadException("更新服务器地址无效", allowBrowserFallback = false)
                     val outcome = downloadWithSameOriginRedirects(
                         serverUrl = serverUrl,
                         initialUrl = validatedUrl,
@@ -961,8 +991,9 @@ class NativeAppUpdater internal constructor(
                         initialResumeOffset = resumeOffset,
                         initialResumeMeta = resumeMeta,
                     )
+                    ensureDownloadActive(myGen)
 
-                    updateState {
+                    updateStateForGeneration(myGen) {
                         it.copy(
                             phase = AppUpdatePhase.VERIFYING,
                             downloadedBytes = partFile.length(),
@@ -979,16 +1010,17 @@ class NativeAppUpdater internal constructor(
                         minApkBytes = minApkBytesForTests,
                         maxApkBytes = maxApkBytesForTests,
                     )
+                    ensureDownloadActive(myGen)
                     if (basicCheck is ApkVerificationResult.Invalid) {
                         deletePartFiles(partFile, partMetaFile)
-                        failDownload(release, basicCheck.userMessage)
+                        failDownload(release, basicCheck.userMessage, gen = myGen)
                         return@launch
                     }
 
                     if (finalFile.exists()) runCatching { finalFile.delete() }
                     if (!partFile.renameTo(finalFile)) {
                         deletePartFiles(partFile, partMetaFile)
-                        failDownload(release, "保存安装包失败")
+                        failDownload(release, "保存安装包失败", gen = myGen)
                         return@launch
                     }
                     runCatching { partMetaFile.delete() }
@@ -996,51 +1028,24 @@ class NativeAppUpdater internal constructor(
                     val archiveCheck = platform.verifyArchive(finalFile, release, currentCode)
                     if (archiveCheck is ApkVerificationResult.Invalid) {
                         runCatching { finalFile.delete() }
-                        failDownload(release, archiveCheck.userMessage)
+                        ensureDownloadActive(myGen)
+                        failDownload(release, archiveCheck.userMessage, gen = myGen)
                         return@launch
                     }
+                    ensureDownloadActive(myGen)
 
                     cleanupOtherCachedApks(keepVersionCode = release.versionCode)
-                    transitionAfterVerified(release, finalFile)
+                    transitionAfterVerified(myGen, release, finalFile)
                 } catch (e: CancellationException) {
-                    withContext(NonCancellable + ioDispatcher) {
-                        deletePartFiles(partFile, partMetaFile)
-                    }
-                    updateState { cur ->
-                        if (cur.phase == AppUpdatePhase.DOWNLOADING || cur.phase == AppUpdatePhase.VERIFYING) {
-                            cur.copy(
-                                phase = AppUpdatePhase.AVAILABLE,
-                                downloadedBytes = 0L,
-                                totalBytes = release.expectedSizeBytes ?: -1L,
-                                bytesPerSecond = 0L,
-                                errorMessage = null,
-                                showBrowserFallback = false,
-                            )
-                        } else {
-                            cur
-                        }
-                    }
+                    rollbackCancelledDownload(myGen, release, partFile, partMetaFile, deletePartsOnCancel)
                     throw e
                 } catch (e: Exception) {
-                    if (coroutineContext[Job]?.isCancelled == true) {
-                        withContext(NonCancellable + ioDispatcher) {
-                            deletePartFiles(partFile, partMetaFile)
-                        }
-                        updateState { cur ->
-                            if (cur.phase == AppUpdatePhase.DOWNLOADING || cur.phase == AppUpdatePhase.VERIFYING) {
-                                cur.copy(
-                                    phase = AppUpdatePhase.AVAILABLE,
-                                    downloadedBytes = 0L,
-                                    totalBytes = release.expectedSizeBytes ?: -1L,
-                                    bytesPerSecond = 0L,
-                                    errorMessage = null,
-                                    showBrowserFallback = false,
-                                )
-                            } else {
-                                cur
-                            }
-                        }
+                    val cancelledNow = coroutineContext[Job]?.isCancelled == true ||
+                        synchronized(stateLock) { closed || downloadGeneration != myGen }
+                    if (cancelledNow) {
+                        rollbackCancelledDownload(myGen, release, partFile, partMetaFile, deletePartsOnCancel)
                         coroutineContext.ensureActive()
+                        return@launch
                     }
                     val preservedBytes = if (e is TerminalDownloadException) {
                         deletePartFiles(partFile, partMetaFile)
@@ -1057,7 +1062,20 @@ class NativeAppUpdater internal constructor(
                         }
                     }
                     val msg = e.message?.takeIf { it.isNotBlank() } ?: "下载失败"
-                    failDownload(release, msg, preservePartialBytes = preservedBytes)
+                    val allowBrowser = (e as? TerminalDownloadException)?.allowBrowserFallback ?: true
+                    failDownload(
+                        release = release,
+                        message = msg,
+                        preservePartialBytes = preservedBytes,
+                        allowBrowserFallback = allowBrowser,
+                        gen = myGen,
+                    )
+                } finally {
+                    synchronized(stateLock) {
+                        if (downloadGeneration == myGen) {
+                            downloadJob = null
+                        }
+                    }
                 }
             }
         }
@@ -1066,6 +1084,7 @@ class NativeAppUpdater internal constructor(
     fun cancelDownload() {
         val jobToCancel: Job?
         synchronized(stateLock) {
+            downloadGeneration++
             jobToCancel = downloadJob
             downloadJob = null
         }
@@ -1081,6 +1100,13 @@ class NativeAppUpdater internal constructor(
         if (targetCode > 0L) {
             platform.writePendingInstall(targetCode, clockMs())
         }
+    }
+
+    fun clearAwaitingInstallPermission() {
+        synchronized(stateLock) {
+            awaitingInstallPermission = false
+        }
+        platform.clearPendingInstall()
     }
 
     /** Called when Activity resumes (e.g., returning from "Install unknown apps" settings). */
@@ -1271,8 +1297,51 @@ class NativeAppUpdater internal constructor(
         return platform.verifyArchive(file, release, currentCode)
     }
 
-    private fun transitionAfterVerified(release: AppUpdateRelease, finalFile: File) {
-        updateState {
+    private suspend fun ensureDownloadActive(gen: Long) {
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val active = synchronized(stateLock) { !closed && downloadGeneration == gen }
+        if (!active) throw CancellationException("Download cancelled")
+    }
+
+    private suspend fun rollbackCancelledDownload(
+        gen: Long,
+        release: AppUpdateRelease,
+        partFile: File,
+        partMetaFile: File,
+        deletePartsOnCancel: Boolean,
+    ) {
+        val noReplacement = synchronized(stateLock) { !closed && downloadJob == null }
+        if (deletePartsOnCancel && noReplacement) {
+            withContext(NonCancellable + ioDispatcher) {
+                deletePartFiles(partFile, partMetaFile)
+            }
+        }
+        synchronized(stateLock) {
+            if (closed || downloadJob != null) return
+            val cur = _state.value
+            if (cur.phase == AppUpdatePhase.DOWNLOADING || cur.phase == AppUpdatePhase.VERIFYING) {
+                _state.value = cur.copy(
+                    phase = AppUpdatePhase.AVAILABLE,
+                    downloadedBytes = 0L,
+                    totalBytes = release.expectedSizeBytes ?: -1L,
+                    bytesPerSecond = 0L,
+                    errorMessage = null,
+                    showBrowserFallback = false,
+                )
+            }
+        }
+    }
+
+    private inline fun updateStateForGeneration(gen: Long, transform: (AppUpdateState) -> AppUpdateState) {
+        synchronized(stateLock) {
+            if (!closed && downloadGeneration == gen) {
+                _state.value = transform(_state.value)
+            }
+        }
+    }
+
+    private fun transitionAfterVerified(gen: Long, release: AppUpdateRelease, finalFile: File) {
+        updateStateForGeneration(gen) {
             it.copy(
                 phase = AppUpdatePhase.READY_TO_INSTALL,
                 release = release,
@@ -1360,7 +1429,7 @@ class NativeAppUpdater internal constructor(
                         val nextUrl = currentUrl.resolve(loc)
                             ?: throw TerminalDownloadException("跳转地址无效")
                         currentUrl = validateSameOriginApkUrl(serverUrl, nextUrl, allowLoopbackHttpForTests)
-                            ?: throw TerminalDownloadException("跳转地址不受信任，已拦截")
+                            ?: throw TerminalDownloadException("跳转地址不受信任，已拦截", allowBrowserFallback = false)
                         return@use
                     }
 
@@ -1625,8 +1694,11 @@ class NativeAppUpdater internal constructor(
         release: AppUpdateRelease,
         message: String,
         preservePartialBytes: Long = 0L,
+        allowBrowserFallback: Boolean = true,
+        gen: Long? = null,
     ) {
         updateState {
+            if (gen != null && downloadGeneration != gen) return@updateState it
             it.copy(
                 phase = AppUpdatePhase.ERROR,
                 release = release,
@@ -1634,7 +1706,7 @@ class NativeAppUpdater internal constructor(
                 bytesPerSecond = 0L,
                 verifiedApkPath = null,
                 errorMessage = message,
-                showBrowserFallback = true,
+                showBrowserFallback = allowBrowserFallback && release.downloadUrl.isNotBlank(),
             )
         }
     }

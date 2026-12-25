@@ -57,12 +57,17 @@ class NativeActivity:ComponentActivity() {
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         store=NativeStore(applicationContext,autoStartInitRefresh=false);feedback=NativeFeedback(this)
         LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
+        val previewRequested = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            intent.getBooleanExtra("preview", false)
         if(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE !=0) {
             AcademicClock.setPreviewTime(intent.getStringExtra("now"))
-            if(intent.getBooleanExtra("preview",false))store.enterPreview()
         }
         setContent {NativeApplication(store,feedback,ready,playLaunchReveal,{playLaunchReveal=false},{mode->LauncherThemeSync.syncSplashThemeImmediate(this,mode)},resumeEpoch)}
-        migrateLegacyStorage(this,store) {ready=true;refresh("read")}
+        migrateLegacyStorage(this,store) {
+            if(previewRequested) store.enterPreview()
+            ready=true
+            refresh("read")
+        }
     }
     private fun refresh(how:String) {
         if(store.state.value.preview)return
@@ -120,7 +125,7 @@ class NativeActivity:ComponentActivity() {
     val launchState=remember {SundialLaunchState(playLaunchReveal)}
     val context=androidx.compose.ui.platform.LocalContext.current
     val activity=context as ComponentActivity
-    SideEffect {
+    LaunchedEffect(dark) {
         WindowCompat.getInsetsController(activity.window,activity.window.decorView).apply {
             isAppearanceLightStatusBars=!dark
             isAppearanceLightNavigationBars=!dark
@@ -141,6 +146,7 @@ class NativeActivity:ComponentActivity() {
         label="nativeGlassTheme",
     )
     var route by rememberSaveable {mutableStateOf("today")}
+    var meRootResetTick by rememberSaveable {mutableIntStateOf(0)}
     var calendarOpen by rememberSaveable {mutableStateOf(false)}
     var calendarDraft by key(s.preview) {
         rememberSaveable { mutableStateOf<CalendarComposerDraft?>(null) }
@@ -150,8 +156,13 @@ class NativeActivity:ComponentActivity() {
     var gateStart by rememberSaveable {mutableStateOf("hello")}
     var gateCancelable by rememberSaveable {mutableStateOf(false)}
     val needsWelcome=!s.onboarded&&!s.preview
+    var prevNeedsWelcome by rememberSaveable {mutableStateOf(needsWelcome)}
     LaunchedEffect(ready,needsWelcome) {
-        if(ready&&needsWelcome&&!connect){gateStart="hello";gateCancelable=false;connect=true}
+        if(ready&&needsWelcome) {
+            if(!prevNeedsWelcome) route="today"
+            if(!connect){gateStart="hello";gateCancelable=false;connect=true}
+        }
+        if(ready) prevNeedsWelcome=needsWelcome
     }
     val onConnect:()->Unit={gateStart="bind";gateCancelable=true;connect=true}
     val navigate:(String)->Unit={if(it.startsWith("campus:"))campusView=it.substringAfter(':');route=it}
@@ -236,6 +247,7 @@ class NativeActivity:ComponentActivity() {
                                 onSignOut = { gateStart = "hello"; gateCancelable = false; connect = false; route = "today" },
                                 onNavigate = navigate,
                                 initialPanel = snapshot.route.substringAfter(':', "main").ifBlank { "main" },
+                                rootResetTick = meRootResetTick,
                             )
                             snapshot.route=="medical"->NativeMedicalScreen(store,s,navigate)
                             snapshot.route=="import"->NativeImportScreen(store,s,navigate)
@@ -276,16 +288,26 @@ class NativeActivity:ComponentActivity() {
                             // Also reject a selection queued before the sheet opened.
                             if(sheets.entries.isEmpty()&&!calendarOpen&&!retractBottomNavigation) {
                                 if(next!=current){feedback.play("navigation",s.hapticStrength);route=next}
-                                else if(route=="import"||route=="medical"||route.startsWith("me:")){route="me"}
+                                else if(next=="me") {
+                                    if(route=="import"||route=="medical") {
+                                        feedback.play("navigation",s.hapticStrength)
+                                        route="me"
+                                    } else if(route=="me"||route.startsWith("me:")) {
+                                        if(route.startsWith("me:")) route="me"
+                                        meRootResetTick++
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 if(ready) {
+                    val onMeTab = route=="me" || route.startsWith("me:") || route=="import" || route=="medical"
                     NativeUpdatePrompt(
                         store = store,
                         backdrop = combined,
-                        allowDisplay = !needsWelcome && !connect && !ime && !calendarOpen,
+                        allowDisplay = !needsWelcome && !connect && !ime && !calendarOpen &&
+                            !barSuppressor.suppressed && !onMeTab,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .offset { IntOffset(0, (88.dp.toPx() * navRetract.coerceIn(0f, 1f)).roundToInt()) }

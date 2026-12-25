@@ -466,21 +466,82 @@ class NativeStore internal constructor(
         }
     }
 
-    private fun restoreRouteAfterStateReset() {
-        val shouldStartMonitoring = synchronized(routeLock) {
-            if (closed || state.value.preview || !inForeground) return
-            routeObserver == null
-        }
-        if (shouldStartMonitoring) {
-            startRouteMonitoringSync()
-            return
-        }
-        val observer = synchronized(routeLock) {
-            if (closed || state.value.preview || !inForeground) return
+    private fun prepareRouteForStateReset(): Pair<CampusRouteObserver, CampusRouteSnapshot?>? {
+        val foreground = synchronized(routeLock) { !closed && inForeground }
+        if (!foreground) return null
+        backgroundCatchUpJob.getAndSet(null)?.cancel()
+        CampusSyncScheduler.cancel(app)
+        val existing = synchronized(routeLock) {
+            if (closed || !inForeground) return null
             routeObserver ?: routeObserverForTests
-        } ?: return
-        val liveSnap = runCatching { observer.capture() }.getOrNull() ?: return
-        handleRouteChanged(snap = liveSnap, initial = true, forceRealChange = false)
+        }
+        val observer: CampusRouteObserver = if (existing != null) {
+            existing
+        } else {
+            val created = AndroidCampusRouteObserver(app, jobs)
+            val adopted = synchronized(routeLock) {
+                if (closed || !inForeground) {
+                    null
+                } else {
+                    routeObserver ?: created.also { routeObserver = it }
+                }
+            }
+            if (adopted !== created) {
+                runCatching { created.close() }
+            }
+            adopted ?: return null
+        }
+        val liveSnap = runCatching { observer.capture() }.getOrNull()
+        return observer to liveSnap
+    }
+
+    private fun applyResetRouteLocked(
+        baseState: NativeState,
+        prepared: Pair<CampusRouteObserver, CampusRouteSnapshot?>?,
+    ): NativeState {
+        synchronized(routeLock) {
+            lastObservedRouteRevision = -1L
+            observedObserverRevision = -1L
+            lastBackgroundedRoute = null
+            lastRealRouteChangeAtMs = 0L
+        }
+        if (prepared == null) return baseState
+        val (observer, liveSnap) = prepared
+        val nextState = if (liveSnap != null) {
+            val transition = synchronized(routeLock) {
+                observedObserverRevision = liveSnap.revision
+                lastObservedRouteRevision = liveSnap.revision
+                resolveRouteTransition(
+                    prevRevision = -1L,
+                    currentEnvironment = baseState.campusNetwork.environment,
+                    snap = liveSnap,
+                    initial = true,
+                    forceRealChange = false,
+                    inForeground = inForeground,
+                )
+            }
+            baseState.copy(
+                campusNetwork = baseState.campusNetwork.copy(
+                    environment = transition.nextEnvironment,
+                    route = liveSnap,
+                    deferredSources = deferredStore.read(),
+                    breakerOpenReasons = reloginBreaker.openReasons(),
+                ),
+            )
+        } else {
+            baseState
+        }
+        synchronized(routeLock) {
+            if (!closed && inForeground && (routeObserver === observer || routeObserverForTests === observer)) {
+                routeCollectJob?.cancel()
+                routeCollectJob = jobs.launch {
+                    observer.changes.collect { snap ->
+                        handleRouteChanged(snap, initial = false)
+                    }
+                }
+            }
+        }
+        return nextState
     }
 
     private fun handleRouteChanged(
@@ -1542,20 +1603,16 @@ class NativeStore internal constructor(
     }
 
     fun exitPreview() {
-        val shouldRestoreRoute = synchronized(lock) {
+        val shouldPrepareRoute = synchronized(lock) {
             if (closed || !state.value.preview) return
-            generation++
-            synchronized(routeLock) {
-                lastObservedRouteRevision = -1L
-                observedObserverRevision = -1L
-                lastBackgroundedRoute = null
-                lastRealRouteChangeAtMs = 0L
-            }
-            mutableState.value = loadLocalVault(state.value.server)
             inForeground
         }
-        if (shouldRestoreRoute) {
-            restoreRouteAfterStateReset()
+        val preparedRoute = if (shouldPrepareRoute) prepareRouteForStateReset() else null
+        synchronized(lock) {
+            if (closed || !state.value.preview) return
+            generation++
+            val loaded = loadLocalVault(state.value.server)
+            mutableState.value = applyResetRouteLocked(loaded, preparedRoute)
         }
     }
 
@@ -1722,15 +1779,12 @@ class NativeStore internal constructor(
                 val sources = rows(next, "sources").filter { it.optString("source") in setOf("public", "manual") }
                 next.put("sources", JSONArray(sources))
                 commit(owner, next, error = problem)
-                mutableState.value = mutableState.value.copy(
-                    schoolId = "",
-                    rememberSchool = false,
-                    medLinked = false,
-                    medUsername = "",
-                    medName = "",
-                    campusNetwork = mutableState.value.campusNetwork.copy(
-                        deferredSources = emptySet(),
-                        breakerOpenReasons = emptyMap(),
+                mutableState.value = withLocalCredentials(
+                    mutableState.value.copy(
+                        campusNetwork = mutableState.value.campusNetwork.copy(
+                            deferredSources = deferredStore.read(),
+                            breakerOpenReasons = reloginBreaker.openReasons(),
+                        ),
                     ),
                 )
             }
@@ -1752,10 +1806,11 @@ class NativeStore internal constructor(
             activeAutoSyncJob = null
         }
         awaitBackgroundCatchUpAndReload()
-        val shouldRestoreRoute = refreshMutex.withLock {
+        refreshMutex.withLock {
             planMutex.withLock {
+                val preparedRoute = prepareRouteForStateReset()
                 synchronized(lock) {
-                    if (closed) return@synchronized false
+                    if (closed) return@synchronized
                     val server = state.value.server
                     var problem: String? = null
                     val ops = listOf<() -> Unit>(
@@ -1777,25 +1832,16 @@ class NativeStore internal constructor(
                         try { op() } catch (err: Exception) { problem = "部分本地数据未能完全清除：${message(err)}" }
                     }
                     generation++
-                    synchronized(routeLock) {
-                        lastObservedRouteRevision = -1L
-                        observedObserverRevision = -1L
-                        lastBackgroundedRoute = null
-                        lastRealRouteChangeAtMs = 0L
-                    }
                     lastFailureCheckedRevision.clear()
                     raw = JSONObject()
-                    mutableState.value = appearanceState(server).copy(
+                    val resetState = appearanceState(server).copy(
                         user = localUserObject(emptySet()),
                         onboarded = false,
                         error = problem,
                     )
-                    inForeground
+                    mutableState.value = applyResetRouteLocked(resetState, preparedRoute)
                 }
             }
-        }
-        if (shouldRestoreRoute) {
-            restoreRouteAfterStateReset()
         }
     }
 
@@ -2268,8 +2314,18 @@ class NativeStore internal constructor(
             if (!editor.putInt("legacyMigrationVersion", 1).commit()) {
                 throw NativeApiError("storage_error", 0, "旧设置迁移未能保存，请重试")
             }
-            generation++
-            mutableState.value = loadLocalVault(state.value.server)
+            if (state.value.preview) {
+                val migratedAppearance = appearanceState(state.value.server)
+                mutableState.value = state.value.copy(
+                    theme = migratedAppearance.theme,
+                    palette = migratedAppearance.palette,
+                    style = migratedAppearance.style,
+                    hapticStrength = migratedAppearance.hapticStrength,
+                )
+            } else {
+                generation++
+                mutableState.value = loadLocalVault(state.value.server)
+            }
         }
     }
 

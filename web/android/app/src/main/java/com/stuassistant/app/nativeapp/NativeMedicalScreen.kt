@@ -6,10 +6,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -21,10 +23,46 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 
 @Composable fun NativeDataImage(data:String,label:String,onClick:(()->Unit)?=null) {
-    val bitmap=remember(data) {runCatching {val raw=data.substringAfter(',');val bytes=Base64.decode(raw,Base64.DEFAULT);BitmapFactory.decodeByteArray(bytes,0,bytes.size)?.asImageBitmap()}.getOrNull()}
-    Box(Modifier.heightIn(min=48.dp).then(if(onClick!=null)Modifier.clickable(onClick=onClick).semantics{contentDescription=label}else Modifier)) {
-        if(bitmap!=null)Image(bitmap,label,modifier=Modifier.heightIn(min=48.dp,max=180.dp))
-        else NText("图像没有读出来，点一下重新读取",14,muted=true)
+    val decoded by produceState<Pair<Boolean,ImageBitmap?>>(false to null, data) {
+        val image = withContext(Dispatchers.Default) {
+            runCatching {
+                if (data.isBlank() || data.length > 2_800_000) null
+                else {
+                    val raw = data.substringAfter("base64,", data.substringAfter(',', data))
+                    val bytes = Base64.decode(raw, Base64.DEFAULT)
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    if (bounds.outWidth !in 1..4096 || bounds.outHeight !in 1..4096 || bounds.outWidth.toLong() * bounds.outHeight > 4_000_000) null
+                    else BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                }
+            }.getOrNull()
+        }
+        value = true to image
+    }
+    val (loaded, bitmap) = decoded
+    Box(
+        Modifier
+            .heightIn(min = 48.dp)
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onClick,
+                        )
+                        .semantics { contentDescription = label }
+                } else {
+                    Modifier
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            bitmap != null -> Image(bitmap, label, modifier = Modifier.heightIn(min = 48.dp, max = 180.dp))
+            !loaded -> NText("读取中…", 13, muted = true)
+            else -> NText("图像没有读出来，点一下重新读取", 14, muted = true)
+        }
     }
 }
 
@@ -55,26 +93,17 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
     var problem by remember {mutableStateOf<String?>(null)}
     var done by remember {mutableStateOf<String?>(null)}
 
-    suspend fun refreshCaptcha() {
+    suspend fun refreshCaptcha(reportError:Boolean=true,clearProblem:Boolean=false) {
         if(loadingImage)return
         val request=++captchaRequest
         loadingImage=true;captcha=null;code=""
+        if(clearProblem) problem=null
         try {
             val result=store.fetchMedCaptchaLocal()
             if(request==captchaRequest) captcha=result
         } catch(e:CancellationException){throw e}
-        catch(e:Exception){if(request==captchaRequest) problem=medError(e)}
+        catch(e:Exception){if(request==captchaRequest&&reportError) problem=medError(e)}
         finally{if(request==captchaRequest) loadingImage=false}
-    }
-
-    suspend fun sync() {
-        busy="sync";problem=null;done=null
-        try {
-            val res=store.syncMedLocal(semester)
-            done="已本机同步 ${res.optString("semester", semester)}：${res.optInt("courses")} 门课、${res.optInt("meetings")} 个上课时间。"
-        } catch(e:CancellationException){throw e}
-        catch(e:Exception){problem=medError(e)}
-        finally{busy=null}
     }
 
     CampusAutoProbeEffect(store, s)
@@ -139,17 +168,35 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
             NText(listOf(status?.optString("name").orEmpty(),status?.optString("username").orEmpty()).filter{it.isNotBlank()}.joinToString(" · "),14,muted=true)
             NText("本机 Android Keystore 仅加密保留医学院会话凭证，未保存密码。凭证过期时会提示你重新连一次。",14,muted=true)
             FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                NButton(if(busy=="sync")"正在同步…"else"立即同步",{scope.launch {sync()}},busy==null,true,haptic=NativeButtonHaptic.Submit)
+                NButton(
+                    if(busy=="sync")"正在同步…"else"立即同步",
+                    {
+                        if(busy!=null)return@NButton
+                        busy="sync";problem=null;done=null
+                        scope.launch {
+                            try {
+                                val res=store.syncMedLocal(semester)
+                                done="已本机同步 ${res.optString("semester", semester)}：${res.optInt("courses")} 门课、${res.optInt("meetings")} 个上课时间。"
+                            } catch(e:CancellationException){throw e}
+                            catch(e:Exception){problem=medError(e)}
+                            finally{busy=null}
+                        }
+                    },
+                    busy==null,
+                    true,
+                    haptic=NativeButtonHaptic.Submit,
+                )
                 NButton(
                     if(busy=="unlink")"正在解除…"else"解除绑定",
                     {
+                        if(busy!=null)return@NButton
+                        busy="unlink";problem=null;done=null
                         scope.launch {
-                            busy="unlink";problem=null;done=null
                             try {
                                 store.unlinkMedLocal()
                                 status=JSONObject().put("linked",false)
                                 done="已经解除绑定，本机保存的医学院登录凭证已删除。"
-                                if(mode=="local") refreshCaptcha()
+                                if(mode=="local") refreshCaptcha(reportError=false)
                             } catch(e:CancellationException){throw e}
                             catch(e:Exception){problem=medError(e)}
                             finally{busy=null}
@@ -169,6 +216,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
                 {
                     mode=if(mode=="sso")"local"else"sso"
                     problem=null
+                    done=null
                 },
                 busy==null,
                 haptic=NativeButtonHaptic.Utility,
@@ -178,8 +226,17 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
                 Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.weight(1f)){NField("",code,{code=it},placeholder="照着右边图片敲",enabled=busy==null)}
                     Box(Modifier.widthIn(max=140.dp)) {
-                        if(captcha!=null&&!loadingImage) NativeDataImage(captcha!!.imageDataUrl,"图形验证码，点一下换一张") {scope.launch {refreshCaptcha()}}
-                        else NButton(if(loadingImage)"读取中…"else"点这里取图",{scope.launch {refreshCaptcha()}},!loadingImage,haptic=NativeButtonHaptic.Utility)
+                        if(captcha!=null&&!loadingImage) NativeDataImage(
+                            captcha!!.imageDataUrl,
+                            "图形验证码，点一下换一张",
+                            onClick = if (busy == null) ({ scope.launch { refreshCaptcha(reportError = true, clearProblem = true) } }) else null,
+                        )
+                        else NButton(
+                            if(loadingImage)"读取中…"else"点这里取图",
+                            {scope.launch {refreshCaptcha(reportError=true,clearProblem=true)}},
+                            !loadingImage&&busy==null,
+                            haptic=NativeButtonHaptic.Utility,
+                        )
                     }
                 }
                 NText("验证码一两分钟就过期，停留太久就点图片换一张。",14,muted=true)
@@ -187,33 +244,41 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
             NButton(
                 if(busy=="login")"正在本机直连…"else"连接并同步",
                 {
+                    if(busy!=null)return@NButton
                     when {
                         mode=="local"&&(captcha==null||loadingImage)->{problem="验证码还没取到，点一下图片换一张。"}
                         username.trim().isEmpty()||password.isEmpty()->{problem="账号和密码都要填。"}
                         mode=="local"&&code.trim().length<3->{problem="验证码看着不像对的，照着图片再敲一遍。"}
-                        else->scope.launch {
+                        else->{
+                            val submittedMode=mode
+                            val submittedUser=username.trim()
+                            val submittedPass=password
+                            val submittedCode=if(submittedMode=="local")code.trim()else""
+                            val submittedYzm=if(submittedMode=="local")captcha?.yzmCode.orEmpty()else""
                             busy="login";problem=null;done=null
-                            try {
-                                val res=store.bindMedLocal(
-                                    mode=mode,
-                                    username=username.trim(),
-                                    password=password,
-                                    verifyCode=if(mode=="local")code.trim()else"",
-                                    yzmCode=if(mode=="local")captcha?.yzmCode.orEmpty()else"",
-                                    semester=semester,
-                                )
-                                password=""
-                                status=JSONObject()
-                                    .put("linked",true)
-                                    .put("username",res.optString("username",username.trim()))
-                                    .put("name",res.optString("name"))
-                                val summary=res.optJSONObject("summary")
-                                done="已本机同步 ${summary?.optString("semester",semester) ?: semester}：${summary?.optInt("courses") ?: 0} 门课、${summary?.optInt("meetings") ?: 0} 个上课时间。"
-                            } catch(e:CancellationException){throw e}
-                            catch(e:Exception){
-                                problem=medError(e)
-                                if(mode=="local") refreshCaptcha()
-                            } finally{busy=null}
+                            scope.launch {
+                                try {
+                                    val res=store.bindMedLocal(
+                                        mode=submittedMode,
+                                        username=submittedUser,
+                                        password=submittedPass,
+                                        verifyCode=submittedCode,
+                                        yzmCode=submittedYzm,
+                                        semester=semester,
+                                    )
+                                    password=""
+                                    status=JSONObject()
+                                        .put("linked",true)
+                                        .put("username",res.optString("username",submittedUser))
+                                        .put("name",res.optString("name"))
+                                    val summary=res.optJSONObject("summary")
+                                    done="已本机同步 ${summary?.optString("semester",semester) ?: semester}：${summary?.optInt("courses") ?: 0} 门课、${summary?.optInt("meetings") ?: 0} 个上课时间。"
+                                } catch(e:CancellationException){throw e}
+                                catch(e:Exception){
+                                    problem=medError(e)
+                                    if(submittedMode=="local") refreshCaptcha(reportError=false)
+                                } finally{busy=null}
+                            }
                         }
                     }
                 },

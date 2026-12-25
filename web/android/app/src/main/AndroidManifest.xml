@@ -30,9 +30,18 @@
             android:enabled="true"
             android:exported="true" />
 
+        <activity
+            android:name=".LauncherEntryActivity"
+            android:theme="@style/AppTheme.NoActionBarLaunch"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:enabled="true"
+            android:exported="false" />
+
         <activity-alias
             android:name=".LauncherSystem"
-            android:targetActivity=".NativeActivity"
+            android:targetActivity=".LauncherEntryActivity"
             android:label="@string/title_activity_main"
             android:icon="@mipmap/ic_launcher"
             android:roundIcon="@mipmap/ic_launcher_round"
@@ -46,7 +55,7 @@
 
         <activity-alias
             android:name=".LauncherLight"
-            android:targetActivity=".NativeActivity"
+            android:targetActivity=".LauncherEntryActivity"
             android:label="@string/title_activity_main"
             android:icon="@mipmap/ic_launcher_light"
             android:roundIcon="@mipmap/ic_launcher_light_round"
@@ -60,7 +69,7 @@
 
         <activity-alias
             android:name=".LauncherDark"
-            android:targetActivity=".NativeActivity"
+            android:targetActivity=".LauncherEntryActivity"
             android:label="@string/title_activity_main"
             android:icon="@mipmap/ic_launcher_dark"
             android:roundIcon="@mipmap/ic_launcher_dark_round"

@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
@@ -27,12 +28,25 @@ private val importSchools=listOf(
 )
 private val importMethods=listOf("paste" to "粘贴文字","csv" to "CSV 表格","manual" to "一条一条加")
 private data class ImportDraft(val id:String=UUID.randomUUID().toString(),val title:String,val days:List<Int>,val periods:List<Int>,val from:Int,val to:Int,val teacher:String,val location:String)
+private class ImportManualState {
+    var drafts by mutableStateOf<List<ImportDraft>>(emptyList())
+    var title by mutableStateOf("")
+    var days by mutableStateOf<List<Int>>(emptyList())
+    var periods by mutableStateOf<List<Int>>(emptyList())
+    var from by mutableStateOf("1")
+    var to by mutableStateOf("16")
+    var teacher by mutableStateOf("")
+    var location by mutableStateOf("")
+    var warn by mutableStateOf<String?>(null)
+}
+private fun sanitizeImportField(value:String):String =
+    value.replace('\r',' ').replace('\n',' ').replace('|','／').trim()
 private fun importRuns(values:List<Int>):String {
     val runs=mutableListOf<MutableList<Int>>()
     values.distinct().sorted().forEach {v->if(runs.lastOrNull()?.lastOrNull()==v-1)runs.last().add(v)else runs.add(mutableListOf(v))}
     return runs.joinToString(","){if(it.size==1)it.first().toString()else"${it.first()}-${it.last()}"}
 }
-private fun importLine(d:ImportDraft)=listOf(d.title,d.days.joinToString(","){"${AcademicClock.weekdayText(it)} ${importRuns(d.periods)}节"},if(d.from==d.to)"${d.from}周"else"${d.from}-${d.to}周",d.teacher,d.location).joinToString(" | ")
+private fun importLine(d:ImportDraft)=listOf(sanitizeImportField(d.title),d.days.joinToString(","){"${AcademicClock.weekdayText(it)} ${importRuns(d.periods)}节"},if(d.from==d.to)"${d.from}周"else"${d.from}-${d.to}周",sanitizeImportField(d.teacher),sanitizeImportField(d.location)).joinToString(" | ")
 
 /** Explicit snake_case serialization shared with the local importer and AcademicTimetable. */
 internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObject().put("semester",doc.semester).put("checked_at",JSONObject.NULL).put("status",if(doc.unarranged.isEmpty())"ok"else"partial").put("pending",JSONArray()).put("coverage",JSONObject().put("kind","theory").put("weeks","all").put("complete",true).put("source","manual"))
@@ -52,51 +66,87 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
     var doc by remember {mutableStateOf<AcademicTimetableDoc?>(null)}
     var busy by remember {mutableStateOf<String?>(null)}
     var problem by remember {mutableStateOf<String?>(null)}
+    var notice by remember {mutableStateOf<String?>(null)}
+    var confirmClear by remember {mutableStateOf(false)}
     var template by remember {mutableStateOf("")}
     var savedAt by remember {mutableStateOf(semester)}
+    val manualState = remember { ImportManualState() }
     val existing = if (s.manualSemester == semester) s.manualSchool else null
 
-    fun go(next:Int){problem=null;step=next}
+    fun go(next:Int){problem=null;notice=null;confirmClear=false;step=next}
 
-    suspend fun parse(format:String,body:String) {
-        busy="parse";problem=null
-        try {
-            val result = withContext(Dispatchers.Default) {
-                if (format == "csv") store.importManualCsvLocal(body, semester)
-                else store.importManualTextLocal(body, format = format, semester = semester)
-            }
-            raw=result
-            doc=AcademicTimetable.normalize(
-                JSONObject()
-                    .put("semester",result.optString("semester").ifBlank{semester})
-                    .put("status","ok")
-                    .put("courses",result.optJSONArray("courses")?:JSONArray())
-                    .put("unarranged",result.optJSONArray("unarranged")?:JSONArray())
-                    .put("pending",JSONArray())
-                    .put("coverage",JSONObject().put("complete",true)),
-            )
-            go(2)
-        } catch(e:CancellationException){throw e}
-        catch(_:Exception){problem="本地解析失败，请检查课表格式后再试一次。"}
-        finally{busy=null}
+    suspend fun runParse(format:String,body:String) {
+        val result = withContext(Dispatchers.Default) {
+            if (format == "csv") store.importManualCsvLocal(body, semester)
+            else store.importManualTextLocal(body, format = format, semester = semester)
+        }
+        raw=result
+        doc=AcademicTimetable.normalize(
+            JSONObject()
+                .put("semester",result.optString("semester").ifBlank{semester})
+                .put("status","ok")
+                .put("courses",result.optJSONArray("courses")?:JSONArray())
+                .put("unarranged",result.optJSONArray("unarranged")?:JSONArray())
+                .put("pending",JSONArray())
+                .put("coverage",JSONObject().put("complete",true)),
+        )
+        go(2)
     }
 
-    val file=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {uri->if(uri!=null)scope.launch {
-        try {
-            val body=withContext(Dispatchers.IO){context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use{it.readText()}?:error("file")}
-            text=body;method="csv";parse("csv",body)
-        } catch(e:CancellationException){throw e}
-        catch(_:Exception){problem="文件没有读出来，请选择 CSV UTF-8 文本再试一次。"}
-    }}
+    fun launchParse(format:String,body:String) {
+        if(busy!=null)return
+        busy="parse";problem=null;notice=null
+        scope.launch {
+            try { runParse(format,body) }
+            catch(e:CancellationException){throw e}
+            catch(_:Exception){problem="本地解析失败，请检查课表格式后再试一次。"}
+            finally{busy=null}
+        }
+    }
+
+    val file=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {uri->
+        if(uri==null||busy!=null)return@rememberLauncherForActivityResult
+        busy="parse";problem=null;notice=null
+        scope.launch {
+            try {
+                val body = try {
+                    withContext(Dispatchers.IO){context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use{it.readText()}?:error("file")}
+                } catch(e:CancellationException){throw e}
+                catch(_:Exception){
+                    problem="文件没有读出来，请选择 CSV UTF-8 文本再试一次。"
+                    return@launch
+                }
+                text=body;method="csv"
+                try { runParse("csv",body) }
+                catch(e:CancellationException){throw e}
+                catch(_:Exception){problem="本地解析失败，请检查课表格式后再试一次。"}
+            } finally {
+                busy=null
+            }
+        }
+    }
 
     val saveTemplate=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) {uri->if(uri!=null)scope.launch {
-        try {withContext(Dispatchers.IO){context.contentResolver.openOutputStream(uri)?.use{it.write(template.toByteArray(Charsets.UTF_8))}?:error("file")}}
-        catch(e:CancellationException){throw e}
-        catch(_:Exception){problem="模板未能保存到本机，请重新选择保存位置。"}
+        try {
+            withContext(Dispatchers.IO){context.contentResolver.openOutputStream(uri)?.use{it.write(template.toByteArray(Charsets.UTF_8))}?:error("file")}
+            problem=null
+            notice="模板已保存到本机，填好后点击「选择文件」导入。"
+        } catch(e:CancellationException){throw e}
+        catch(_:Exception){
+            notice=null
+            problem="模板未能保存到本机，请重新选择保存位置。"
+        }
     }}
 
-    BackHandler {onNavigate("me")}
-    NPage("导入课表","纯本地离线 · $semester",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
+    BackHandler {
+        if(busy!=null)return@BackHandler
+        when(step) {
+            2->go(1)
+            1->go(0)
+            else->onNavigate("me")
+        }
+    }
+    NPage("导入课表","纯本地离线 · $semester",actions={NButton("‹ 我的",{onNavigate("me")},enabled=busy!="save"&&busy!="clear",haptic=NativeButtonHaptic.Navigation)}) {
         NText("全部在手机本地离线解析并加密保存，不会上传服务器。录完后和自动同步的课表共用同一套页面和作息时间。",14,muted=true)
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
             listOf("选校区","录入","核对","完成").forEachIndexed {i,label->
@@ -105,38 +155,97 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
         }
         when(step) {
             0->{
+                val colors = LocalNativeColors.current
                 importSchools.forEach {(id,name,hint)->
-                    NCard {
-                        NRow(name,hint,if(existing==id)"这个学期已录过"else"",onClick={school=id;go(1)})
-                        if(id=="med") NText("医学院同学也可选择手动录入；录完后与自动同步课表完全一致。",14,muted=true)
+                    val cardShape = RoundedRectangle(22.dp)
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .nativeCardAction(
+                                onClick = { school = id; go(1) },
+                                enabled = busy == null,
+                                haptic = NativeButtonHaptic.Navigation,
+                                shape = cardShape,
+                            )
+                            .nativeGlassCard(22)
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                NText(name, 15, bold = true)
+                                NText(hint, 13, muted = true)
+                            }
+                            if (existing == id) {
+                                NText("这个学期已录过", 13, muted = true, maxLines = 1, softWrap = false)
+                            }
+                            NativeIcon("chevron-right", colors.muted, size = 17.dp)
+                        }
+                        if (id == "med") {
+                            NText("医学院同学也可选择手动录入；录完后与自动同步课表完全一致。", 14, muted = true)
+                        }
                     }
                 }
                 if(existing!=null) {
                     NCard {
                         NText("这个学期本机已经有一份手动课表（${importSchools.firstOrNull{it.first==existing}?.second?:existing}）。再导入会整份覆盖。",14,muted=true)
-                        NButton(
-                            label = if (busy == "clear") "正在清除…" else "清除手动课表",
-                            onClick = {
-                                scope.launch {
-                                    busy = "clear"; problem = null
-                                    try { store.clearManualTimetableLocal() }
-                                    catch (e: CancellationException) { throw e }
-                                    catch (_: Exception) { problem = "未能清除手动课表，请重试。" }
-                                    finally { busy = null }
-                                }
-                            },
-                            enabled = busy == null,
-                            haptic = NativeButtonHaptic.Destructive,
-                        )
+                        if (confirmClear) {
+                            NText("确认清除本学期本机手动课表？清除后无法恢复。", 14, bold = true)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                NButton(
+                                    label = if (busy == "clear") "正在清除…" else "确认清除",
+                                    onClick = {
+                                        if (busy != null) return@NButton
+                                        busy = "clear"; problem = null
+                                        scope.launch {
+                                            try {
+                                                store.clearManualTimetableLocal()
+                                                confirmClear = false
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {
+                                                problem = "未能清除手动课表，请重试。"
+                                            } finally {
+                                                busy = null
+                                            }
+                                        }
+                                    },
+                                    enabled = busy == null,
+                                    primary = true,
+                                    haptic = NativeButtonHaptic.Destructive,
+                                )
+                                NButton(
+                                    label = "取消",
+                                    onClick = { confirmClear = false; problem = null },
+                                    enabled = busy == null,
+                                    haptic = NativeButtonHaptic.Utility,
+                                )
+                            }
+                        } else {
+                            NButton(
+                                label = "清除手动课表",
+                                onClick = { confirmClear = true; problem = null },
+                                enabled = busy == null,
+                                haptic = NativeButtonHaptic.Utility,
+                            )
+                        }
                     }
                 }
+                NError(problem)
             }
             1->{
-                NButton("‹ 换校区",{go(0)},haptic=NativeButtonHaptic.Navigation)
-                NChips(importMethods,method,{method=it})
+                NButton("‹ 换校区",{go(0)},enabled=busy==null,haptic=NativeButtonHaptic.Navigation)
+                NChips(importMethods,method,{if(busy==null){method=it;problem=null;notice=null}})
                 when(method) {
                     "paste"->{
-                        NField("把课表粘在这里",text,{text=it},multiline=true,placeholder="前端工程实践 | 周四 6-9节 | 1-16周 | 沈清扬 | 实验楼-数字媒体室508\n高等数学 | 周一 1-2节,周三 3-4节 | 1-16周 | 林致远 | 明理楼-A201",minHeight=190)
+                        NField("把课表粘在这里",text,{text=it},multiline=true,enabled=busy==null,placeholder="前端工程实践 | 周四 6-9节 | 1-16周 | 沈清扬 | 实验楼-数字媒体室508\n高等数学 | 周一 1-2节,周三 3-4节 | 1-16周 | 林致远 | 明理楼-A201",minHeight=190)
                         NText("一行一门课，竖线或制表符分隔。从 Excel 直接复制也行。",14,muted=true)
                         ImportHowTo()
                     }
@@ -149,12 +258,13 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                             },busy==null,haptic=NativeButtonHaptic.Utility)
                             NButton("选择文件",{file.launch(arrayOf("text/csv","text/comma-separated-values","text/x-csv","text/plain","application/csv","application/vnd.ms-excel"))},busy==null,haptic=NativeButtonHaptic.Utility)
                         }
+                        notice?.let { NText("✓ $it",13,muted=true) }
                         if(text.isNotEmpty())NText("已读到 ${text.lines().count{it.isNotBlank()}} 行，点下面「本地解析」看看对不对。",14,muted=true)
                     }
-                    "manual"->ImportManual(busy!=null) {drafts->scope.launch {parse("paste",drafts.joinToString("\n",transform=::importLine))}}
+                    "manual"->ImportManual(manualState,busy!=null) {drafts->launchParse("paste",drafts.joinToString("\n",transform=::importLine))}
                 }
                 NError(problem)
-                if(method!="manual")NButton(if(busy=="parse")"正在解析…"else"本地解析",{scope.launch{parse(if(method=="csv")"csv"else"paste",text)}},busy==null&&text.isNotBlank(),true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
+                if(method!="manual")NButton(if(busy=="parse")"正在解析…"else"本地解析",{launchParse(if(method=="csv")"csv"else"paste",text)},busy==null&&text.isNotBlank(),true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
             }
             2->{
                 NButton("‹ 返回修改",{go(1)},busy==null,haptic=NativeButtonHaptic.Navigation)
@@ -173,23 +283,29 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                 if(courses.isNotEmpty())ImportPreviewGrid(courses)
                 val unarranged=doc?.unarranged.orEmpty()
                 if(unarranged.isNotEmpty())NCard {NText("没排时间的课（${unarranged.size} 门）",16,true);unarranged.forEach{NText(it.title,14)};NText("这些会挂在课表页「需要留意」里，不会画进格子。",14,muted=true)}
-                NField("备注（仅本机保存，可留空）",note,{note=it.take(200)})
+                NField("备注（仅本机保存，可留空）",note,{note=it.take(200)},enabled=busy==null)
                 NError(problem)
-                NButton(if(busy=="save")"正在保存到本机…"else if(errors.isNotEmpty())"先导入读懂的 ${courses.size} 门"else"确认保存到本机",{scope.launch {
+                NButton(if(busy=="save")"正在保存到本机…"else if(errors.isNotEmpty())"先导入读懂的 ${courses.size} 门"else"确认保存到本机",{
+                    if(busy!=null||courses.isEmpty())return@NButton
+                    val currentDoc = doc ?: return@NButton
                     busy="save";problem=null
-                    try {
-                        val res=store.saveManualTimetableLocal(nativeImportDocument(doc!!),school,note)
-                        if(res.optBoolean("ok")){
-                            savedAt=res.optString("semester",semester)
-                            go(3)
-                        } else {
-                            raw=JSONObject(raw.toString()).put("errors",res.optJSONArray("errors")?:JSONArray().put("导入没有成功，再试一次"))
-                            problem="这份课表没通过本地校验，看看下面红字。"
-                        }
-                    } catch(e:CancellationException){throw e}
-                    catch(_:Exception){problem="保存到本机加密存储失败，请重试。"}
-                    finally{busy=null}
-                }},courses.isNotEmpty()&&busy==null,true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
+                    scope.launch {
+                        try {
+                            val res=store.saveManualTimetableLocal(nativeImportDocument(currentDoc),school,note)
+                            if(res.optBoolean("ok")){
+                                savedAt=res.optString("semester",semester)
+                                go(3)
+                            } else {
+                                val errs=res.optJSONArray("errors")?:JSONArray().put("导入没有成功，再试一次")
+                                raw=JSONObject(raw?.toString()?:"{}").put("errors",errs)
+                                val detail=academicStrings(errs).joinToString("；")
+                                problem=if(detail.isNotBlank())"这份课表没通过本地校验（也可回看上方红字）：$detail" else "这份课表没通过本地校验，先改一下上面标红的条目。"
+                            }
+                        } catch(e:CancellationException){throw e}
+                        catch(_:Exception){problem="保存到本机加密存储失败，请重试。"}
+                        finally{busy=null}
+                    }
+                },courses.isNotEmpty()&&busy==null,true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
                 if(courses.isEmpty())NText("一门课都没解析出来，先回去改一下。每一行至少要有课程名和「周几 第几节」。",14,muted=true)
                 else if(errors.isNotEmpty())NText("也可以先导进去，回头把那几行改好再导入一次 —— 同一学期是整份覆盖，不会留两份。",14,muted=true)
             }
@@ -201,7 +317,12 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
 
 @Composable private fun ImportHowTo() {
     var open by remember {mutableStateOf(false)}
-    NRow("怎么填（三种格式，抄一种就行）",trailing=if(open)"⌃"else"⌄",onClick={open=!open})
+    NRow(
+        title = "怎么填（三种格式，抄一种就行）",
+        trailing = if (open) "收起" else "展开",
+        trailingIcon = if (open) "chevron-up" else "chevron-down",
+        onClick = { open = !open },
+    )
     if(open)NCard {
         NText("① 一行一课（推荐）",14,true)
         NText("课程名 | 时间 | 周次 | 教师 | 地点\n前端工程实践 | 周四 6-9节 | 1-16周 | 沈清扬 | 实验楼-508\n高等数学 | 周一 1-2节,周三 3-4节 | 1-16周 | 林致远 | 明理楼-A201",14)
@@ -215,42 +336,39 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
     }
 }
 
-@Composable private fun ImportManual(busy:Boolean,onSubmit:(List<ImportDraft>)->Unit) {
-    var drafts by remember {mutableStateOf(emptyList<ImportDraft>())}
-    var title by remember {mutableStateOf("")};var days by remember {mutableStateOf(emptyList<Int>())};var periods by remember {mutableStateOf(emptyList<Int>())}
-    var from by remember {mutableStateOf("1")};var to by remember {mutableStateOf("16")};var teacher by remember {mutableStateOf("")};var location by remember {mutableStateOf("")};var warn by remember {mutableStateOf<String?>(null)}
+@Composable private fun ImportManual(state:ImportManualState,busy:Boolean,onSubmit:(List<ImportDraft>)->Unit) {
     NCard {
-        NField("课程名",title,{title=it})
+        NField("课程名",state.title,{state.title=it},enabled=!busy)
         NText("星期（可多选）",14,true)
-        FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {(1..7).forEach {day->ImportChoice(AcademicClock.weekdayText(day),day in days){days=if(day in days)days-day else(days+day).sorted()}}}
+        FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {(1..7).forEach {day->ImportChoice(AcademicClock.weekdayText(day),day in state.days,enabled=!busy){state.days=if(day in state.days)state.days-day else(state.days+day).sorted()}}}
         NText("节次（可多选，1–13）",14,true)
-        FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {AcademicTimetable.periods.forEach {p->ImportChoice(p.code,p.index in periods,"第 ${p.code} 节 ${p.start}–${p.end}"){periods=if(p.index in periods)periods-p.index else(periods+p.index).sorted()}}}
-        NText("选中的节次：${if(periods.isEmpty())"还没选"else"第 ${periods.joinToString("、"){AcademicTimetable.periodByIndex[it]?.code?:it.toString()}} 节"}",14,muted=true)
-        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {Box(Modifier.weight(1f)){NField("从第几周",from,{from=it})};Box(Modifier.weight(1f)){NField("到第几周",to,{to=it})}}
-        NField("教师",teacher,{teacher=it});NField("地点",location,{location=it})
-        NError(warn)
+        FlowRow(horizontalArrangement=Arrangement.spacedBy(4.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {AcademicTimetable.periods.forEach {p->ImportChoice(p.code,p.index in state.periods,"第 ${p.code} 节 ${p.start}–${p.end}",enabled=!busy){state.periods=if(p.index in state.periods)state.periods-p.index else(state.periods+p.index).sorted()}}}
+        NText("选中的节次：${if(state.periods.isEmpty())"还没选"else"第 ${state.periods.joinToString("、"){AcademicTimetable.periodByIndex[it]?.code?:it.toString()}} 节"}",14,muted=true)
+        Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {Box(Modifier.weight(1f)){NField("从第几周",state.from,{state.from=it},enabled=!busy)};Box(Modifier.weight(1f)){NField("到第几周",state.to,{state.to=it},enabled=!busy)}}
+        NField("教师",state.teacher,{state.teacher=it},enabled=!busy);NField("地点",state.location,{state.location=it},enabled=!busy)
+        NError(state.warn)
         NButton("再加一门",{
-            val a=from.toIntOrNull()?:0;val b=to.toIntOrNull()?:0
-            warn=when {title.trim().isEmpty()->"先写课程名。";days.isEmpty()->"至少选一个星期。";periods.isEmpty()->"至少选一节。";a<1||b>30||a>b->"周次要在 1–30 之间，而且开始不能晚于结束。";else->null}
-            if(warn==null){drafts=drafts+ImportDraft(title=title.trim(),days=days,periods=periods,from=a,to=b,teacher=teacher.trim(),location=location.trim());title="";teacher="";location="";days=emptyList();periods=emptyList()}
+            val a=state.from.toIntOrNull()?:0;val b=state.to.toIntOrNull()?:0
+            state.warn=when {state.title.trim().isEmpty()->"先写课程名。";state.days.isEmpty()->"至少选一个星期。";state.periods.isEmpty()->"至少选一节。";a<1||b>30||a>b->"周次要在 1–30 之间，而且开始不能晚于结束。";else->null}
+            if(state.warn==null){state.drafts=state.drafts+ImportDraft(title=state.title.trim(),days=state.days,periods=state.periods,from=a,to=b,teacher=state.teacher.trim(),location=state.location.trim());state.title="";state.teacher="";state.location="";state.days=emptyList();state.periods=emptyList()}
         },!busy,modifier=Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Utility)
     }
-    if(drafts.isNotEmpty())NCard {
-        NText("已经加了 ${drafts.size} 门",14,true)
-        drafts.forEach {d->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+    if(state.drafts.isNotEmpty())NCard {
+        NText("已经加了 ${state.drafts.size} 门",14,true)
+        state.drafts.forEach {d->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 NText(d.title,16,true)
                 NText("${d.days.joinToString("、"){AcademicClock.weekdayText(it)}} · 第 ${d.periods.joinToString("、"){AcademicTimetable.periodByIndex[it]?.code?:it.toString()}} 节 · ${if(d.from==d.to)d.from.toString()else"${d.from}–${d.to}"} 周${if(d.teacher.isBlank())""else" · ${d.teacher}"}",14,muted=true)
             }
-            NIconButton("删掉 ${d.title}",{drafts=drafts.filter{it.id!=d.id}},!busy)
+            NIconButton("删掉 ${d.title}",{state.drafts=state.drafts.filter{it.id!=d.id}},!busy)
         }}
     }
-    NButton("用这 ${drafts.size} 门课生成预览",{onSubmit(drafts)},drafts.isNotEmpty()&&!busy,true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
+    NButton(if(busy)"正在解析…"else"用这 ${state.drafts.size} 门课生成预览",{onSubmit(state.drafts)},state.drafts.isNotEmpty()&&!busy,true,Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Submit)
 }
 
-@Composable private fun ImportChoice(label:String,selected:Boolean,description:String=label,onClick:()->Unit) {
+@Composable private fun ImportChoice(label:String,selected:Boolean,description:String=label,enabled:Boolean=true,onClick:()->Unit) {
     val c=LocalNativeColors.current
-    Box(Modifier.heightIn(min=48.dp).clip(RoundedRectangle(12.dp)).background(if(selected)c.brand.copy(alpha=.15f)else c.surface).toggleable(value=selected,role=Role.Checkbox){onClick()}.semantics{contentDescription=description}.padding(horizontal=12.dp,vertical=10.dp),contentAlignment=Alignment.Center){NText(label,14,bold=selected)}
+    Box(Modifier.heightIn(min=48.dp).clip(RoundedRectangle(12.dp)).background(if(selected)c.brand.copy(alpha=if(enabled).15f else .08f)else c.surface).toggleable(value=selected,enabled=enabled,interactionSource=remember{MutableInteractionSource()},indication=null,role=Role.Checkbox){onClick()}.semantics{contentDescription=description}.padding(horizontal=12.dp,vertical=10.dp),contentAlignment=Alignment.Center){NText(label,14,bold=selected,muted=!enabled&&!selected)}
 }
 
 @Composable private fun ImportPreviewGrid(courses:List<AcademicCourse>) {
