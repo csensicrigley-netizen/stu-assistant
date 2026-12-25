@@ -42,6 +42,7 @@ import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.nativeapp.LocalNativeColors
+import com.stuassistant.app.nativeapp.LocalNativeStrength
 import com.stuassistant.app.nativeapp.LocalNativeStyle
 import com.stuassistant.app.nativeapp.LocalNativeTabDragPreviewIndex
 import com.stuassistant.app.nativeapp.NATIVE_DEFAULT_PALETTE
@@ -104,6 +105,7 @@ fun LiquidGlassBottomBar(
             LocalLiquidGlassAccentColor provides colors.accent,
             LocalLiquidGlassReducedMotion provides state.reducedMotion,
             LocalNativeStyle provides state.style,
+            LocalNativeStrength provides state.strength,
         ) {
             NativeStyledTabs(
                 selectedTabIndex = selectedTabIndex,
@@ -112,11 +114,14 @@ fun LiquidGlassBottomBar(
                 tabsCount = state.tabs.size,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(start = 16.dp, end = 16.dp, top = 30.dp)
+                    .padding(start = 16.dp, end = 16.dp, top = 22.dp)
                     .fillMaxWidth(),
                 isLightTheme = !state.dark,
                 accentColor = colors.accent,
                 containerColor = if (modern) colors.surface else Color.Unspecified,
+                hapticStrength = state.strength,
+                topTouchPadding = 8.dp,
+                bottomTouchPadding = 10.dp,
             ) {
                 val dragPreviewIndex = if (modern) LocalNativeTabDragPreviewIndex.current else null
                 state.tabs.forEachIndexed { index, tab ->

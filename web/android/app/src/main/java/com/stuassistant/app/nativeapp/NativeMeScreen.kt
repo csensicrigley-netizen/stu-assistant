@@ -275,8 +275,9 @@ fun NativeMeScreen(
                     if (target in validPanels && target != effectivePanel) {
                         clearTransientState()
                         lastRootResetTick = rootResetTick
-                        lastInitialPanel = normalizedInitialPanel
+                        lastInitialPanel = target
                         panel = target
+                        onNavigate(if (target == "main") "me" else "me:$target")
                     }
                 },
                 onExportToday = {
@@ -531,7 +532,7 @@ fun NativeMeScreen(
                                     label = "source-dot-${statusSource.source}",
                                 )
                                 val dotAlpha = rememberSubtlePulseAlpha(
-                                    active = stateCode == "running",
+                                    active = stateCode == "running" && pageActive,
                                     reduced = reduced,
                                     label = "source-running-${statusSource.source}",
                                 )

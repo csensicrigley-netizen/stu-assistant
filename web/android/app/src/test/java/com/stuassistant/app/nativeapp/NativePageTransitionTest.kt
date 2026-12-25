@@ -44,6 +44,11 @@ class NativePageTransitionTest {
         assertEquals(0, meSources.depth)
         assertEquals(1, medical.depth)
         assertEquals(1, importRoute.depth)
+
+        assertTrue(me.isPrimaryTab)
+        assertTrue(meSources.isPrimaryTab)
+        assertFalse(medical.isPrimaryTab)
+        assertFalse(importRoute.isPrimaryTab)
     }
 
     @Test
@@ -109,7 +114,7 @@ class NativePageTransitionTest {
     }
 
     @Test
-    fun reducePageTransitionPlan_handlesRapidReversalWithoutDuplicateScreenKeys() {
+    fun reducePageTransitionPlan_handlesRapidReversalWithSpatialAndVelocityContinuity() {
         val initial = idlePlan("today")
         val toItems = reducePageTransitionPlan(
             previous = initial,
@@ -122,30 +127,36 @@ class NativePageTransitionTest {
         assertEquals("today", toItems.exiting?.screenKey)
         assertNotEquals(toItems.active.screenKey, toItems.exiting?.screenKey)
 
-        // Mid-flight reversal back to "today" while "today" is still exiting.
+        // Mid-flight reversal back to "today" while "today" is still exiting with live velocities.
         val midItemsVisual = PageVisual(alpha = 0.62f, translationXDp = 8f, scale = 0.996f)
         val midTodayVisual = PageVisual(alpha = 0.54f, translationXDp = -6f, scale = 0.997f)
+        val midItemsVelocity = PageVisualVelocity(alphaPerSec = 5.4f, translationXDpPerSec = -180f, scalePerSec = 0.02f)
+        val midTodayVelocity = PageVisualVelocity(alphaPerSec = -4.2f, translationXDpPerSec = -95f, scalePerSec = -0.01f)
         val reversed = reducePageTransitionPlan(
             previous = toItems,
             target = NativePageRoute("today", "home"),
             reducedMotion = false,
             activeVisual = midItemsVisual,
             exitingVisual = midTodayVisual,
+            activeVelocity = midItemsVelocity,
+            exitingVelocity = midTodayVelocity,
         )
 
         assertEquals("today", reversed.active.screenKey)
         assertEquals("items", reversed.exiting?.screenKey)
         assertNotEquals(reversed.active.screenKey, reversed.exiting?.screenKey)
-        // Promoted "today" continues smoothly from its exact in-flight transform.
+        // Promoted "today" continues smoothly from its exact in-flight transform and velocity.
         assertEquals(midTodayVisual, reversed.active.startVisual)
         assertEquals(PageVisual.Rest, reversed.active.endVisual)
-        // Demoted "items" exits smoothly from its exact in-flight transform.
+        assertEquals(midTodayVelocity, reversed.active.initialVelocity)
+        // Demoted "items" exits smoothly from its exact in-flight transform and velocity.
         assertEquals(midItemsVisual, reversed.exiting?.startVisual)
         assertEquals(exitEndVisual(PageTransitionKind.TAB_BACKWARD), reversed.exiting?.endVisual)
+        assertEquals(midItemsVelocity, reversed.exiting?.initialVelocity)
     }
 
     @Test
-    fun reducePageTransitionPlan_retainsMoreVisiblePageOnRapidThreeWaySwitch() {
+    fun reducePageTransitionPlan_retainsMoreVisiblePageAndPreventsOpacityDipOnRapidThreeWaySwitch() {
         val initial = idlePlan("today")
         val toWeek = reducePageTransitionPlan(
             previous = initial,
@@ -156,19 +167,32 @@ class NativePageTransitionTest {
         )
 
         // Rapid A -> B -> C while B ("week") is still barely visible compared to A ("today").
-        val barelyVisibleWeek = PageVisual(alpha = 0.18f, translationXDp = 16f, scale = 0.993f)
-        val stillVisibleToday = PageVisual(alpha = 0.82f, translationXDp = -3f, scale = 0.999f)
+        val barelyVisibleWeek = PageVisual(alpha = 0.18f, translationXDp = 14f, scale = 0.995f)
+        val midCrossfadeToday = PageVisual(alpha = 0.56f, translationXDp = -5f, scale = 0.998f)
+        val todayVel = PageVisualVelocity(alphaPerSec = -3.8f, translationXDpPerSec = -110f)
         val toMe = reducePageTransitionPlan(
             previous = toWeek,
             target = NativePageRoute("me", "home"),
             reducedMotion = false,
             activeVisual = barelyVisibleWeek,
-            exitingVisual = stillVisibleToday,
+            exitingVisual = midCrossfadeToday,
+            activeVelocity = PageVisualVelocity(translationXDpPerSec = -200f),
+            exitingVelocity = todayVel,
         )
 
         assertEquals("me", toMe.active.screenKey)
         assertEquals("today", toMe.exiting?.screenKey)
-        assertEquals(stillVisibleToday, toMe.exiting?.startVisual)
+        assertEquals(midCrossfadeToday, toMe.exiting?.startVisual)
+        assertEquals(todayVel, toMe.exiting?.initialVelocity)
+        // Incoming "me" receives an anti-flash alpha floor + directional scrub velocity.
+        assertTrue(
+            "Incoming tab during mid-crossfade interruption must lift starting alpha to avoid background flash",
+            toMe.active.startVisual.alpha > 0.20f,
+        )
+        assertTrue(
+            "Forward scrub interruption should carry negative X velocity toward Rest",
+            toMe.active.initialVelocity.translationXDpPerSec < 0f,
+        )
     }
 
     @Test
@@ -217,5 +241,191 @@ class NativePageTransitionTest {
         assertFalse(reduced.active.animated)
         assertNull(reduced.exiting)
         assertFalse(reduced.isAnimating)
+    }
+
+    @Test
+    fun warmTabHost_retainsMaxFivePrimaryTabsAndDisposesMedicalAndImportAfterExit() {
+        var host = initialWarmTabHostState(NativePageRoute("today", "home"), resetKey = false to 0)
+        assertEquals(setOf("today"), host.warmPrimaryRoutes.keys)
+
+        // Visit all 5 primary tabs and settle each transition.
+        for (tab in listOf("week", "items:school", "campus:notices", "me:sources")) {
+            val campusView = if (tab.startsWith("campus:")) tab.substringAfter(':') else "notices"
+            host = reduceWarmTabHost(
+                previous = host,
+                target = NativePageRoute(tab, campusView),
+                reducedMotion = false,
+                activeVisual = PageVisual.Rest,
+                exitingVisual = null,
+            )
+            host = settleWarmTabHostAll(host)
+        }
+
+        assertEquals(PRIMARY_TAB_SCREEN_KEYS.toSet(), host.warmPrimaryRoutes.keys)
+        assertEquals(5, host.warmPrimaryRoutes.size)
+        assertEquals(5, host.slots.size)
+        // Only "me" is ACTIVE; the other 4 primary tabs are DORMANT (unplaced, not visible).
+        val byKey = host.slots.associateBy { it.screenKey }
+        assertEquals(PageSlotRole.ACTIVE, byKey.getValue("me").role)
+        assertTrue(byKey.getValue("me").isPageVisible)
+        for (dormantKey in listOf("today", "week", "items", "campus")) {
+            val slot = byKey.getValue(dormantKey)
+            assertEquals(PageSlotRole.DORMANT, slot.role)
+            assertTrue(slot.isDormant)
+            assertFalse(slot.isPageVisible)
+            assertNull(slot.descriptor)
+        }
+        // Dormant `items` normalizes its stored route to `"items"` so future `items:school`
+        // deep-links always trigger a fresh route transition.
+        assertEquals("items", host.warmPrimaryRoutes.getValue("items").route)
+
+        // Push transient sub-page `medical`: `medical` mounts as ACTIVE, `me` is EXITING,
+        // `warmPrimaryRoutes` stays capped at 5 primary tabs (never retaining `medical`).
+        host = reduceWarmTabHost(
+            previous = host,
+            target = NativePageRoute("medical", "notices"),
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        assertFalse("medical" in host.warmPrimaryRoutes)
+        assertEquals(5, host.warmPrimaryRoutes.size)
+        assertEquals(PageSlotRole.ACTIVE, host.slots.first { it.screenKey == "medical" }.role)
+        assertEquals(PageSlotRole.EXITING, host.slots.first { it.screenKey == "me" }.role)
+
+        // Once push settles, `me` stays warm (DORMANT) while `medical` is ACTIVE.
+        host = settleWarmTabHostAll(host)
+        assertEquals(PageSlotRole.DORMANT, host.slots.first { it.screenKey == "me" }.role)
+        assertEquals(PageSlotRole.ACTIVE, host.slots.first { it.screenKey == "medical" }.role)
+
+        // Push `import` from `medical`, then pop back to `me:sources`.
+        host = reduceWarmTabHost(
+            previous = host,
+            target = NativePageRoute("import", "notices"),
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        host = settleWarmTabHostAll(host)
+        assertNull("Disposed medical must no longer exist in slots", host.slots.firstOrNull { it.screenKey == "medical" })
+        assertEquals(PageSlotRole.ACTIVE, host.slots.first { it.screenKey == "import" }.role)
+
+        // Pop `import` -> `me:sources`: `import` is EXITING on top while warm `me` reveals underneath.
+        host = reduceWarmTabHost(
+            previous = host,
+            target = NativePageRoute("me:sources", "notices"),
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        val exitingImport = host.slots.first { it.screenKey == "import" }
+        val revealingMe = host.slots.first { it.screenKey == "me" }
+        assertEquals(PageSlotRole.EXITING, exitingImport.role)
+        assertEquals(PageSlotRole.ACTIVE, revealingMe.role)
+        assertTrue("Popping subpage must render above revealed warm parent", exitingImport.zIndex > revealingMe.zIndex)
+
+        // As soon as `import` exit completes, `import` is completely disposed from slots!
+        host = settleWarmTabHostExiting(host)
+        assertNull("Transient import must dispose immediately after exit", host.slots.firstOrNull { it.screenKey == "import" })
+        assertEquals(5, host.slots.size)
+        assertEquals(5, host.warmPrimaryRoutes.size)
+    }
+
+    @Test
+    fun warmTabHost_clearsAllWarmSlotsImmediatelyOnResetEpochOrPreviewToggle() {
+        var host = initialWarmTabHostState(NativePageRoute("today", "home"), resetKey = false to 0)
+        for (key in listOf("week", "items", "campus", "me")) {
+            host = settleWarmTabHostAll(
+                reduceWarmTabHost(
+                    previous = host,
+                    target = NativePageRoute(key, "home"),
+                    resetKey = false to 0,
+                    reducedMotion = true,
+                    activeVisual = PageVisual.Rest,
+                    exitingVisual = null,
+                ),
+            )
+        }
+        assertEquals(5, host.warmPrimaryRoutes.size)
+
+        // Sign-out / reset increments shellResetEpoch -> clears all 4 other warm tabs immediately.
+        val afterReset = reduceWarmTabHost(
+            previous = host,
+            target = NativePageRoute("today", "home"),
+            resetKey = false to 1,
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        assertEquals(false to 1, afterReset.resetKey)
+        assertEquals(setOf("today"), afterReset.warmPrimaryRoutes.keys)
+        assertEquals(1, afterReset.slots.size)
+        assertEquals("today", afterReset.slots.single().screenKey)
+        assertFalse(afterReset.transitionPlan.isAnimating)
+    }
+
+    @Test
+    fun staggeredPrewarm_prioritizesNearestNeighborsAndPausesDuringTransitions() {
+        var host = initialWarmTabHostState(NativePageRoute("items", "home"))
+        // Starting from `items` (index 2), nearest neighbors are `week` (1) & `campus` (3), then `today` (0) & `me` (4).
+        val order = mutableListOf<String>()
+        while (true) {
+            val next = nextPrewarmPrimaryRoute(host, defaultCampusView = "notices") ?: break
+            order += next.screenKey
+            host = prewarmPrimaryTab(host, next)
+        }
+        assertEquals(listOf("week", "campus", "today", "me"), order)
+        assertEquals("notices", host.warmPrimaryRoutes.getValue("campus").campusView)
+        assertNull(nextPrewarmPrimaryRoute(host))
+
+        // While a transition is animating, prewarm immediately pauses (returns null).
+        val animatingHost = reduceWarmTabHost(
+            previous = initialWarmTabHostState(NativePageRoute("today", "home")),
+            target = NativePageRoute("week", "home"),
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        assertTrue(animatingHost.transitionPlan.isAnimating)
+        assertNull(nextPrewarmPrimaryRoute(animatingHost))
+
+        // Transient routes (`medical`, `import`) are ignored by prewarmPrimaryTab.
+        val unchanged = prewarmPrimaryTab(
+            initialWarmTabHostState(NativePageRoute("today", "home")),
+            NativePageRoute("medical", "home"),
+        )
+        assertFalse("medical" in unchanged.warmPrimaryRoutes)
+    }
+
+    @Test
+    fun warmSubRouteHelpers_normalizeCampusDeepLinksAndSyncWarmCampusView() {
+        assertEquals("home", normalizeCampusSection("home"))
+        assertEquals("notices", normalizeCampusSection("notices"))
+        assertEquals("life", normalizeCampusSection("bus"))
+        assertEquals("life", normalizeCampusSection("network"))
+        assertEquals("life", normalizeCampusSection("charging"))
+        assertEquals("calendar", normalizeCampusSection("calendar"))
+
+        // When `campus` is already warm in background and outer `campusView` changes via deep-link,
+        // `warmPrimaryRoutes["campus"]` stays synchronized without duplicating slots.
+        var host = initialWarmTabHostState(NativePageRoute("campus", "home"))
+        host = settleWarmTabHostAll(
+            reduceWarmTabHost(
+                previous = host,
+                target = NativePageRoute("today", "home"),
+                reducedMotion = true,
+                activeVisual = PageVisual.Rest,
+                exitingVisual = null,
+            ),
+        )
+        val deepLinked = reduceWarmTabHost(
+            previous = host,
+            target = NativePageRoute("campus:bus", normalizeCampusSection("bus")),
+            reducedMotion = false,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        assertEquals("life", deepLinked.transitionPlan.active.route.campusView)
+        assertEquals("life", deepLinked.warmPrimaryRoutes.getValue("campus").campusView)
     }
 }

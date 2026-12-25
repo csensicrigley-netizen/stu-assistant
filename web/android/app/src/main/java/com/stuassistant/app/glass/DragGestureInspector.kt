@@ -30,12 +30,111 @@ internal enum class DragLockDecision {
 }
 
 /**
+ * Hysteretic tab-crossing detent + stationary dwell-commit state machine shared by Liquid Glass
+ * and Modern tab bars. Kept pure Kotlin so 120–240 Hz sweeps and micro-jitter dwells can be
+ * deterministically verified on JVM.
+ */
+internal class TabScrubSession(
+    private val tabsCount: Int,
+    startSelectedIndex: Int,
+    val dwellCommitMs: Long = TabDragMath.DWELL_COMMIT_MILLIS,
+    private val dwellJitterToleranceTabs: Float = TabDragMath.DWELL_JITTER_TOLERANCE_TABS,
+    private val dwellCommitZoneHalfWidth: Float = TabDragMath.DWELL_COMMIT_ZONE_HALF_WIDTH,
+    private val tickHysteresisTabs: Float = TabDragMath.SCRUB_TICK_HYSTERESIS_TABS,
+) {
+    private val maxIndex: Int = (tabsCount - 1).coerceAtLeast(0)
+    private val clampedStart: Int = startSelectedIndex.coerceIn(0, maxIndex)
+
+    var lastTickIndex: Int = clampedStart
+        private set
+    var lastCommittedIndex: Int = clampedStart
+        private set
+
+    private var anchorDragPos: Float = clampedStart.toFloat()
+    private var anchorTabIndex: Int = clampedStart
+    private var anchorTimeMs: Long = 0L
+    private var active: Boolean = false
+
+    private fun clampPos(pos: Float): Float =
+        if (pos.isFinite()) pos.coerceIn(0f, maxIndex.toFloat()) else clampedStart.toFloat()
+
+    /**
+     * Marks horizontal scrub lock-in and returns true if the cursor immediately locked onto
+     * a different tab than [lastTickIndex] (e.g. scrub started directly on an unselected tab).
+     */
+    fun onDragLocked(initialDragPos: Float, uptimeMillis: Long): Boolean {
+        if (tabsCount <= 1) return false
+        active = true
+        val clamped = clampPos(initialDragPos)
+        val rounded = clamped.roundToInt().coerceIn(0, maxIndex)
+        anchorDragPos = clamped
+        anchorTabIndex = rounded
+        anchorTimeMs = uptimeMillis
+        return if (rounded != lastTickIndex && abs(clamped - rounded) <= (0.5f - tickHysteresisTabs)) {
+            lastTickIndex = rounded
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Processes a continuous drag sample. Returns true strictly once each time the cursor's
+     * hysteretic rounded index crosses to a different tab, preventing boundary chatter.
+     */
+    fun onDragMoved(dragPos: Float, uptimeMillis: Long): Boolean {
+        if (!active || tabsCount <= 1) return false
+        val clamped = clampPos(dragPos)
+        val rounded = clamped.roundToInt().coerceIn(0, maxIndex)
+        if (rounded != anchorTabIndex || abs(clamped - anchorDragPos) > dwellJitterToleranceTabs) {
+            anchorDragPos = clamped
+            anchorTabIndex = rounded
+            anchorTimeMs = uptimeMillis
+        }
+        return if (rounded != lastTickIndex && abs(clamped - rounded) <= (0.5f - tickHysteresisTabs)) {
+            lastTickIndex = rounded
+            true
+        } else {
+            false
+        }
+    }
+
+    /**
+     * Milliseconds remaining until the current stationary hover qualifies for dwell commit,
+     * or [Long.MAX_VALUE] when no dwell commit is eligible (already committed or near border).
+     */
+    fun remainingMillisUntilDwellCommit(nowMillis: Long): Long {
+        if (!active || tabsCount <= 1) return Long.MAX_VALUE
+        val candidate = anchorTabIndex
+        if (candidate == lastCommittedIndex) return Long.MAX_VALUE
+        if (abs(anchorDragPos - candidate) > dwellCommitZoneHalfWidth) return Long.MAX_VALUE
+        val elapsed = (nowMillis - anchorTimeMs).coerceAtLeast(0L)
+        return (dwellCommitMs - elapsed).coerceAtLeast(0L)
+    }
+
+    /**
+     * Atomically consumes a due dwell commit, returning the newly committed tab index `0..maxIndex`
+     * strictly once for that stationary hold, or `-1` if not yet due.
+     */
+    fun pollDwellCommit(nowMillis: Long): Int {
+        if (remainingMillisUntilDwellCommit(nowMillis) != 0L) return -1
+        val committed = anchorTabIndex
+        lastCommittedIndex = committed
+        return committed
+    }
+}
+
+/**
  * Pure gesture geometry and velocity-snap math shared by Liquid Glass and Modern tab bars.
  * Kept Android-runtime-free so it can be unit-tested exhaustively on JVM.
  */
 internal object TabDragMath {
     const val FLICK_VELOCITY_TABS_PER_SEC: Float = 2.0f
     const val VELOCITY_PROJECTION_SECONDS: Float = 0.085f
+    const val DWELL_COMMIT_MILLIS: Long = 115L
+    const val DWELL_JITTER_TOLERANCE_TABS: Float = 0.04f
+    const val DWELL_COMMIT_ZONE_HALF_WIDTH: Float = 0.38f
+    const val SCRUB_TICK_HYSTERESIS_TABS: Float = 0.055f
 
     fun evaluateHorizontalLock(
         totalDx: Float,
@@ -113,6 +212,16 @@ internal object TabDragMath {
         }
     }
 
+    fun logicalVelocityTabsPerSec(
+        velocityPxPerSec: Float,
+        tabWidthPx: Float,
+        isLtr: Boolean,
+    ): Float {
+        if (tabWidthPx <= 0f || !velocityPxPerSec.isFinite()) return 0f
+        val dir = if (isLtr) 1f else -1f
+        return (velocityPxPerSec * dir) / tabWidthPx
+    }
+
     fun resolveDragTargetIndex(
         dragPosition: Float,
         velocityPxPerSec: Float,
@@ -132,8 +241,7 @@ internal object TabDragMath {
         if (tabWidthPx <= 0f || !velocityPxPerSec.isFinite() || !totalDx.isFinite()) {
             return rounded
         }
-        val dir = if (isLtr) 1f else -1f
-        val logicalVelocityTabs = (velocityPxPerSec * dir) / tabWidthPx
+        val logicalVelocityTabs = logicalVelocityTabsPerSec(velocityPxPerSec, tabWidthPx, isLtr)
         if (abs(logicalVelocityTabs) < FLICK_VELOCITY_TABS_PER_SEC) {
             return rounded
         }
@@ -317,4 +425,3 @@ private suspend inline fun AwaitPointerEventScope.awaitDragOrUp(
         }
     }
 }
-

@@ -6,8 +6,12 @@
  */
 package com.stuassistant.app.glass
 
-import androidx.compose.animation.core.Animatable
+import android.os.Build
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.animation.core.EaseOut
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -23,6 +27,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -30,6 +35,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -49,7 +55,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
@@ -71,13 +79,30 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
 
 /** True while composing the hidden offscreen tabsBackdrop pass revealed through the moving lens. */
 internal val LocalLiquidBottomTabAccentPass = staticCompositionLocalOf { false }
+
+internal fun performTabScrubHapticTick(view: View, hapticStrength: Int, reducedMotion: Boolean) {
+    if (reducedMotion || hapticStrength <= 0) return
+    val constant = if (Build.VERSION.SDK_INT >= 34) {
+        HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+    } else {
+        HapticFeedbackConstants.CLOCK_TICK
+    }
+    try {
+        view.performHapticFeedback(constant)
+    } catch (_: RuntimeException) {
+        // Haptic feedback must never interrupt touch handling.
+    }
+}
 
 @Composable
 fun LiquidBottomTabs(
@@ -87,6 +112,10 @@ fun LiquidBottomTabs(
     tabsCount: Int,
     modifier: Modifier = Modifier,
     yieldToVerticalScroll: Boolean = false,
+    hapticStrength: Int = 100,
+    enableDwellCommit: Boolean = !yieldToVerticalScroll,
+    topTouchPadding: Dp = 0.dp,
+    bottomTouchPadding: Dp = 0.dp,
     content: @Composable RowScope.() -> Unit
 ) {
     val safeTabsCount = tabsCount.coerceAtLeast(1)
@@ -98,6 +127,12 @@ fun LiquidBottomTabs(
         Color(0xFFFAFAFA).copy(0.4f), Color(0xFF121212).copy(0.4f), darkProgress,
     )
 
+    val view = LocalView.current
+    val latestHapticStrength by rememberUpdatedState(hapticStrength)
+    val latestEnableDwellCommit by rememberUpdatedState(enableDwellCommit)
+
+    val capsuleShape = remember { Capsule() }
+    val accentTintFilter = remember(accentColor) { ColorFilter.tint(accentColor) }
     val tabsBackdrop = rememberLayerBackdrop()
     val highlightShader = remember {
         if (isRuntimeShaderSupported()) {
@@ -118,6 +153,9 @@ half4 main(float2 coord) {
             null
         }
     }
+    val highlightBrush = remember(highlightShader) {
+        highlightShader?.let { ShaderBrush(it.asComposeShader()) }
+    }
 
     BoxWithConstraints(
         modifier,
@@ -129,13 +167,17 @@ half4 main(float2 coord) {
         val contentWidthPx = (maxWidthPx - paddingPx * 2f).coerceAtLeast(1f)
         val tabWidth = (contentWidthPx / safeTabsCount).coerceAtLeast(1f)
 
-        val offsetAnimation = remember { Animatable(0f) }
-        var offsetJob by remember { mutableStateOf<Job?>(null) }
+        var rawPanelOffsetPx by remember { mutableFloatStateOf(0f) }
+        var offsetReturnJob by remember { mutableStateOf<Job?>(null) }
         val panelOffset by remember(density, maxWidthPx, reducedMotion) {
             derivedStateOf {
-                val fraction = (offsetAnimation.value / maxWidthPx).fastCoerceIn(-1f, 1f)
-                with(density) {
-                    if (reducedMotion) 0f else 4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
+                if (reducedMotion || rawPanelOffsetPx == 0f) {
+                    0f
+                } else {
+                    val fraction = (rawPanelOffsetPx / maxWidthPx).fastCoerceIn(-1f, 1f)
+                    with(density) {
+                        4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
+                    }
                 }
             }
         }
@@ -145,6 +187,28 @@ half4 main(float2 coord) {
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
         val animationScope = rememberCoroutineScope()
         var isDragging by remember(safeTabsCount) { mutableStateOf(false) }
+        var pendingCommittedIndex by remember(safeTabsCount) { mutableStateOf<Int?>(null) }
+
+        fun animatePanelOffsetToZero() {
+            offsetReturnJob?.cancel()
+            if (reducedMotion || rawPanelOffsetPx == 0f) {
+                rawPanelOffsetPx = 0f
+                offsetReturnJob = null
+                return
+            }
+            val initial = rawPanelOffsetPx
+            offsetReturnJob = animationScope.launch {
+                animate(
+                    initialValue = initial,
+                    targetValue = 0f,
+                    animationSpec = spring(1f, 300f, 0.5f),
+                ) { value, _ ->
+                    rawPanelOffsetPx = value
+                }
+                rawPanelOffsetPx = 0f
+            }
+        }
+
         val dampedDragAnimation = remember(animationScope, reducedMotion, tabWidth, isLtr, safeTabsCount) {
             DampedDragAnimation(
                 animationScope = animationScope,
@@ -162,14 +226,27 @@ half4 main(float2 coord) {
             )
         }
 
+        // Only attach pressed highlight/shadow offscreen GraphicsLayers while pressProgress > 0f,
+        // freeing 4 offscreen GPU buffers and shader passes during normal resting page scroll.
+        val isLensElevated by remember(dampedDragAnimation) {
+            derivedStateOf { dampedDragAnimation.pressProgress > 0.001f }
+        }
+
         LaunchedEffect(dampedDragAnimation, safeTabsCount) {
             snapshotFlow { latestSelectedTabIndex().coerceIn(0, safeTabsCount - 1) }
                 .collectLatest { index ->
-                    if (!isDragging) {
-                        val target = index.toFloat()
-                        if (dampedDragAnimation.targetValue != target) {
-                            dampedDragAnimation.animateToValue(target)
-                        }
+                    if (pendingCommittedIndex == index) {
+                        pendingCommittedIndex = null
+                    }
+                    if (isDragging) return@collectLatest
+                    if (pendingCommittedIndex != null) {
+                        // Host recomposition for the just-emitted tab selection is still in flight;
+                        // never yank the settling lens backward to the stale index.
+                        return@collectLatest
+                    }
+                    val target = index.toFloat()
+                    if (dampedDragAnimation.targetValue != target) {
+                        dampedDragAnimation.animateToValue(target)
                     }
                 }
         }
@@ -177,7 +254,7 @@ half4 main(float2 coord) {
         val highlightDrawModifier = Modifier.drawWithContent {
             val progress = dampedDragAnimation.pressProgress
             if (progress > 0f) {
-                if (highlightShader != null) {
+                if (highlightShader != null && highlightBrush != null) {
                     drawRect(
                         Color.White.copy(0.08f * progress),
                         blendMode = BlendMode.Plus
@@ -198,7 +275,7 @@ half4 main(float2 coord) {
                         )
                     }
                     drawRect(
-                        ShaderBrush(highlightShader.asComposeShader()),
+                        highlightBrush,
                         blendMode = BlendMode.Plus
                     )
                 } else {
@@ -211,17 +288,20 @@ half4 main(float2 coord) {
             drawContent()
         }
 
-        // Stationary full-bar gesture host in Initial pass:
-        // - Horizontal drags starting anywhere on the bar (selected OR unselected tab, including
-        //   the 4dp rim) lock and consume events in Initial pass so child clickable cancels cleanly.
-        // - Synchronous drag position + VelocityTracker eliminate async targetValue loss and enable
-        //   crisp flick-to-switch across tabs.
-        // - Plain taps pass unconsumed to child LiquidBottomTab.clickable on Main pass (with a
-        //   Final-pass fallback for taps on the 4dp outer rim).
+        val safeTopTouch = topTouchPadding.coerceAtLeast(0.dp)
+        val safeBottomTouch = bottomTouchPadding.coerceAtLeast(0.dp)
+        val gestureHeight = 64f.dp + safeTopTouch + safeBottomTouch
+
+        // Stationary full-bar gesture host in Initial pass (with optional vertical touch apron for
+        // the floating bottom dock so slightly high/low thumb contacts never fall into dead zones):
+        // - Horizontal drags starting anywhere on the bar lock and drive DampedDragAnimation's
+        //   zero-cancel persistent VSync loop with 0 per-move coroutine churn.
+        // - Crisp subtle scrub ticks fire once per hysteretic tab crossing, and stationary 115ms
+        //   dwells commit the hovered tab without spamming intermediate tabs during fast sweeps.
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(64f.dp)
+                .height(gestureHeight)
                 .pointerInput(
                     dampedDragAnimation,
                     safeTabsCount,
@@ -247,7 +327,9 @@ half4 main(float2 coord) {
                         var lockedHorizontal = false
                         var abortedVertical = false
                         var finished = false
-                        val startSelected = latestSelectedTabIndex().coerceIn(0, safeTabsCount - 1)
+                        val startSelected = (pendingCommittedIndex ?: latestSelectedTabIndex())
+                            .coerceIn(0, safeTabsCount - 1)
+                        pendingCommittedIndex = null
                         val downTab = TabDragMath.tabIndexForX(
                             pointerX = downX,
                             paddingStartPx = paddingPx,
@@ -259,6 +341,13 @@ half4 main(float2 coord) {
                         var dragPos = startSelected.toFloat()
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPosition(down.uptimeMillis, Offset(downX, 0f))
+
+                        val scrubSession = TabScrubSession(
+                            tabsCount = safeTabsCount,
+                            startSelectedIndex = startSelected,
+                        )
+                        val dwellWakeChannel = Channel<Unit>(Channel.CONFLATED)
+                        var dwellJob: Job? = null
 
                         var pressedVisual = false
                         if (startedOnSelected) {
@@ -287,6 +376,8 @@ half4 main(float2 coord) {
                                     }
                                     if (lockedHorizontal) {
                                         change.consume()
+                                        dwellJob?.cancel()
+                                        dwellJob = null
                                         val velocityX = velocityTracker.calculateVelocity().x
                                         val targetIndex = TabDragMath.resolveDragTargetIndex(
                                             dragPosition = dragPos,
@@ -296,31 +387,44 @@ half4 main(float2 coord) {
                                             tabsCount = safeTabsCount,
                                             isLtr = isLtr,
                                         )
-                                        dampedDragAnimation.settleToValue(targetIndex.toFloat())
+                                        val releaseVelocityTabs = TabDragMath.logicalVelocityTabsPerSec(
+                                            velocityPxPerSec = velocityX,
+                                            tabWidthPx = tabWidth,
+                                            isLtr = isLtr,
+                                        )
+                                        val effectiveCommitted = (pendingCommittedIndex ?: latestSelectedTabIndex())
+                                            .coerceIn(0, safeTabsCount - 1)
+                                        if (targetIndex != effectiveCommitted) {
+                                            pendingCommittedIndex = targetIndex
+                                        }
+                                        dampedDragAnimation.settleToValue(
+                                            value = targetIndex.toFloat(),
+                                            initialVelocity = releaseVelocityTabs,
+                                        )
                                         isDragging = false
                                         if (pressedVisual) {
                                             dampedDragAnimation.release()
                                             pressedVisual = false
                                         }
-                                        offsetJob?.cancel()
-                                        offsetJob = animationScope.launch {
-                                            if (reducedMotion) {
-                                                offsetAnimation.snapTo(0f)
-                                            } else {
-                                                offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
-                                            }
-                                        }
-                                        val currentCommitted = latestSelectedTabIndex().coerceIn(0, safeTabsCount - 1)
-                                        if (targetIndex != currentCommitted) {
+                                        animatePanelOffsetToZero()
+                                        if (targetIndex != effectiveCommitted) {
                                             latestOnTabSelected(targetIndex)
+                                        }
+                                        val verifyExpected = pendingCommittedIndex
+                                        if (verifyExpected != null) {
                                             animationScope.launch {
-                                                awaitFrame()
-                                                if (!isDragging) {
+                                                // Wait two Compose frame boundaries so Recomposer has
+                                                // applied state.current before checking for host rejection.
+                                                withFrameNanos { }
+                                                withFrameNanos { }
+                                                if (!isDragging && pendingCommittedIndex == verifyExpected) {
+                                                    pendingCommittedIndex = null
                                                     val actual = latestSelectedTabIndex()
                                                         .coerceIn(0, safeTabsCount - 1)
-                                                        .toFloat()
-                                                    if (dampedDragAnimation.targetValue != actual) {
-                                                        dampedDragAnimation.settleToValue(actual)
+                                                    if (actual != verifyExpected &&
+                                                        dampedDragAnimation.targetValue != actual.toFloat()
+                                                    ) {
+                                                        dampedDragAnimation.settleToValue(actual.toFloat())
                                                     }
                                                 }
                                             }
@@ -334,8 +438,8 @@ half4 main(float2 coord) {
                                             pressedVisual = false
                                         }
                                         val inBounds = finalChange != null &&
-                                            finalChange.position.x in 0f..size.width.toFloat() &&
-                                            finalChange.position.y in 0f..size.height.toFloat()
+                                            finalChange.position.x in -touchSlop..(size.width.toFloat() + touchSlop) &&
+                                            finalChange.position.y in -touchSlop..(size.height.toFloat() + touchSlop)
                                         if (
                                             finalEvent.type == PointerEventType.Release &&
                                             finalChange != null &&
@@ -383,6 +487,8 @@ half4 main(float2 coord) {
                                         DragLockDecision.LOCK_HORIZONTAL -> {
                                             lockedHorizontal = true
                                             isDragging = true
+                                            offsetReturnJob?.cancel()
+                                            offsetReturnJob = null
                                             change.consume()
                                             if (!pressedVisual) {
                                                 dampedDragAnimation.press()
@@ -398,12 +504,36 @@ half4 main(float2 coord) {
                                                 tabsCount = safeTabsCount,
                                                 isLtr = isLtr,
                                             )
-                                            dampedDragAnimation.updateValue(dragPos)
+                                            dampedDragAnimation.beginDrag(
+                                                initialDragValue = dragPos,
+                                                immediateLock = startedOnSelected,
+                                            )
                                             if (!reducedMotion) {
-                                                val targetOffset = totalDx
-                                                offsetJob?.cancel()
-                                                offsetJob = animationScope.launch {
-                                                    offsetAnimation.snapTo(targetOffset)
+                                                rawPanelOffsetPx = totalDx
+                                            }
+                                            if (scrubSession.onDragLocked(dragPos, change.uptimeMillis)) {
+                                                performTabScrubHapticTick(view, latestHapticStrength, reducedMotion)
+                                            }
+                                            if (latestEnableDwellCommit) {
+                                                dwellJob = animationScope.launch {
+                                                    while (isActive && isDragging) {
+                                                        val remaining = scrubSession.remainingMillisUntilDwellCommit(
+                                                            SystemClock.uptimeMillis(),
+                                                        )
+                                                        if (remaining == Long.MAX_VALUE) {
+                                                            dwellWakeChannel.receive()
+                                                        } else if (remaining > 0L) {
+                                                            delay(remaining)
+                                                        } else {
+                                                            val commitIdx = scrubSession.pollDwellCommit(
+                                                                SystemClock.uptimeMillis(),
+                                                            )
+                                                            if (commitIdx >= 0 && isDragging) {
+                                                                pendingCommittedIndex = commitIdx
+                                                                latestOnTabSelected(commitIdx)
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -423,30 +553,28 @@ half4 main(float2 coord) {
                                     )
                                     dampedDragAnimation.updateValue(dragPos)
                                     if (!reducedMotion) {
-                                        val targetOffset = totalDx
-                                        offsetJob?.cancel()
-                                        offsetJob = animationScope.launch {
-                                            offsetAnimation.snapTo(targetOffset)
-                                        }
+                                        rawPanelOffsetPx = totalDx
+                                    }
+                                    if (scrubSession.onDragMoved(dragPos, change.uptimeMillis)) {
+                                        performTabScrubHapticTick(view, latestHapticStrength, reducedMotion)
+                                    }
+                                    if (dwellJob != null) {
+                                        dwellWakeChannel.trySend(Unit)
                                     }
                                 }
                             }
                         } finally {
+                            dwellJob?.cancel()
+                            dwellJob = null
                             if (!finished) {
                                 isDragging = false
+                                pendingCommittedIndex = null
                                 if (lockedHorizontal) {
                                     val actual = latestSelectedTabIndex()
                                         .coerceIn(0, safeTabsCount - 1)
                                         .toFloat()
                                     dampedDragAnimation.settleToValue(actual)
-                                    offsetJob?.cancel()
-                                    offsetJob = animationScope.launch {
-                                        if (reducedMotion) {
-                                            offsetAnimation.snapTo(0f)
-                                        } else {
-                                            offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
-                                        }
-                                    }
+                                    animatePanelOffsetToZero()
                                 }
                                 if (pressedVisual) {
                                     dampedDragAnimation.release()
@@ -455,140 +583,169 @@ half4 main(float2 coord) {
                         }
                     }
                 },
-            contentAlignment = Alignment.CenterStart,
+            contentAlignment = Alignment.TopStart,
         ) {
-            // Layer 1 (z-order bottom): hidden offscreen accent-tinted capture layer for the moving
-            // lens. Placed beneath the visible row and non-focusable so it never intercepts clicks
-            // or keyboard focus while still recording into tabsBackdrop before the lens draws.
-            CompositionLocalProvider(
-                LocalLiquidBottomTabScale provides {
-                    if (reducedMotion) 1f else lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
-                },
-                LocalLiquidBottomTabAccentPass provides true,
+            Box(
+                modifier = Modifier
+                    .padding(top = safeTopTouch, bottom = safeBottomTouch)
+                    .fillMaxWidth()
+                    .height(64f.dp),
+                contentAlignment = Alignment.CenterStart,
             ) {
+                // Layer 1 (z-order bottom): hidden offscreen accent-tinted capture layer for the moving
+                // lens. Placed beneath the visible row and non-focusable so it never intercepts clicks
+                // or keyboard focus while still recording into tabsBackdrop before the lens draws.
+                CompositionLocalProvider(
+                    LocalLiquidBottomTabScale provides {
+                        if (reducedMotion) 1f else lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
+                    },
+                    LocalLiquidBottomTabAccentPass provides true,
+                ) {
+                    Row(
+                        Modifier
+                            .clearAndSetSemantics {}
+                            .focusProperties { onEnter = { cancelFocusChange() } }
+                            .alpha(0f)
+                            .layerBackdrop(tabsBackdrop)
+                            .graphicsLayer {
+                                translationX = panelOffset
+                            }
+                            .drawBackdrop(
+                                backdrop = backdrop,
+                                shape = { capsuleShape },
+                                effects = {
+                                    val progress = dampedDragAnimation.pressProgress
+                                    vibrancy()
+                                    blur(8f.dp.toPx())
+                                    if (progress > 0f) {
+                                        lens(
+                                            24f.dp.toPx() * progress,
+                                            24f.dp.toPx() * progress
+                                        )
+                                    }
+                                },
+                                highlight = if (isLensElevated) {
+                                    {
+                                        val progress = dampedDragAnimation.pressProgress
+                                        Highlight.Default.copy(alpha = progress)
+                                    }
+                                } else {
+                                    null
+                                },
+                                onDrawSurface = { drawRect(containerColor) }
+                            )
+                            .then(highlightDrawModifier)
+                            .height(56f.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 4f.dp)
+                            .graphicsLayer(colorFilter = accentTintFilter),
+                        verticalAlignment = Alignment.CenterVertically,
+                        content = content
+                    )
+                }
+
+                // Layer 2 (z-order middle): visible dock container and real interactive tab buttons.
                 Row(
                     Modifier
-                        .clearAndSetSemantics {}
-                        .focusProperties { onEnter = { cancelFocusChange() } }
-                        .alpha(0f)
-                        .layerBackdrop(tabsBackdrop)
                         .graphicsLayer {
                             translationX = panelOffset
                         }
                         .drawBackdrop(
                             backdrop = backdrop,
-                            shape = { Capsule() },
+                            shape = { capsuleShape },
                             effects = {
-                                val progress = dampedDragAnimation.pressProgress
                                 vibrancy()
                                 blur(8f.dp.toPx())
-                                lens(
-                                    24f.dp.toPx() * progress,
-                                    24f.dp.toPx() * progress
-                                )
+                                lens(24f.dp.toPx(), 24f.dp.toPx())
                             },
-                            highlight = {
+                            layerBlock = {
                                 val progress = dampedDragAnimation.pressProgress
-                                Highlight.Default.copy(alpha = progress)
+                                val scale = if (reducedMotion) 1f else lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
+                                scaleX = scale
+                                scaleY = scale
                             },
                             onDrawSurface = { drawRect(containerColor) }
                         )
                         .then(highlightDrawModifier)
-                        .height(56f.dp)
+                        .height(64f.dp)
                         .fillMaxWidth()
-                        .padding(horizontal = 4f.dp)
-                        .graphicsLayer(colorFilter = ColorFilter.tint(accentColor)),
+                        .padding(4f.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     content = content
                 )
-            }
 
-            // Layer 2 (z-order middle): visible dock container and real interactive tab buttons.
-            Row(
-                Modifier
-                    .graphicsLayer {
-                        translationX = panelOffset
-                    }
-                    .drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { Capsule() },
-                        effects = {
-                            vibrancy()
-                            blur(8f.dp.toPx())
-                            lens(24f.dp.toPx(), 24f.dp.toPx())
-                        },
-                        layerBlock = {
-                            val progress = dampedDragAnimation.pressProgress
-                            val scale = if (reducedMotion) 1f else lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
-                            scaleX = scale
-                            scaleY = scale
-                        },
-                        onDrawSurface = { drawRect(containerColor) }
-                    )
-                    .then(highlightDrawModifier)
-                    .height(64f.dp)
-                    .fillMaxWidth()
-                    .padding(4f.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                content = content
-            )
-
-            // Layer 3 (z-order top): draw-only moving refractive glass lens (pointer events pass
-            // straight through to the stationary full-bar gesture host and visible tab buttons).
-            Box(
-                Modifier
-                    .padding(horizontal = 4f.dp)
-                    .graphicsLayer {
-                        translationX =
-                            if (isLtr) dampedDragAnimation.value * tabWidth + panelOffset
-                            else -dampedDragAnimation.value * tabWidth + panelOffset
-                    }
-                    .drawBackdrop(
-                        backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
-                        shape = { Capsule() },
-                        effects = {
-                            val progress = dampedDragAnimation.pressProgress
-                            lens(
-                                10f.dp.toPx() * progress,
-                                14f.dp.toPx() * progress,
-                                chromaticAberration = true
-                            )
-                        },
-                        highlight = {
-                            val progress = dampedDragAnimation.pressProgress
-                            Highlight.Default.copy(alpha = progress)
-                        },
-                        shadow = {
-                            val progress = dampedDragAnimation.pressProgress
-                            Shadow(alpha = progress)
-                        },
-                        innerShadow = {
-                            val progress = dampedDragAnimation.pressProgress
-                            InnerShadow(
-                                radius = 8f.dp * progress,
-                                alpha = progress
-                            )
-                        },
-                        layerBlock = {
-                            scaleX = dampedDragAnimation.scaleX
-                            scaleY = dampedDragAnimation.scaleY
-                            val velocity = if (reducedMotion) 0f else dampedDragAnimation.velocity / 10f
-                            scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-                            scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
-                        },
-                        onDrawSurface = {
-                            val progress = dampedDragAnimation.pressProgress
-                            drawRect(
-                                lerp(Color.Black, Color.White, darkProgress).copy(0.1f),
-                                alpha = 1f - progress
-                            )
-                            drawRect(Color.Black.copy(alpha = 0.03f * progress))
+                // Layer 3 (z-order top): draw-only moving refractive glass lens (pointer events pass
+                // straight through to the stationary full-bar gesture host and visible tab buttons).
+                Box(
+                    Modifier
+                        .padding(horizontal = 4f.dp)
+                        .graphicsLayer {
+                            translationX =
+                                if (isLtr) dampedDragAnimation.value * tabWidth + panelOffset
+                                else -dampedDragAnimation.value * tabWidth + panelOffset
                         }
-                    )
-                    .height(56f.dp)
-                    .fillMaxWidth(1f / safeTabsCount)
-            )
+                        .drawBackdrop(
+                            backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
+                            shape = { capsuleShape },
+                            effects = {
+                                val progress = dampedDragAnimation.pressProgress
+                                if (progress > 0f) {
+                                    lens(
+                                        10f.dp.toPx() * progress,
+                                        14f.dp.toPx() * progress,
+                                        chromaticAberration = true
+                                    )
+                                }
+                            },
+                            highlight = if (isLensElevated) {
+                                {
+                                    val progress = dampedDragAnimation.pressProgress
+                                    Highlight.Default.copy(alpha = progress)
+                                }
+                            } else {
+                                null
+                            },
+                            shadow = if (isLensElevated) {
+                                {
+                                    val progress = dampedDragAnimation.pressProgress
+                                    Shadow(alpha = progress)
+                                }
+                            } else {
+                                null
+                            },
+                            innerShadow = if (isLensElevated) {
+                                {
+                                    val progress = dampedDragAnimation.pressProgress
+                                    InnerShadow(
+                                        radius = 8f.dp * progress,
+                                        alpha = progress
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            layerBlock = {
+                                scaleX = dampedDragAnimation.scaleX
+                                scaleY = dampedDragAnimation.scaleY
+                                val velocity = if (reducedMotion) 0f else dampedDragAnimation.velocity / 10f
+                                scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
+                                scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                            },
+                            onDrawSurface = {
+                                val progress = dampedDragAnimation.pressProgress
+                                drawRect(
+                                    lerp(Color.Black, Color.White, darkProgress).copy(0.1f),
+                                    alpha = 1f - progress
+                                )
+                                if (progress > 0f) {
+                                    drawRect(Color.Black.copy(alpha = 0.03f * progress))
+                                }
+                            }
+                        )
+                        .height(56f.dp)
+                        .fillMaxWidth(1f / safeTabsCount)
+                )
+            }
         }
     }
 }
-

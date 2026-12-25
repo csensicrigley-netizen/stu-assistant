@@ -135,7 +135,9 @@ fun NativeCalendarItemsScreen(
     onConnect: () -> Unit,
     route: String = "items",
     cachedRecords: MutableState<List<JSONObject>?>? = null,
+    onRouteChange: (String) -> Unit = {},
 ) {
+    val pageActive = LocalNativePageActive.current
     var records by remember(s.preview) {
         mutableStateOf(
             if (s.preview) {
@@ -145,6 +147,10 @@ fun NativeCalendarItemsScreen(
             },
         )
     }
+    var lastLoadedRevision by remember(s.preview) {
+        mutableLongStateOf(if (!s.preview && cachedRecords?.value != null) s.calendarRevision else -1L)
+    }
+    var plansLoaded by remember(s.preview) { mutableStateOf(false) }
     var error by remember(s.preview) { mutableStateOf<String?>(null) }
     var pendingWrites by remember(s.preview) { mutableIntStateOf(0) }
     var busyPlans by remember(s.preview) { mutableStateOf<Set<String>>(emptySet()) }
@@ -156,20 +162,38 @@ fun NativeCalendarItemsScreen(
         if (!s.preview) cachedRecords?.value = next
     }
 
-    LaunchedEffect(s.calendarRevision, s.preview, pendingWrites == 0) {
+    LaunchedEffect(cachedRecords?.value, s.preview) {
         if (!s.preview && pendingWrites == 0) {
-            try {
-                val loaded = store.calendarItems()
-                if (pendingWrites == 0) publishRecords(loaded)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (e: Exception) {
-                error = e.message
+            cachedRecords?.value?.let { preloaded ->
+                records = preloaded
+                if (lastLoadedRevision < 0L) lastLoadedRevision = s.calendarRevision
             }
         }
     }
-    LaunchedEffect(s.preview) {
-        if (!s.preview) runCatching { store.loadPlans() }
+
+    LaunchedEffect(s.calendarRevision, s.preview, pendingWrites == 0, pageActive) {
+        if (!s.preview && pendingWrites == 0) {
+            val needReload = lastLoadedRevision != s.calendarRevision || (pageActive && cachedRecords?.value == null)
+            if (needReload && (pageActive || lastLoadedRevision >= 0L)) {
+                try {
+                    val loaded = store.calendarItems()
+                    if (pendingWrites == 0) {
+                        lastLoadedRevision = s.calendarRevision
+                        publishRecords(loaded)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Exception) {
+                    error = e.message
+                }
+            }
+        }
+    }
+    LaunchedEffect(s.preview, pageActive) {
+        if (!s.preview && pageActive && !plansLoaded) {
+            plansLoaded = true
+            runCatching { store.loadPlans() }
+        }
     }
 
     fun persistCalendar(write: suspend (String) -> Unit) {
@@ -196,6 +220,7 @@ fun NativeCalendarItemsScreen(
             records = records,
             initialRoute = route,
             error = error,
+            onRouteChange = onRouteChange,
             onOpenAiComposer = { draft -> if (s.preview) onConnect() else openAiComposer(draft) },
             onSetRecordDone = { id, done ->
                 publishRecords(
@@ -272,6 +297,7 @@ internal fun NativeItemsPage(
     initialEditingId: String? = null,
     initialAcadOpen: Boolean = initialRoute.substringAfter(':', "") == "academic",
     error: String? = null,
+    onRouteChange: (String) -> Unit = {},
     onAdd: (() -> Unit)? = null,
     onOpenAiComposer: ((CalendarComposerDraft) -> Unit)? = null,
     onSetRecordDone: (String, Boolean) -> Unit,
@@ -287,20 +313,24 @@ internal fun NativeItemsPage(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val palette = LocalNativePalette.current
     val reduced = LocalLiquidGlassReducedMotion.current
+    val pageActive = LocalNativePageActive.current
+    val pageVisible = LocalNativePageVisible.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val tick = nSelectionFeedback()
     val submitHaptic = nHapticFeedback(NativeButtonHaptic.Submit.release)
 
     var now by remember { mutableStateOf(AcademicClock.moment()) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(pageActive) {
+        if (!pageActive) return@LaunchedEffect
         while (true) {
             now = AcademicClock.moment()
             delay(30_000L)
         }
     }
 
-    val initialScope = when (initialRoute.substringAfter(':', "")) {
+    val routeSuffix = initialRoute.substringAfter(':', "")
+    val initialScope = when (routeSuffix) {
         "school" -> "school"
         "inbox" -> "inbox"
         else -> "schedule"
@@ -312,21 +342,96 @@ internal fun NativeItemsPage(
     val dateWindow = remember(now.date, earliestDate, latestDate) {
         ItemsDateWindow(now.date, earliestDate, latestDate)
     }
-    var currentScope by rememberSaveable { mutableStateOf(initialScope) }
-    var isGrid by rememberSaveable { mutableStateOf(initialGrid) }
+    var savedScope by rememberSaveable { mutableStateOf(initialScope) }
+    var savedIsGrid by rememberSaveable { mutableStateOf(initialGrid) }
     var calCols by rememberSaveable { mutableIntStateOf(3) }
     var focusedDate by rememberSaveable { mutableStateOf(s.calendarFocusDate ?: now.date) }
     var pendingFocus by remember { mutableStateOf<String?>(null) }
     var monthOpen by remember { mutableStateOf(false) }
     var scaleMenuOpen by remember { mutableStateOf(false) }
-    var acadOpen by rememberSaveable { mutableStateOf(initialAcadOpen) }
+    var savedAcadOpen by rememberSaveable { mutableStateOf(initialAcadOpen) }
     var handledCalendarBatch by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastExternalFocusDate by rememberSaveable { mutableStateOf(s.calendarFocusDate) }
+    var lastAppliedRoute by rememberSaveable { mutableStateOf(initialRoute) }
+    var wasPageActive by remember { mutableStateOf(pageActive) }
 
-    // Update scope when navigated via e.g. Today screen's "全部作业"
-    LaunchedEffect(initialRoute) {
-        when (initialRoute.substringAfter(':', "")) {
-            "school" -> currentScope = "school"
-            "inbox" -> currentScope = "inbox"
+    // Synchronously resolve explicit `items:<subroute>` deep-links on Frame 1 (including warm
+    // re-entry when `items` was previously navigated away from), preventing a stale Frame 1 flash
+    // or double-layered scope transition while the outer tab is sliding in.
+    val pendingExternalRoute = routeSuffix.isNotEmpty() &&
+        (initialRoute != lastAppliedRoute || (pageActive && !wasPageActive))
+    val currentScope = when {
+        !pendingExternalRoute -> savedScope
+        routeSuffix == "school" -> "school"
+        routeSuffix == "inbox" -> "inbox"
+        routeSuffix == "schedule" || routeSuffix == "grid" -> "schedule"
+        else -> savedScope
+    }
+    val isGrid = when {
+        !pendingExternalRoute -> savedIsGrid
+        routeSuffix == "grid" -> true
+        routeSuffix == "schedule" -> false
+        else -> savedIsGrid
+    }
+    val acadOpen = when {
+        !pendingExternalRoute -> savedAcadOpen
+        routeSuffix == "academic" -> true
+        routeSuffix in setOf("school", "inbox", "schedule", "grid") -> false
+        else -> savedAcadOpen
+    }
+
+    fun updateScopeInternal(next: String, clearSubRoute: Boolean = true) {
+        savedScope = next
+        if (clearSubRoute) {
+            lastAppliedRoute = "items"
+            onRouteChange("items")
+        }
+    }
+
+    fun updateGridInternal(next: Boolean) {
+        savedIsGrid = next
+        lastAppliedRoute = "items"
+        onRouteChange("items")
+    }
+
+    fun updateAcadInternal(next: Boolean) {
+        savedAcadOpen = next
+        lastAppliedRoute = "items"
+        onRouteChange("items")
+    }
+
+    LaunchedEffect(initialRoute, pageActive) {
+        val reentering = pageActive && !wasPageActive
+        wasPageActive = pageActive
+        if (routeSuffix.isNotEmpty() && (initialRoute != lastAppliedRoute || reentering)) {
+            when (routeSuffix) {
+                "school" -> {
+                    savedScope = "school"
+                    savedAcadOpen = false
+                }
+                "inbox" -> {
+                    savedScope = "inbox"
+                    savedAcadOpen = false
+                }
+                "schedule" -> {
+                    savedScope = "schedule"
+                    savedIsGrid = false
+                    savedAcadOpen = false
+                }
+                "grid" -> {
+                    savedScope = "schedule"
+                    savedIsGrid = true
+                    savedAcadOpen = false
+                }
+                "academic" -> {
+                    savedAcadOpen = true
+                }
+            }
+            monthOpen = false
+            scaleMenuOpen = false
+        }
+        if (initialRoute != lastAppliedRoute) {
+            lastAppliedRoute = initialRoute
         }
     }
 
@@ -572,7 +677,7 @@ internal fun NativeItemsPage(
 
     fun jumpToDate(date: String) {
         val idx = dateWindow.indexOf(date)
-        currentScope = "schedule"
+        updateScopeInternal("schedule", clearSubRoute = false)
         monthOpen = false
         scaleMenuOpen = false
         if (idx < 0) {
@@ -609,11 +714,16 @@ internal fun NativeItemsPage(
         calOffset = ItemsCalendarMath.offsetForDayIndex(idx, calCols, dateWindow.totalDays)
         pendingFocus = null
     }
-    LaunchedEffect(s.calendarLastBatch) {
-        val batch = s.calendarLastBatch ?: return@LaunchedEffect
-        if (batch != handledCalendarBatch) {
+    LaunchedEffect(s.calendarLastBatch, s.calendarFocusDate) {
+        val batch = s.calendarLastBatch
+        val extDate = s.calendarFocusDate
+        if (batch != null && batch != handledCalendarBatch) {
             handledCalendarBatch = batch
-            s.calendarFocusDate?.let { jumpToDate(it) }
+            lastExternalFocusDate = extDate
+            extDate?.let { jumpToDate(it) }
+        } else if (extDate != lastExternalFocusDate) {
+            lastExternalFocusDate = extDate
+            extDate?.let { jumpToDate(it) }
         }
     }
 
@@ -726,7 +836,7 @@ internal fun NativeItemsPage(
         val revTitle = "${ex.title.substringBefore('·').trim()} 考前复习"
         val existing = models.firstOrNull { it.title == revTitle }
         if (existing != null && existing.isScheduled) {
-            acadOpen = false
+            updateAcadInternal(false)
             jumpToDate(existing.date!!)
             editingId = existing.id
             return
@@ -740,7 +850,7 @@ internal fun NativeItemsPage(
         val slot = ItemsSmartScheduler.findFreeSlot(90, 14 * 60, busy, start, end)
             ?: ItemsSmartScheduler.findFreeSlot(60, 19 * 60, busy, start, end)
             ?: run {
-                acadOpen = false
+                updateAcadInternal(false)
                 showToast("考前暂无可自动安排的空档")
                 return
             }
@@ -756,7 +866,7 @@ internal fun NativeItemsPage(
         workingRecords = workingRecords + rec
         onUpsertRecord(rec, null)
         submitHaptic()
-        acadOpen = false
+        updateAcadInternal(false)
         jumpToDate(targetDate)
         showToast("已排入复习：${AcademicClock.slash(targetDate)} ${AcademicClock.clock(slot.first)}") {
             workingRecords = workingRecords.filterNot { it.optString("id") == createdId }
@@ -830,10 +940,15 @@ internal fun NativeItemsPage(
         else acadProgress.animateTo(if (acadOpen) 1f else 0f, spring(dampingRatio = 1.0f, stiffness = 460f, visibilityThreshold = 0.001f))
     }
 
-    // Clean Backdrop graph: baseBackdrop -> itemsContentBackdrop -> itemsChromeBackdrop (overlays ONLY)
+    // Clean Backdrop graph: release `itemsContentBackdrop` when dormant (`!pageVisible`) so a
+    // warm dormant Items tab holds zero GPU GraphicsLayer / RenderNode VRAM.
     val baseBackdrop = LocalNativeBackdrop.current
-    val itemsContentBackdrop = rememberLayerBackdrop()
-    val itemsChromeBackdrop = rememberCombinedBackdrop(baseBackdrop, itemsContentBackdrop)
+    val itemsContentBackdrop = if (pageVisible) rememberLayerBackdrop() else null
+    val itemsChromeBackdrop = if (itemsContentBackdrop != null) {
+        rememberCombinedBackdrop(baseBackdrop, itemsContentBackdrop)
+    } else {
+        baseBackdrop
+    }
     var itemsLayerCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var scaleButtonCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var scaleAnchorBounds by remember { mutableStateOf<Rect?>(null) }
@@ -862,11 +977,21 @@ internal fun NativeItemsPage(
                 }
                 .graphicsLayer {
                     val p = academicProgress
-                    translationX = -28.dp.toPx() * p
-                    val sc = 1f - 0.035f * p
-                    scaleX = sc
-                    scaleY = sc
-                    alpha = 1f - 0.48f * p
+                    if (p <= 0.0005f) {
+                        translationX = 0f
+                        translationY = 0f
+                        scaleX = 1f
+                        scaleY = 1f
+                        alpha = 1f
+                    } else {
+                        translationX = -28.dp.toPx() * p
+                        translationY = 0f
+                        val sc = 1f - 0.035f * p
+                        scaleX = sc
+                        scaleY = sc
+                        alpha = 1f - 0.48f * p
+                    }
+                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Auto
                 }
                 .then(if (acadOpen) Modifier.clearAndSetSemantics {} else Modifier),
         ) {
@@ -874,7 +999,13 @@ internal fun NativeItemsPage(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .layerBackdrop(itemsContentBackdrop),
+                    .then(
+                        if (itemsContentBackdrop != null) {
+                            Modifier.layerBackdrop(itemsContentBackdrop)
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 if (!error.isNullOrBlank()) {
                     Box(Modifier.padding(top = headerHeightDp + 8.dp, start = 16.dp, end = 16.dp).zIndex(2f)) {
@@ -889,7 +1020,14 @@ internal fun NativeItemsPage(
                 }
                 AnimatedContent(
                     targetState = paneKey,
-                    transitionSpec = { itemsPaneTransition(initialState, targetState, reduced, density.density) },
+                    transitionSpec = {
+                        itemsPaneTransition(
+                            initialState,
+                            targetState,
+                            reduced || !pageVisible || pendingExternalRoute,
+                            density.density,
+                        )
+                    },
                     modifier = Modifier.fillMaxSize(),
                     label = "items-pane",
                 ) { pane ->
@@ -970,7 +1108,7 @@ internal fun NativeItemsPage(
                                     onTapCourse = { block, d -> contextModal = ItemsContextModal.Course(block, d) },
                                     onTapHomework = { t -> contextModal = ItemsContextModal.Homework(t) },
                                     onTapDayAllDay = { d -> contextModal = ItemsContextModal.AllDay(d) },
-                                    onTapExam = { acadOpen = true },
+                                    onTapExam = { updateAcadInternal(true) },
                                     onTapEmptySlot = { d, startMin -> openQuickAddForSlot(d, startMin, (startMin + 60).coerceAtMost(ITEMS_GRID_END_MIN), false) },
                                     onCommitItemMove = { item, newDate, startMin, endMin, isResize, snapOff ->
                                         val nextDraft = ItemsDrafts.setTimed(item.rawDraft, newDate, startMin, endMin)
@@ -1024,7 +1162,7 @@ internal fun NativeItemsPage(
                                             onTapTask = { contextModal = ItemsContextModal.Homework(it) },
                                             onTapCourse = { block, cd -> contextModal = ItemsContextModal.Course(block, cd) },
                                             onTapItem = { editingId = it.id },
-                                            onTapExam = { acadOpen = true },
+                                            onTapExam = { updateAcadInternal(true) },
                                             onTapGapAdd = { start, end -> openQuickAddForSlot(d, start, end, false) },
                                             onJumpDay = { nextD -> jumpToDate(nextD) },
                                             nowMs = now.ms,
@@ -1071,7 +1209,7 @@ internal fun NativeItemsPage(
                 dayUrgency = dayUrgency,
                 onSelectScope = { nextScope ->
                     cancelGridNavigation()
-                    currentScope = nextScope
+                    updateScopeInternal(nextScope)
                     monthOpen = false
                     scaleMenuOpen = false
                     editingId = null
@@ -1079,7 +1217,7 @@ internal fun NativeItemsPage(
                     updateLivePill(null)
                 },
                 onToggleView = {
-                    if (currentScope != "schedule") currentScope = "schedule"
+                    if (currentScope != "schedule") updateScopeInternal("schedule")
                     monthOpen = false
                     scaleMenuOpen = false
                     editingId = null
@@ -1098,7 +1236,7 @@ internal fun NativeItemsPage(
                         calColsF = calCols.toFloat()
                         calOffset = ItemsCalendarMath.offsetForDayIndex(idx, calCols, dateWindow.totalDays)
                     }
-                    isGrid = nextGrid
+                    updateGridInternal(nextGrid)
                 },
                 onToggleMonthDrawer = {
                     scaleMenuOpen = false
@@ -1110,7 +1248,7 @@ internal fun NativeItemsPage(
                     contextModal = null
                     monthOpen = false
                     scaleMenuOpen = false
-                    acadOpen = true
+                    updateAcadInternal(true)
                 },
                 onSelectDate = { d -> jumpToDate(d) },
                 onToggleScaleMenu = { scaleMenuOpen = !scaleMenuOpen },
@@ -1358,7 +1496,7 @@ internal fun NativeItemsPage(
                         jumpToDate(date)
                         showToast("已保存到 ${AcademicClock.monthDay(date)}${startMin?.let { " ${AcademicClock.clock(it)}" } ?: " 全天"}")
                     } else {
-                        currentScope = "inbox"
+                        updateScopeInternal("inbox", clearSubRoute = false)
                         showToast("已存入待安排")
                     }
                 },
@@ -1381,20 +1519,20 @@ internal fun NativeItemsPage(
                 now = now,
                 onClose = {
                     acadDragProgress = null
-                    acadOpen = false
+                    updateAcadInternal(false)
                 },
                 onDragFraction = { acadDragProgress = it },
                 onReleaseSwipe = { shouldClose ->
                     scope.launch {
                         acadDragProgress?.let { acadProgress.snapTo(it) }
                         acadDragProgress = null
-                        if (shouldClose) acadOpen = false
+                        if (shouldClose) updateAcadInternal(false)
                         else if (reduced) acadProgress.snapTo(1f)
                         else acadProgress.animateTo(1f, spring(dampingRatio = 1.0f, stiffness = 460f, visibilityThreshold = 0.001f))
                     }
                 },
                 onJumpToExamDate = { date ->
-                    acadOpen = false
+                    updateAcadInternal(false)
                     jumpToDate(date)
                 },
                 onScheduleExamReview = ::scheduleExamReview,

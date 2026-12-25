@@ -402,21 +402,29 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
         transitionSpec = {
             when {
                 reducedMotion -> snap()
-                targetState == EnterExitState.Visible -> spring(dampingRatio = 1.0f, stiffness = 420f)
-                else -> tween(durationMillis = 200, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))
+                targetState == EnterExitState.Visible -> spring(
+                    dampingRatio = 1.0f,
+                    stiffness = 480f,
+                    visibilityThreshold = 0.0005f,
+                )
+                else -> tween(durationMillis = 190, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))
             }
         },
         label = "sheet slide",
     ) { if (it == EnterExitState.Visible) 1f else 0f }
     val scrimProgress = transition.animateFloat(
-        transitionSpec = { if (reducedMotion) snap() else tween(200) }, label = "sheet scrim",
+        transitionSpec = { if (reducedMotion) snap() else tween(190) }, label = "sheet scrim",
     ) { if (it == EnterExitState.Visible) 1f else 0f }
     val displayedScrim = remember(scrimProgress, drag) {
         derivedStateOf { scrimProgress.value * drag.scrimFraction }
     }
     SideEffect { entry.scrimProgress = displayedScrim }
+    val sheetAnimating = !visibility.isIdle || drag.offsetPx > 0.5f
     BoxWithConstraints(
-        Modifier.fillMaxSize().then(if (active) Modifier else Modifier.clearAndSetSemantics {}.blockSheetPointers()),
+        Modifier
+            .fillMaxSize()
+            .preferredFrameRate(if (sheetAnimating) FrameRateCategory.High else FrameRateCategory.Default)
+            .then(if (active) Modifier else Modifier.clearAndSetSemantics {}.blockSheetPointers()),
     ) {
         Box(
             Modifier.fillMaxSize()
@@ -434,7 +442,11 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
                 backdrop,
                 modifier = Modifier.align(Alignment.BottomCenter)
                     // Include IME padding in the layer's own-height exit distance.
-                    .graphicsLayer { translationY = (1f - panelProgress.coerceIn(0f, 1f)) * size.height + drag.offsetPx }
+                    .graphicsLayer {
+                        val y = (1f - panelProgress.coerceIn(0f, 1f)) * size.height + drag.offsetPx
+                        translationY = if (kotlin.math.abs(y) < 0.05f) 0f else y
+                        compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Auto
+                    }
                     .imePadding()
                     .widthIn(max = 600.dp).fillMaxWidth().heightIn(max = maxHeight * .88f)
                     .focusProperties {

@@ -19,17 +19,28 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
+import kotlin.math.abs
 
 internal object NativeMotion {
     const val PressCard: Float = 0.03f
     const val PressRow: Float = 0.02f
     const val PressIcon: Float = 0.12f
     const val PressCell: Float = 0.06f
+
+    /** Critically-damped lateral tab switch stiffness (~155–170ms perceptual settle, 0% overshoot). */
+    const val TabSwitchStiffness: Float = 800.0f
+
+    /** Critically-damped hierarchical push/pop stiffness (~170–185ms perceptual settle, 0% overshoot). */
+    const val SubpageSwitchStiffness: Float = 680.0f
+
+    /** Critically-damped intra-screen directional step stiffness. */
+    const val DirectionalStepStiffness: Float = 680.0f
 
     private val FastOutSlowIn: Easing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
     private val ExitCurve: Easing = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
@@ -50,7 +61,16 @@ internal object NativeMotion {
         spring(dampingRatio = 0.86f, stiffness = 360.0f, visibilityThreshold = visibilityThreshold)
 
     fun <T> page(visibilityThreshold: T? = null): SpringSpec<T> =
-        spring(dampingRatio = 1.0f, stiffness = 420.0f, visibilityThreshold = visibilityThreshold)
+        spring(dampingRatio = 1.0f, stiffness = SubpageSwitchStiffness, visibilityThreshold = visibilityThreshold)
+
+    fun <T> tabTransition(visibilityThreshold: T? = null): SpringSpec<T> =
+        spring(dampingRatio = 1.0f, stiffness = TabSwitchStiffness, visibilityThreshold = visibilityThreshold)
+
+    fun <T> subpageTransition(visibilityThreshold: T? = null): SpringSpec<T> =
+        spring(dampingRatio = 1.0f, stiffness = SubpageSwitchStiffness, visibilityThreshold = visibilityThreshold)
+
+    fun <T> directionalStep(visibilityThreshold: T? = null): SpringSpec<T> =
+        spring(dampingRatio = 1.0f, stiffness = DirectionalStepStiffness, visibilityThreshold = visibilityThreshold)
 
     fun <T> dialog(visibilityThreshold: T? = null): SpringSpec<T> =
         spring(dampingRatio = 0.8f, stiffness = 440.0f, visibilityThreshold = visibilityThreshold)
@@ -62,7 +82,7 @@ internal object NativeMotion {
         spring(dampingRatio = 1.0f, stiffness = 500.0f, visibilityThreshold = IntSize(1, 1))
 
     fun enterOffset(): SpringSpec<IntOffset> =
-        spring(dampingRatio = 1.0f, stiffness = 460.0f, visibilityThreshold = IntOffset(1, 1))
+        spring(dampingRatio = 1.0f, stiffness = 480.0f, visibilityThreshold = IntOffset(1, 1))
 
     fun fadeIn(durationMillis: Int = 180): EnterTransition =
         fadeIn(animationSpec = tween(durationMillis = durationMillis, easing = FastOutSlowIn))
@@ -100,6 +120,12 @@ internal fun rememberPressScale(
 internal fun Modifier.nativeScale(scale: State<Float>): Modifier =
     graphicsLayer {
         val v = scale.value
-        scaleX = v
-        scaleY = v
+        if (abs(v - 1f) < 0.0005f) {
+            scaleX = 1f
+            scaleY = 1f
+        } else {
+            scaleX = v
+            scaleY = v
+        }
+        compositingStrategy = CompositingStrategy.Auto
     }

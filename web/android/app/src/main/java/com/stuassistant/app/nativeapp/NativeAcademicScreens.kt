@@ -103,8 +103,10 @@ import kotlin.random.Random
 
 @Composable
 private fun academicNow(interval: Long = 30_000): AcademicMoment {
+    val pageActive = LocalNativePageActive.current
     var now by remember { mutableStateOf(AcademicClock.moment()) }
-    LaunchedEffect(interval) {
+    LaunchedEffect(interval, pageActive) {
+        if (!pageActive) return@LaunchedEffect
         while (true) {
             now = AcademicClock.moment()
             delay(interval)
@@ -440,7 +442,8 @@ private fun AcademicMode(
 ) {
     val scope = rememberCoroutineScope()
     val reduced = LocalLiquidGlassReducedMotion.current
-    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing, reduced, "academic-mode-sync")
+    val pageActive = LocalNativePageActive.current
+    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing && pageActive, reduced, "academic-mode-sync")
     val label = academicCalmModeLabel(s)
     LaunchedEffect(s.syncing) {
         if (s.syncing) onError(null)
@@ -1083,18 +1086,19 @@ private var academicHeroSeen = false
 
 @Composable
 private fun AcademicHeroDecoration(mark: Color, modifier: Modifier) {
+    val pageActive = LocalNativePageActive.current
     val allowed = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()
     val kind = remember { if (!academicHeroSeen && allowed) Random.nextInt(3) else -1 }
     val opening = remember { Animatable(if (kind >= 0) 0f else 1f) }
     val sweep = remember { Animatable(0f) }
-    LaunchedEffect(kind) {
-        if (kind >= 0) {
+    LaunchedEffect(kind, pageActive) {
+        if (kind >= 0 && pageActive && !academicHeroSeen) {
             academicHeroSeen = true
             opening.animateTo(1f, tween(3600, easing = LinearEasing))
         }
     }
-    LaunchedEffect(mark) {
-        if (allowed) {
+    LaunchedEffect(mark, pageActive) {
+        if (allowed && pageActive) {
             sweep.snapTo(0f)
             sweep.animateTo(1f, tween(1150, easing = FastOutSlowInEasing))
         }

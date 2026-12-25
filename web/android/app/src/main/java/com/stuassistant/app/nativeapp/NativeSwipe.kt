@@ -1,8 +1,11 @@
 package com.stuassistant.app.nativeapp
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -12,12 +15,15 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -26,9 +32,10 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 /**
  * Ergonomic horizontal swipe modifier designed for mobile thumb navigation:
@@ -36,7 +43,8 @@ import kotlin.math.abs
  *   scrolling and inner horizontal chip strips never suffer gesture interference.
  * - Updates drag offset synchronously without per-frame coroutine allocations, reading it
  *   exclusively inside RenderNode (`graphicsLayer`) for zero layout recomposition.
- * - Settles via critically damped spring physics and plays light selection haptics on commit.
+ * - Settles via critically damped spring physics and plays light selection haptics on commit,
+ *   returning to exact identity `graphicsLayer` (`CompositingStrategy.Auto`) at rest.
  */
 internal fun Modifier.ergonomicHorizontalSwipe(
     enabled: Boolean = true,
@@ -66,11 +74,20 @@ internal fun Modifier.ergonomicHorizontalSwipe(
     this
         .graphicsLayer {
             val x = dragOffsetPx
-            translationX = x
-            val progress = (abs(x) / (maxFollowPx * 3.2f)).coerceIn(0f, 1f)
-            val s = 1f - 0.010f * progress
-            scaleX = s
-            scaleY = s
+            if (abs(x) < 0.05f) {
+                translationX = 0f
+                translationY = 0f
+                scaleX = 1f
+                scaleY = 1f
+            } else {
+                translationX = x
+                translationY = 0f
+                val progress = (abs(x) / (maxFollowPx * 3.2f)).coerceIn(0f, 1f)
+                val s = 1f - 0.010f * progress
+                scaleX = s
+                scaleY = s
+            }
+            compositingStrategy = CompositingStrategy.Auto
         }
         .pointerInput(distanceThresholdPx, velocityThresholdPx) {
             val slop = viewConfiguration.touchSlop
@@ -156,6 +173,7 @@ internal fun Modifier.ergonomicHorizontalSwipe(
                                 targetValue = 0f,
                                 animationSpec = spring(dampingRatio = 1.0f, stiffness = 560f),
                             ) { value, _ -> dragOffsetPx = value }
+                            dragOffsetPx = 0f
                         }
                     }
                 }
@@ -163,19 +181,31 @@ internal fun Modifier.ergonomicHorizontalSwipe(
         }
 }
 
-private class DirectionalTransitionHistory<T>(
+private const val DIRECTIONAL_STEP_DISTANCE_DP = 16f
+
+private class DirectionalMotionState<T>(
     var committedState: T,
     var committedOrder: Comparable<*>,
-    var lastDirection: Float = 1f,
-)
+    var wasPageVisible: Boolean,
+) {
+    var lastDirection: Float = 1f
+    var generation: Int = 0
+    var animating: Boolean = false
+    var initialVelocityDp: Float = 0f
+    var offsetDp: Animatable<Float, AnimationVector1D> = Animatable(0f)
+    var alpha: Animatable<Float, AnimationVector1D> = Animatable(1f)
+}
 
 /**
- * Single-subtree Telegram-silky directional spring container for date/week/segment stepping.
- * Avoids dual-subtree composition and layout thrashing on large scroll lists while delivering
- * responsive GPU-only (`graphicsLayer`) directional glide and fade.
+ * Single-subtree velocity-continuous directional spring container for date/week/segment stepping.
  *
- * Keys `Animatable` directly by `targetState` and unconditionally reads `progress.value` inside
- * `graphicsLayer` on every frame so Compose's `SnapshotStateObserver` always tracks the animation.
+ * - Avoids dual-subtree composition and layout thrashing on large scroll lists while delivering
+ *   responsive GPU-only (`graphicsLayer`) directional glide and fade.
+ * - Preserves live spatial momentum and avoids snap-back hitches on rapid consecutive taps/swipes.
+ * - Settles immediately when targetState changes while the outer page is dormant/entering from
+ *   another tab so cross-tab deep-links never stack competing inner + outer slide animations.
+ * - Guarantees exact identity `graphicsLayer` (`alpha = 1f`, `translationX = 0f`, `scale = 1f`,
+ *   `CompositingStrategy.Auto`) at rest.
  */
 @Composable
 internal fun <T> NativeDirectionalContent(
@@ -186,52 +216,139 @@ internal fun <T> NativeDirectionalContent(
     content: @Composable (T) -> Unit,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
-    val density = LocalDensity.current
-    val slideDistancePx = with(density) { 18.dp.toPx() }
+    val pageVisible = LocalNativePageVisible.current
+    val pxPerDp = LocalDensity.current.density
     val targetOrder = orderOf(targetState)
-    val history = remember { DirectionalTransitionHistory(targetState, targetOrder) }
-    val isNewTarget = history.committedState != targetState
-    val activeDirection = if (isNewTarget) {
+    val state = remember { DirectionalMotionState(targetState, targetOrder, pageVisible) }
+    var settleTick by remember { mutableIntStateOf(0) }
+    @Suppress("UNUSED_VARIABLE")
+    val observedSettle = settleTick
+
+    val isNewTarget = state.committedState != targetState
+    val nextDirection: Float
+    val nextGeneration: Int
+    val nextAnimating: Boolean
+    val nextInitialVelDp: Float
+    val nextOffsetAnim: Animatable<Float, AnimationVector1D>
+    val nextAlphaAnim: Animatable<Float, AnimationVector1D>
+
+    if (isNewTarget) {
         @Suppress("UNCHECKED_CAST")
-        val prev = history.committedOrder as Comparable<Any>
-        if (prev.compareTo(targetOrder as Any) <= 0) 1f else -1f
+        val prev = state.committedOrder as Comparable<Any>
+        nextDirection = if (prev.compareTo(targetOrder as Any) <= 0) 1f else -1f
+        nextGeneration = state.generation + 1
+        if (reduced || !pageVisible || !state.wasPageVisible) {
+            nextAnimating = false
+            nextInitialVelDp = 0f
+            nextOffsetAnim = Animatable(0f)
+            nextAlphaAnim = Animatable(1f)
+        } else {
+            val (liveOffsetDp, liveVelDp, liveAlpha) = Snapshot.withoutReadObservation {
+                if (state.animating) {
+                    Triple(
+                        state.offsetDp.value,
+                        state.offsetDp.velocity,
+                        state.alpha.value.coerceIn(0f, 1f),
+                    )
+                } else {
+                    Triple(0f, 0f, 1f)
+                }
+            }
+            val startOffsetDp: Float
+            val startAlpha: Float
+            if (state.animating) {
+                if (nextDirection == state.lastDirection) {
+                    startOffsetDp = nextDirection * maxOf(abs(liveOffsetDp), 9f).coerceAtMost(DIRECTIONAL_STEP_DISTANCE_DP)
+                    nextInitialVelDp = if (nextDirection > 0f) minOf(liveVelDp, -45f) else maxOf(liveVelDp, 45f)
+                    startAlpha = maxOf(liveAlpha, 0.88f)
+                } else {
+                    startOffsetDp = (liveOffsetDp * 0.35f + nextDirection * 10f)
+                        .coerceIn(-DIRECTIONAL_STEP_DISTANCE_DP, DIRECTIONAL_STEP_DISTANCE_DP)
+                    nextInitialVelDp = liveVelDp * 0.35f
+                    startAlpha = maxOf(liveAlpha, 0.90f)
+                }
+            } else {
+                startOffsetDp = nextDirection * DIRECTIONAL_STEP_DISTANCE_DP
+                nextInitialVelDp = 0f
+                startAlpha = 0.82f
+            }
+            nextAnimating = true
+            nextOffsetAnim = Animatable(startOffsetDp)
+            nextAlphaAnim = Animatable(startAlpha)
+        }
     } else {
-        history.lastDirection
-    }
-    val progress = remember(targetState) {
-        Animatable(if (!isNewTarget || reduced) 1f else 0f)
+        nextDirection = state.lastDirection
+        nextGeneration = state.generation
+        nextAnimating = state.animating && !reduced
+        nextInitialVelDp = state.initialVelocityDp
+        nextOffsetAnim = state.offsetDp
+        nextAlphaAnim = state.alpha
     }
 
     SideEffect {
-        if (history.committedState != targetState) {
-            history.committedState = targetState
-            history.committedOrder = targetOrder
-            history.lastDirection = activeDirection
-        }
+        state.committedState = targetState
+        state.committedOrder = targetOrder
+        state.wasPageVisible = pageVisible
+        state.lastDirection = nextDirection
+        state.generation = nextGeneration
+        state.animating = nextAnimating
+        state.initialVelocityDp = nextInitialVelDp
+        state.offsetDp = nextOffsetAnim
+        state.alpha = nextAlphaAnim
     }
 
-    LaunchedEffect(targetState, reduced) {
-        if (reduced) {
-            progress.snapTo(1f)
-        } else if (progress.value < 1f) {
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(dampingRatio = 1.0f, stiffness = 520f, visibilityThreshold = 0.002f),
-            )
+    LaunchedEffect(nextGeneration, reduced) {
+        if (!nextAnimating || reduced) {
+            if (state.animating) {
+                state.animating = false
+                settleTick++
+            }
+            return@LaunchedEffect
+        }
+        val gen = nextGeneration
+        coroutineScope {
+            launch {
+                nextOffsetAnim.animateTo(
+                    targetValue = 0f,
+                    animationSpec = NativeMotion.directionalStep(visibilityThreshold = 0.06f),
+                    initialVelocity = nextInitialVelDp,
+                )
+            }
+            launch {
+                nextAlphaAnim.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 135, easing = FastOutSlowInEasing),
+                )
+            }
+        }
+        if (state.generation == gen && state.animating) {
+            state.animating = false
+            settleTick++
         }
     }
 
     Box(
         modifier = modifier.graphicsLayer {
-            // Unconditionally read progress.value first so SnapshotStateObserver always registers it.
-            val rawProgress = progress.value
-            val p = if (reduced) 1f else rawProgress
-            val clamped = p.coerceIn(0f, 1f)
-            translationX = activeDirection * slideDistancePx * (1f - clamped)
-            alpha = 0.78f + 0.22f * clamped
-            val scale = 0.994f + 0.006f * clamped
-            scaleX = scale
-            scaleY = scale
+            // Read animatable values unconditionally while animating so SnapshotStateObserver tracks frames.
+            val currentOffsetDp = nextOffsetAnim.value
+            val currentAlpha = nextAlphaAnim.value
+            if (!nextAnimating || reduced) {
+                alpha = 1f
+                translationX = 0f
+                translationY = 0f
+                scaleX = 1f
+                scaleY = 1f
+                compositingStrategy = CompositingStrategy.Auto
+            } else {
+                val fracRemaining = (abs(currentOffsetDp) / DIRECTIONAL_STEP_DISTANCE_DP).coerceIn(0f, 1f)
+                alpha = currentAlpha.coerceIn(0f, 1f)
+                translationX = currentOffsetDp * pxPerDp
+                translationY = 0f
+                val sc = 1f - 0.005f * fracRemaining
+                scaleX = sc
+                scaleY = sc
+                compositingStrategy = CompositingStrategy.Auto
+            }
         },
     ) {
         key(targetState) {

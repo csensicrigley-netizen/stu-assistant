@@ -2,22 +2,16 @@ package com.stuassistant.app.nativeapp
 
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
@@ -38,8 +32,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -47,6 +43,7 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -79,7 +76,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import kotlin.math.roundToInt
 
 data class NativeColors(
     val bg: Color,
@@ -332,10 +328,59 @@ fun <T : Any> NPage(
     )
 }
 
+private class SubPaneAnim(startAlpha: Float, startTxDp: Float) {
+    val alpha: Animatable<Float, AnimationVector1D> = Animatable(startAlpha)
+    val txDp: Animatable<Float, AnimationVector1D> = Animatable(startTxDp)
+}
+
+private data class SubPaneSlot<T : Any>(
+    val key: T,
+    val startAlpha: Float,
+    val endAlpha: Float,
+    val startTxDp: Float,
+    val endTxDp: Float,
+    val initialVelTxDp: Float = 0f,
+    val initialVelAlpha: Float = 0f,
+    val animated: Boolean,
+    val isExiting: Boolean,
+)
+
+private data class SubPanePlan<T : Any>(
+    val active: SubPaneSlot<T>,
+    val exiting: SubPaneSlot<T>? = null,
+    val exitingOnTop: Boolean = false,
+    val generation: Int = 0,
+) {
+    val isAnimating: Boolean get() = active.animated || exiting != null
+}
+
+private class SubPaneHolder<T : Any>(initialKey: T) {
+    var plan: SubPanePlan<T> = SubPanePlan(
+        active = SubPaneSlot(
+            key = initialKey,
+            startAlpha = 1f,
+            endAlpha = 1f,
+            startTxDp = 0f,
+            endTxDp = 0f,
+            animated = false,
+            isExiting = false,
+        ),
+    )
+    var activeAnim: SubPaneAnim = SubPaneAnim(1f, 0f)
+    var exitingAnim: SubPaneAnim? = null
+}
+
+private val SubPaneExitEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+
 /**
  * Full-viewport sub-page transition container where each keyed panel owns its own header
- * (title + actions) and its own independent [ScrollState]. Eliminates scroll-to-top teleports,
- * `SizeTransform` height jitter inside `verticalScroll`, header snaps, and underdamped bounce.
+ * (title + actions) and its own independent [ScrollState].
+ *
+ * Uses a velocity-continuous critically-damped two-slot kernel instead of `AnimatedContent`:
+ * - Reverses smoothly mid-flight (`main -> sub -> Back`) from exact live position & velocity.
+ * - Settles immediately when `contentKey` changes while the outer tab is dormant/entering so
+ *   cross-tab deep-links never trigger competing nested slides.
+ * - Applies exact identity `graphicsLayer` (`CompositingStrategy.Auto`) at rest (0 offscreen layers).
  */
 @Composable
 fun <T : Any> NPage(
@@ -348,75 +393,297 @@ fun <T : Any> NPage(
     content: @Composable ColumnScope.(T) -> Unit,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
-    val forward by rememberUpdatedState(contentForward)
-    val density = LocalDensity.current.density
+    val pxPerDp = LocalDensity.current.density
     val outerActive = LocalNativePageActive.current
-    val preservedScrolls = remember { HashMap<T, ScrollState>() }
-    val exitEase = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f) }
-
-    AnimatedContent(
-        targetState = contentKey,
-        modifier = Modifier.fillMaxSize().clipToBounds(),
-        transitionSpec = {
-            if (reduced) {
-                (EnterTransition.None togetherWith ExitTransition.None).using(null)
-            } else if (forward) {
-                val enterShift = (28f * density).roundToInt()
-                val exitShift = (-14f * density).roundToInt()
-                (slideInHorizontally(animationSpec = spring(dampingRatio = 1.0f, stiffness = 680f)) { enterShift } +
-                    fadeIn(animationSpec = tween(durationMillis = 145, easing = FastOutSlowInEasing)))
-                    .togetherWith(
-                        slideOutHorizontally(animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing)) { exitShift } +
-                            fadeOut(animationSpec = tween(durationMillis = 165, easing = exitEase)),
-                    )
-                    .apply { targetContentZIndex = 1f }
-                    .using(null)
-            } else {
-                val enterShift = (-14f * density).roundToInt()
-                val exitShift = (28f * density).roundToInt()
-                (slideInHorizontally(animationSpec = spring(dampingRatio = 1.0f, stiffness = 680f)) { enterShift } +
-                    fadeIn(animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing), initialAlpha = 0.45f))
-                    .togetherWith(
-                        slideOutHorizontally(animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing)) { exitShift } +
-                            fadeOut(animationSpec = tween(durationMillis = 165, easing = exitEase)),
-                    )
-                    .apply { targetContentZIndex = 0f }
-                    .using(null)
-            }
-        },
-        label = "npage-subcontent",
-    ) { state ->
-        val isActivePane = state == contentKey
-        val paneScroll = if (state in preserveScrollKeys) {
-            remember(state) { preservedScrolls.getOrPut(state) { ScrollState(0) } }
-        } else {
-            remember(state) { ScrollState(0) }
+    val outerVisible = LocalNativePageVisible.current
+    val preservedScrolls = remember {
+        object : LinkedHashMap<T, ScrollState>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<T, ScrollState>?): Boolean = size > 8
         }
-        val paneModifier = if (isActivePane) {
-            Modifier.fillMaxSize()
+    }
+    val holder = remember { SubPaneHolder(contentKey) }
+    var settleTick by remember { mutableIntStateOf(0) }
+    @Suppress("UNUSED_VARIABLE")
+    val observedSettle = settleTick
+
+    val prevPlan = holder.plan
+    val nextPlan: SubPanePlan<T> = Snapshot.withoutReadObservation {
+        if (prevPlan.active.key == contentKey) {
+            if (reduced && prevPlan.isAnimating) {
+                SubPanePlan(
+                    active = SubPaneSlot(contentKey, 1f, 1f, 0f, 0f, animated = false, isExiting = false),
+                    exiting = null,
+                    exitingOnTop = false,
+                    generation = prevPlan.generation + 1,
+                )
+            } else {
+                prevPlan
+            }
+        } else if (reduced || !outerVisible) {
+            SubPanePlan(
+                active = SubPaneSlot(contentKey, 1f, 1f, 0f, 0f, animated = false, isExiting = false),
+                exiting = null,
+                exitingOnTop = false,
+                generation = prevPlan.generation + 1,
+            )
         } else {
-            Modifier
-                .fillMaxSize()
-                .focusProperties {
-                    canFocus = false
-                    onEnter = { cancelFocusChange() }
+            val actAlpha = if (prevPlan.active.animated) holder.activeAnim.alpha.value.coerceIn(0f, 1f) else 1f
+            val actTx = if (prevPlan.active.animated) holder.activeAnim.txDp.value else 0f
+            val actVelTx = if (prevPlan.active.animated) holder.activeAnim.txDp.velocity else 0f
+            val actVelAlpha = if (prevPlan.active.animated) holder.activeAnim.alpha.velocity else 0f
+
+            val prevEx = prevPlan.exiting
+            val prevExAnim = holder.exitingAnim
+            val exAlpha = if (prevEx != null && prevExAnim != null) prevExAnim.alpha.value.coerceIn(0f, 1f) else 0f
+            val exTx = if (prevEx != null && prevExAnim != null) prevExAnim.txDp.value else 0f
+            val exVelTx = if (prevEx != null && prevExAnim != null) prevExAnim.txDp.velocity else 0f
+            val exVelAlpha = if (prevEx != null && prevExAnim != null) prevExAnim.alpha.velocity else 0f
+
+            val exitEndTx = if (contentForward) -12f else 24f
+            val exitOnTop = !contentForward
+            val gen = prevPlan.generation + 1
+
+            if (prevEx != null && prevEx.key == contentKey && prevExAnim != null) {
+                val demoted = if (actAlpha > 0.005f) {
+                    SubPaneSlot(
+                        key = prevPlan.active.key,
+                        startAlpha = actAlpha,
+                        endAlpha = 0f,
+                        startTxDp = actTx,
+                        endTxDp = exitEndTx,
+                        initialVelTxDp = actVelTx,
+                        initialVelAlpha = actVelAlpha,
+                        animated = true,
+                        isExiting = true,
+                    )
+                } else null
+                SubPanePlan(
+                    active = SubPaneSlot(
+                        key = contentKey,
+                        startAlpha = exAlpha,
+                        endAlpha = 1f,
+                        startTxDp = exTx,
+                        endTxDp = 0f,
+                        initialVelTxDp = exVelTx,
+                        initialVelAlpha = exVelAlpha,
+                        animated = true,
+                        isExiting = false,
+                    ),
+                    exiting = demoted,
+                    exitingOnTop = exitOnTop,
+                    generation = gen,
+                )
+            } else {
+                val retainedEx = when {
+                    prevEx != null && exAlpha > actAlpha && exAlpha > 0.005f ->
+                        SubPaneSlot(
+                            key = prevEx.key,
+                            startAlpha = exAlpha,
+                            endAlpha = 0f,
+                            startTxDp = exTx,
+                            endTxDp = exitEndTx,
+                            initialVelTxDp = exVelTx,
+                            animated = true,
+                            isExiting = true,
+                        )
+                    actAlpha > 0.005f ->
+                        SubPaneSlot(
+                            key = prevPlan.active.key,
+                            startAlpha = actAlpha,
+                            endAlpha = 0f,
+                            startTxDp = actTx,
+                            endTxDp = exitEndTx,
+                            initialVelTxDp = actVelTx,
+                            animated = true,
+                            isExiting = true,
+                        )
+                    else -> null
                 }
-                .clearAndSetSemantics {}
-                .pointerInput(Unit) {
-                    awaitPointerEventScope {
-                        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                val enterStartTx = if (contentForward) 24f else -12f
+                val enterStartAlpha = if (contentForward) 0f else 0.50f
+                SubPanePlan(
+                    active = SubPaneSlot(
+                        key = contentKey,
+                        startAlpha = enterStartAlpha,
+                        endAlpha = 1f,
+                        startTxDp = enterStartTx,
+                        endTxDp = 0f,
+                        animated = true,
+                        isExiting = false,
+                    ),
+                    exiting = retainedEx,
+                    exitingOnTop = exitOnTop,
+                    generation = gen,
+                )
+            }
+        }
+    }
+
+    val nextActiveAnim: SubPaneAnim
+    val nextExitingAnim: SubPaneAnim?
+    if (nextPlan.generation != prevPlan.generation) {
+        nextActiveAnim = if (nextPlan.active.animated) {
+            SubPaneAnim(nextPlan.active.startAlpha, nextPlan.active.startTxDp)
+        } else {
+            SubPaneAnim(1f, 0f)
+        }
+        nextExitingAnim = nextPlan.exiting?.let { SubPaneAnim(it.startAlpha, it.startTxDp) }
+    } else {
+        nextActiveAnim = holder.activeAnim
+        nextExitingAnim = holder.exitingAnim
+    }
+
+    SideEffect {
+        holder.plan = nextPlan
+        holder.activeAnim = nextActiveAnim
+        holder.exitingAnim = nextExitingAnim
+    }
+
+    LaunchedEffect(nextPlan.generation) {
+        if (!nextPlan.isAnimating) return@LaunchedEffect
+        val gen = nextPlan.generation
+        kotlinx.coroutines.coroutineScope {
+            if (nextPlan.active.animated) {
+                val act = nextPlan.active
+                launch {
+                    nextActiveAnim.txDp.animateTo(
+                        targetValue = act.endTxDp,
+                        animationSpec = NativeMotion.subpageTransition(visibilityThreshold = 0.08f),
+                        initialVelocity = act.initialVelTxDp,
+                    )
+                }
+                launch {
+                    if (kotlin.math.abs(act.initialVelAlpha) > 0.05f) {
+                        nextActiveAnim.alpha.animateTo(
+                            targetValue = act.endAlpha,
+                            animationSpec = spring(dampingRatio = 1.0f, stiffness = 780f, visibilityThreshold = 0.004f),
+                            initialVelocity = act.initialVelAlpha,
+                        )
+                    } else {
+                        nextActiveAnim.alpha.animateTo(
+                            targetValue = act.endAlpha,
+                            animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+                        )
                     }
                 }
+            }
+            val ex = nextPlan.exiting
+            if (ex != null && nextExitingAnim != null) {
+                launch {
+                    kotlinx.coroutines.coroutineScope {
+                        launch {
+                            nextExitingAnim.txDp.animateTo(
+                                targetValue = ex.endTxDp,
+                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 700f, visibilityThreshold = 0.10f),
+                                initialVelocity = ex.initialVelTxDp,
+                            )
+                        }
+                        launch {
+                            nextExitingAnim.alpha.animateTo(
+                                targetValue = 0f,
+                                animationSpec = tween(durationMillis = 155, easing = SubPaneExitEase),
+                            )
+                        }
+                    }
+                    if (holder.plan.generation == gen && holder.plan.exiting != null) {
+                        holder.plan = holder.plan.copy(exiting = null, exitingOnTop = false)
+                        holder.exitingAnim = null
+                        settleTick++
+                    }
+                }
+            }
         }
-        Box(paneModifier) {
-            CompositionLocalProvider(LocalNativePageActive provides (outerActive && isActivePane)) {
-                NPageShell(
-                    title = titleFor(state),
-                    eyebrow = eyebrowFor(state),
-                    actions = actionsFor(state),
-                    scroll = paneScroll,
-                ) {
-                    content(state)
+        if (holder.plan.generation == gen && holder.plan.isAnimating) {
+            holder.plan = holder.plan.copy(
+                active = holder.plan.active.copy(
+                    startAlpha = 1f,
+                    endAlpha = 1f,
+                    startTxDp = 0f,
+                    endTxDp = 0f,
+                    initialVelTxDp = 0f,
+                    initialVelAlpha = 0f,
+                    animated = false,
+                ),
+                exiting = null,
+                exitingOnTop = false,
+            )
+            holder.exitingAnim = null
+            settleTick++
+        }
+    }
+
+    val slots = remember(nextPlan, nextActiveAnim, nextExitingAnim) {
+        buildList(2) {
+            nextPlan.exiting?.let { ex ->
+                if (nextExitingAnim != null) add(ex to nextExitingAnim)
+            }
+            add(nextPlan.active to nextActiveAnim)
+        }
+    }
+
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        for ((slot, anim) in slots) {
+            val state = slot.key
+            key(state) {
+                val isActivePane = !slot.isExiting
+                val paneScroll = if (state in preserveScrollKeys) {
+                    remember(state) { preservedScrolls.getOrPut(state) { ScrollState(0) } }
+                } else {
+                    remember(state) { ScrollState(0) }
+                }
+                val layerZ = if (slot.isExiting) {
+                    if (nextPlan.exitingOnTop) 1f else 0f
+                } else {
+                    if (nextPlan.exitingOnTop) 0f else 1f
+                }
+                val paneModifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(layerZ)
+                    .graphicsLayer {
+                        if (!slot.animated) {
+                            alpha = 1f
+                            translationX = 0f
+                            translationY = 0f
+                            scaleX = 1f
+                            scaleY = 1f
+                            compositingStrategy = CompositingStrategy.Auto
+                        } else {
+                            alpha = anim.alpha.value.coerceIn(0f, 1f)
+                            translationX = anim.txDp.value * pxPerDp
+                            translationY = 0f
+                            scaleX = 1f
+                            scaleY = 1f
+                            compositingStrategy = CompositingStrategy.Auto
+                        }
+                    }
+                    .then(
+                        if (!isActivePane) {
+                            Modifier
+                                .focusProperties {
+                                    canFocus = false
+                                    onEnter = { cancelFocusChange() }
+                                }
+                                .clearAndSetSemantics {}
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                    }
+                                }
+                        } else {
+                            Modifier
+                        },
+                    )
+                Box(paneModifier) {
+                    CompositionLocalProvider(LocalNativePageActive provides (outerActive && isActivePane)) {
+                        NPageShell(
+                            title = titleFor(state),
+                            eyebrow = eyebrowFor(state),
+                            actions = actionsFor(state),
+                            scroll = paneScroll,
+                        ) {
+                            content(state)
+                        }
+                    }
                 }
             }
         }

@@ -26,11 +26,13 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.IntOffset
@@ -151,6 +153,7 @@ class NativeActivity:ComponentActivity() {
         label="nativeGlassTheme",
     )
     var route by rememberSaveable {mutableStateOf("today")}
+    var lastMeRoute by rememberSaveable {mutableStateOf("me")}
     var meRootResetTick by rememberSaveable {mutableIntStateOf(0)}
     var shellResetEpoch by rememberSaveable {mutableIntStateOf(0)}
     var calendarOpen by rememberSaveable {mutableStateOf(false)}
@@ -165,13 +168,33 @@ class NativeActivity:ComponentActivity() {
     var prevNeedsWelcome by rememberSaveable {mutableStateOf(needsWelcome)}
     LaunchedEffect(ready,needsWelcome) {
         if(ready&&needsWelcome) {
-            if(!prevNeedsWelcome) route="today"
+            if(!prevNeedsWelcome) {
+                route="today"
+                lastMeRoute="me"
+            }
             if(!connect){gateStart="hello";gateCancelable=false;connect=true}
         }
         if(ready) prevNeedsWelcome=needsWelcome
     }
     val onConnect:()->Unit=remember {{gateStart="bind";gateCancelable=true;connect=true}}
-    val navigate:(String)->Unit=remember {{if(it.startsWith("campus:"))campusView=it.substringAfter(':');route=it}}
+    val navigate:(String)->Unit=remember {{ target ->
+        when {
+            target.startsWith("campus:") -> {
+                campusView = normalizeCampusSection(target.substringAfter(':'))
+                route = target
+            }
+            target == "me" && (route == "medical" || route == "import") -> {
+                route = lastMeRoute
+            }
+            target == "me" || target.startsWith("me:") -> {
+                lastMeRoute = target
+                route = target
+            }
+            else -> {
+                route = target
+            }
+        }
+    }}
     val openCalendarComposer: (CalendarComposerDraft) -> Unit = remember {{ draft ->
         calendarDraft = draft
         calendarOpen = true
@@ -204,7 +227,7 @@ class NativeActivity:ComponentActivity() {
     val retractBottomNavigation = barSuppressor.suppressed || connect || (ime && !calendarOpen)
     LaunchedEffect(s.hapticStrength) {if(s.hapticStrength==0)feedback.cancel()}
     BackHandler {activity.moveTaskToBack(true)}
-    BackHandler(enabled=!needsWelcome&&!connect&&!calendarOpen&&route!="today"&&sheets.entries.isEmpty()) {route=if(route=="import"||route=="medical")"me"else"today"}
+    BackHandler(enabled=!needsWelcome&&!connect&&!calendarOpen&&route!="today"&&sheets.entries.isEmpty()) {route=if(route=="import"||route=="medical")lastMeRoute else"today"}
     CompositionLocalProvider(LocalCalendarComposer provides openCalendarComposer,LocalNativeColors provides colors,LocalNativeTimetableDoc provides cachedTimetable,LocalNativePalette provides s.palette,LocalNativeStyle provides s.style,LocalNativeForegroundEpoch provides resumeEpoch,LocalNativeBackdrop provides base,LocalNativeFeedback provides feedback,LocalNativeStrength provides s.hapticStrength,LocalNativeConnect provides onConnect,LocalNativeSheets provides sheets,LocalNativeBottomBarSuppressor provides barSuppressor,LocalLiquidGlassDarkTheme provides dark,LocalLiquidGlassAccentColor provides colors.brand,LocalLiquidGlassReducedMotion provides reduced,LocalLiquidGlassThemeProgress provides themeProgress) {
         Box(Modifier.fillMaxSize().background(if(launchState.active) launchStageColor(dark) else colors.bg)) {
             Box(Modifier.fillMaxSize().background(colors.bg).launchIrisRevealEffect(launchState,dark=dark)) {
@@ -254,13 +277,19 @@ class NativeActivity:ComponentActivity() {
                         },
                     )
                     else {
+                        val prewarmPrimaryTabs = ready && !needsWelcome && mainShellActive && !launchState.active
                         Box(
                             Modifier
                                 .fillMaxSize()
                                 .blockInactiveLayer(inactive = connect),
                         ) {
                             CompositionLocalProvider(LocalNativePageActive provides mainShellActive) {
-                                NativePageTransition(NativePageRoute(route,campusView),reduced) { snapshot ->
+                                NativePageTransition(
+                                    target = NativePageRoute(route, campusView),
+                                    reducedMotion = reduced,
+                                    resetKey = s.preview to shellResetEpoch,
+                                    prewarmEnabled = prewarmPrimaryTabs,
+                                ) { snapshot ->
                                     when {
                                         snapshot.route=="today"->tabStateHolder.SaveableStateProvider("today") {
                                             NativeTodayScreen(store,s,navigate,onConnect)
@@ -269,7 +298,16 @@ class NativeActivity:ComponentActivity() {
                                             NativeWeekScreen(store,s,navigate,onConnect)
                                         }
                                         snapshot.route.startsWith("items")->tabStateHolder.SaveableStateProvider("items") {
-                                            NativeCalendarItemsScreen(store, s, onConnect, route = snapshot.route, cachedRecords = cachedCalendarRecords)
+                                            NativeCalendarItemsScreen(
+                                                store = store,
+                                                s = s,
+                                                onConnect = onConnect,
+                                                route = snapshot.route,
+                                                cachedRecords = cachedCalendarRecords,
+                                                onRouteChange = { nextItemsRoute ->
+                                                    if (route.startsWith("items")) route = nextItemsRoute
+                                                },
+                                            )
                                         }
                                         snapshot.route.startsWith("campus")->tabStateHolder.SaveableStateProvider("campus") {
                                             NativeCampusScreen(
@@ -292,6 +330,7 @@ class NativeActivity:ComponentActivity() {
                                                     gateStart = "hello"
                                                     gateCancelable = false
                                                     connect = false
+                                                    lastMeRoute = "me"
                                                     route = "today"
                                                     shellResetEpoch++
                                                 },
@@ -380,24 +419,36 @@ class NativeActivity:ComponentActivity() {
                     val tabs=remember(urgent, reconnect) {
                         listOf(GlassNavigationTab("today","今天"),GlassNavigationTab("week","课表"),GlassNavigationTab("items","事项",urgent),GlassNavigationTab("campus","校园"),GlassNavigationTab("me","我的",reconnect))
                     }
+                    val dockHidden = navRetract >= 0.999f
                     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height((104+bottom).dp)
+                        .skipPlacementWhenHidden(dockHidden)
                         .graphicsLayer {
                             val progress = navRetract.coerceIn(0f, 1f)
-                            translationY = progress * size.height
-                            alpha = 1f - progress
+                            if (progress <= 0.0001f) {
+                                translationY = 0f
+                                alpha = 1f
+                            } else {
+                                translationY = progress * size.height
+                                alpha = 1f - progress
+                            }
+                            compositingStrategy = CompositingStrategy.Auto
                         }
                         .nativeSheetBackground(sheets)
                         .then(if(calendarOpen||retractBottomNavigation) Modifier.clearAndSetSemantics {} else Modifier)) {
                         LiquidGlassBottomBar(GlassNavigationState(current,tabs,dark,s.palette,s.style,s.hapticStrength,bottom,reduced),combined) {next->
                             // Also reject a selection queued before the sheet opened.
                             if(sheets.entries.isEmpty()&&!calendarOpen&&!retractBottomNavigation) {
-                                if(next!=current){feedback.play("navigation",s.hapticStrength);route=next}
-                                else if(next=="me") {
+                                if(next!=current) {
+                                    feedback.play("navigation",s.hapticStrength)
+                                    route = if (next == "me") lastMeRoute else next
+                                } else if(next=="me") {
                                     if(route=="import"||route=="medical") {
                                         feedback.play("navigation",s.hapticStrength)
+                                        lastMeRoute="me"
                                         route="me"
                                         meRootResetTick++
                                     } else if(route=="me"||route.startsWith("me:")) {
+                                        lastMeRoute="me"
                                         if(route.startsWith("me:")) route="me"
                                         meRootResetTick++
                                     }
@@ -456,6 +507,14 @@ class NativeActivity:ComponentActivity() {
         }
     }
 }
+
+private fun Modifier.skipPlacementWhenHidden(hidden: Boolean): Modifier =
+    layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        layout(placeable.width, placeable.height) {
+            if (!hidden) placeable.place(0, 0)
+        }
+    }
 
 private fun Modifier.blockInactiveLayer(inactive: Boolean): Modifier =
     if (!inactive) {

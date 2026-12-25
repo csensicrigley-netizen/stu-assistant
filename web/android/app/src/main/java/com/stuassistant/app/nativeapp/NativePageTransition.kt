@@ -19,24 +19,46 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
+import kotlin.math.abs
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * True only for the foreground interactive page. Exiting pages during a transition (and pages
- * covered by a full-screen overlay) receive `false` so their BackHandlers, bottom-bar suppressors,
- * and network probes immediately yield without waiting for the exit animation to complete.
+ * True only for the foreground interactive page. Exiting pages during a transition, dormant
+ * warm primary tabs, and pages covered by a full-screen overlay receive `false` so their
+ * BackHandlers, bottom-bar suppressors, tickers, and network probes immediately yield.
  */
 internal val LocalNativePageActive = compositionLocalOf { true }
+
+/**
+ * True when a page slot is currently placed and drawn on screen (`ACTIVE` or `EXITING`), and
+ * `false` when retained in a `DORMANT` warm primary-tab slot. Screens that own child
+ * `LayerBackdrop` instances (such as Items) release them while `false` so dormant tabs hold
+ * zero GPU `GraphicsLayer` / RenderNode VRAM.
+ */
+internal val LocalNativePageVisible = compositionLocalOf { true }
+
+/** Bounded 5 primary tab keys eligible for warm retention and staggered idle prewarm. */
+internal val PRIMARY_TAB_SCREEN_KEYS: List<String> =
+    listOf("today", "week", "items", "campus", "me")
+
+internal const val PREWARM_INITIAL_SETTLE_MS: Long = 450L
+internal const val PREWARM_STEP_INTERVAL_MS: Long = 300L
 
 /** The content lambda must render this snapshot rather than the latest outer route. */
 internal data class NativePageRoute(val route: String, val campusView: String) {
@@ -71,6 +93,10 @@ internal data class NativePageRoute(val route: String, val campusView: String) {
     /** Hierarchy depth within a tab (`0` for tab roots, `1` for pushed sub-pages). */
     val depth: Int
         get() = if (screenKey == "medical" || screenKey == "import") 1 else 0
+
+    /** Only the 5 root tabs stay warm across tab switches; pushed sub-pages dispose after exit. */
+    val isPrimaryTab: Boolean
+        get() = screenKey in PRIMARY_TAB_SCREEN_KEYS
 }
 
 internal enum class PageTransitionKind {
@@ -80,6 +106,12 @@ internal enum class PageTransitionKind {
     SUBPAGE_POP,
 }
 
+internal enum class PageSlotRole {
+    ACTIVE,
+    EXITING,
+    DORMANT,
+}
+
 internal data class PageVisual(
     val alpha: Float,
     val translationXDp: Float,
@@ -87,6 +119,16 @@ internal data class PageVisual(
 ) {
     companion object {
         val Rest = PageVisual(alpha = 1f, translationXDp = 0f, scale = 1f)
+    }
+}
+
+internal data class PageVisualVelocity(
+    val alphaPerSec: Float = 0f,
+    val translationXDpPerSec: Float = 0f,
+    val scalePerSec: Float = 0f,
+) {
+    companion object {
+        val Zero = PageVisualVelocity()
     }
 }
 
@@ -107,17 +149,17 @@ internal fun resolvePageTransition(
 }
 
 internal fun enterStartVisual(kind: PageTransitionKind): PageVisual = when (kind) {
-    PageTransitionKind.TAB_FORWARD -> PageVisual(alpha = 0f, translationXDp = 20f, scale = 0.992f)
-    PageTransitionKind.TAB_BACKWARD -> PageVisual(alpha = 0f, translationXDp = -20f, scale = 0.992f)
-    PageTransitionKind.SUBPAGE_PUSH -> PageVisual(alpha = 0f, translationXDp = 28f, scale = 0.990f)
-    PageTransitionKind.SUBPAGE_POP -> PageVisual(alpha = 0.45f, translationXDp = -14f, scale = 0.992f)
+    PageTransitionKind.TAB_FORWARD -> PageVisual(alpha = 0f, translationXDp = 16f, scale = 0.994f)
+    PageTransitionKind.TAB_BACKWARD -> PageVisual(alpha = 0f, translationXDp = -16f, scale = 0.994f)
+    PageTransitionKind.SUBPAGE_PUSH -> PageVisual(alpha = 0f, translationXDp = 26f, scale = 0.992f)
+    PageTransitionKind.SUBPAGE_POP -> PageVisual(alpha = 0.50f, translationXDp = -12f, scale = 0.994f)
 }
 
 internal fun exitEndVisual(kind: PageTransitionKind): PageVisual = when (kind) {
-    PageTransitionKind.TAB_FORWARD -> PageVisual(alpha = 0f, translationXDp = -14f, scale = 0.994f)
-    PageTransitionKind.TAB_BACKWARD -> PageVisual(alpha = 0f, translationXDp = 14f, scale = 0.994f)
-    PageTransitionKind.SUBPAGE_PUSH -> PageVisual(alpha = 0f, translationXDp = -14f, scale = 0.992f)
-    PageTransitionKind.SUBPAGE_POP -> PageVisual(alpha = 0f, translationXDp = 28f, scale = 0.995f)
+    PageTransitionKind.TAB_FORWARD -> PageVisual(alpha = 0f, translationXDp = -12f, scale = 0.996f)
+    PageTransitionKind.TAB_BACKWARD -> PageVisual(alpha = 0f, translationXDp = 12f, scale = 0.996f)
+    PageTransitionKind.SUBPAGE_PUSH -> PageVisual(alpha = 0f, translationXDp = -12f, scale = 0.994f)
+    PageTransitionKind.SUBPAGE_POP -> PageVisual(alpha = 0f, translationXDp = 26f, scale = 0.996f)
 }
 
 internal fun exitingLayerOnTop(kind: PageTransitionKind): Boolean =
@@ -144,6 +186,8 @@ internal data class PageSlotDescriptor(
     val endVisual: PageVisual,
     val animated: Boolean,
     val isExiting: Boolean,
+    val initialVelocity: PageVisualVelocity = PageVisualVelocity.Zero,
+    val transitionKind: PageTransitionKind? = null,
 ) {
     val screenKey: String get() = route.screenKey
 }
@@ -160,9 +204,10 @@ internal data class PageTransitionPlan(
 /**
  * Pure, deterministic transition state reducer shared by runtime and JVM tests.
  * Handles tab switches, sub-page push/pop, same-screen route updates, rapid `A -> B -> A`
- * reversals (promoting the still-exiting slot from its exact live transform), rapid `A -> B -> C`
- * interruptions (retaining whichever page is more visible so the background never flashes),
- * and reduced-motion immediate settlement.
+ * reversals (promoting the still-exiting slot from its exact live transform AND velocity),
+ * rapid `A -> B -> C` interruptions (retaining whichever page is more visible with velocity
+ * continuity and complementary alpha floor so the background never flashes), and reduced-motion
+ * immediate settlement.
  */
 internal fun reducePageTransitionPlan(
     previous: PageTransitionPlan,
@@ -170,6 +215,8 @@ internal fun reducePageTransitionPlan(
     reducedMotion: Boolean,
     activeVisual: PageVisual,
     exitingVisual: PageVisual?,
+    activeVelocity: PageVisualVelocity = PageVisualVelocity.Zero,
+    exitingVelocity: PageVisualVelocity = PageVisualVelocity.Zero,
 ): PageTransitionPlan {
     if (reducedMotion) {
         if (previous.active.route == target && !previous.active.animated && previous.exiting == null) {
@@ -206,7 +253,8 @@ internal fun reducePageTransitionPlan(
     val exitTarget = exitEndVisual(kind)
 
     // Reversal `A -> B -> A` while `A` is still exiting: promote `A` smoothly from its current
-    // visual back to Rest and demote `B` from its current visual to exit, keeping unique keys.
+    // visual & live velocity back to Rest and demote `B` from its current visual & live velocity
+    // to exit, keeping unique screen keys.
     val prevExiting = previous.exiting
     if (prevExiting != null && prevExiting.screenKey == target.screenKey && exitingVisual != null) {
         val demoted = if (activeVisual.alpha > 0.005f) {
@@ -216,6 +264,8 @@ internal fun reducePageTransitionPlan(
                 endVisual = exitTarget,
                 animated = true,
                 isExiting = true,
+                initialVelocity = activeVelocity,
+                transitionKind = kind,
             )
         } else {
             null
@@ -227,6 +277,8 @@ internal fun reducePageTransitionPlan(
                 endVisual = PageVisual.Rest,
                 animated = true,
                 isExiting = false,
+                initialVelocity = exitingVelocity,
+                transitionKind = kind,
             ),
             exiting = demoted,
             exitingOnTop = exitTop,
@@ -235,7 +287,8 @@ internal fun reducePageTransitionPlan(
     }
 
     // Rapid `A -> B -> C`: retain whichever currently-mounted layer has higher opacity so an
-    // almost-transparent intermediate page never replaces a still-visible departing page.
+    // almost-transparent intermediate page never replaces a still-visible departing page, while
+    // preserving its exact live velocity.
     val retainedExiting = when {
         prevExiting != null && exitingVisual != null && exitingVisual.alpha > activeVisual.alpha ->
             if (exitingVisual.alpha > 0.005f) {
@@ -245,6 +298,8 @@ internal fun reducePageTransitionPlan(
                     endVisual = exitTarget,
                     animated = true,
                     isExiting = true,
+                    initialVelocity = exitingVelocity,
+                    transitionKind = kind,
                 )
             } else {
                 null
@@ -256,17 +311,42 @@ internal fun reducePageTransitionPlan(
                 endVisual = exitTarget,
                 animated = true,
                 isExiting = true,
+                initialVelocity = activeVelocity,
+                transitionKind = kind,
             )
         else -> null
+    }
+
+    val baseEnter = enterStartVisual(kind)
+    val retainedAlpha = retainedExiting?.startVisual?.alpha ?: 1f
+    // When interrupting an in-flight transition mid-crossfade (`retainedAlpha < 0.90f`), lift the
+    // incoming layer's starting alpha just enough to keep combined foreground coverage smooth and
+    // prevent any background flash during rapid multi-tab dock scrubbing.
+    val enterStart = if (previous.isAnimating && retainedExiting != null && retainedAlpha < 0.90f) {
+        val antiFlashFloor = ((0.88f - retainedAlpha) / (1f - retainedAlpha).coerceAtLeast(0.10f))
+            .coerceIn(0f, 0.38f)
+        baseEnter.copy(alpha = maxOf(baseEnter.alpha, antiFlashFloor))
+    } else {
+        baseEnter
+    }
+
+    // Carry directional scrub momentum when interrupting a running lateral tab switch.
+    val scrubEnterVelocity = if (previous.isAnimating && (kind == PageTransitionKind.TAB_FORWARD || kind == PageTransitionKind.TAB_BACKWARD)) {
+        val sign = if (kind == PageTransitionKind.TAB_FORWARD) -1f else 1f
+        PageVisualVelocity(translationXDpPerSec = sign * 120f)
+    } else {
+        PageVisualVelocity.Zero
     }
 
     return PageTransitionPlan(
         active = PageSlotDescriptor(
             route = target,
-            startVisual = enterStartVisual(kind),
+            startVisual = enterStart,
             endVisual = PageVisual.Rest,
             animated = true,
             isExiting = false,
+            initialVelocity = scrubEnterVelocity,
+            transitionKind = kind,
         ),
         exiting = retainedExiting,
         exitingOnTop = exitTop,
@@ -274,13 +354,100 @@ internal fun reducePageTransitionPlan(
     )
 }
 
-private class LiveSlotAnim(
-    val motion: Animatable<Float, AnimationVector1D>,
-    val fade: Animatable<Float, AnimationVector1D>,
-)
+internal data class WarmRenderSlot(
+    val screenKey: String,
+    val route: NativePageRoute,
+    val role: PageSlotRole,
+    val descriptor: PageSlotDescriptor?,
+    val zIndex: Float,
+) {
+    val isActive: Boolean get() = role == PageSlotRole.ACTIVE
+    val isExiting: Boolean get() = role == PageSlotRole.EXITING
+    val isDormant: Boolean get() = role == PageSlotRole.DORMANT
+    val isPageVisible: Boolean get() = role != PageSlotRole.DORMANT
+}
 
-private class PageTransitionStateHolder(initialRoute: NativePageRoute) {
-    var plan: PageTransitionPlan = PageTransitionPlan(
+/**
+ * Bounded Warm Primary-Tab Host state (max 5 primary keys: `today`, `week`, `items`, `campus`, `me`).
+ * Transient sub-pages (`medical`, `import`) are never stored in [warmPrimaryRoutes] and leave
+ * [slots] immediately once their exit transition completes.
+ */
+internal data class WarmTabHostState(
+    val resetKey: Any? = Unit,
+    val transitionPlan: PageTransitionPlan,
+    val warmPrimaryRoutes: Map<String, NativePageRoute>,
+) {
+    val slots: List<WarmRenderSlot> = buildList(PRIMARY_TAB_SCREEN_KEYS.size + 2) {
+        val active = transitionPlan.active
+        val exiting = transitionPlan.exiting
+        val activeZ = if (transitionPlan.exitingOnTop) 0f else 1f
+        val exitingZ = if (transitionPlan.exitingOnTop) 1f else 0f
+
+        // Canonical stable iteration order across primary tabs so Compose's SlotTable never
+        // needs to reorder movable groups on tab switches; visual stacking uses zIndex.
+        for (primaryKey in PRIMARY_TAB_SCREEN_KEYS) {
+            when {
+                active.screenKey == primaryKey -> add(
+                    WarmRenderSlot(
+                        screenKey = primaryKey,
+                        route = active.route,
+                        role = PageSlotRole.ACTIVE,
+                        descriptor = active,
+                        zIndex = activeZ,
+                    ),
+                )
+                exiting?.screenKey == primaryKey -> add(
+                    WarmRenderSlot(
+                        screenKey = primaryKey,
+                        route = exiting.route,
+                        role = PageSlotRole.EXITING,
+                        descriptor = exiting,
+                        zIndex = exitingZ,
+                    ),
+                )
+                warmPrimaryRoutes.containsKey(primaryKey) -> add(
+                    WarmRenderSlot(
+                        screenKey = primaryKey,
+                        route = warmPrimaryRoutes.getValue(primaryKey),
+                        role = PageSlotRole.DORMANT,
+                        descriptor = null,
+                        zIndex = -1f,
+                    ),
+                )
+            }
+        }
+
+        // Transient pushed sub-pages ("medical", "import") are mounted only while ACTIVE or EXITING.
+        if (exiting != null && !exiting.route.isPrimaryTab) {
+            add(
+                WarmRenderSlot(
+                    screenKey = exiting.screenKey,
+                    route = exiting.route,
+                    role = PageSlotRole.EXITING,
+                    descriptor = exiting,
+                    zIndex = exitingZ,
+                ),
+            )
+        }
+        if (!active.route.isPrimaryTab) {
+            add(
+                WarmRenderSlot(
+                    screenKey = active.screenKey,
+                    route = active.route,
+                    role = PageSlotRole.ACTIVE,
+                    descriptor = active,
+                    zIndex = activeZ,
+                ),
+            )
+        }
+    }
+}
+
+internal fun initialWarmTabHostState(
+    initialRoute: NativePageRoute,
+    resetKey: Any? = Unit,
+): WarmTabHostState {
+    val plan = PageTransitionPlan(
         active = PageSlotDescriptor(
             route = initialRoute,
             startVisual = PageVisual.Rest,
@@ -289,7 +456,208 @@ private class PageTransitionStateHolder(initialRoute: NativePageRoute) {
             isExiting = false,
         ),
     )
-    var activeAnim: LiveSlotAnim = LiveSlotAnim(Animatable(1f), Animatable(1f))
+    val warm = if (initialRoute.isPrimaryTab) {
+        mapOf(initialRoute.screenKey to initialRoute)
+    } else {
+        emptyMap()
+    }
+    return WarmTabHostState(
+        resetKey = resetKey,
+        transitionPlan = plan,
+        warmPrimaryRoutes = warm,
+    )
+}
+
+private fun sanitizeWarmPrimaryRoutes(
+    routes: Map<String, NativePageRoute>,
+    activeRoute: NativePageRoute,
+    exitingRoute: NativePageRoute?,
+): Map<String, NativePageRoute> {
+    val next = LinkedHashMap<String, NativePageRoute>(PRIMARY_TAB_SCREEN_KEYS.size)
+    for (key in PRIMARY_TAB_SCREEN_KEYS) {
+        val existing = routes[key] ?: continue
+        // Normalize dormant `items` route to `"items"` once it is neither active nor exiting so a
+        // subsequent one-shot deep-link (`items:school`, `items:inbox`, etc.) always registers cleanly.
+        val normalized = if (
+            key == "items" &&
+            activeRoute.screenKey != "items" &&
+            exitingRoute?.screenKey != "items" &&
+            existing.route != "items"
+        ) {
+            existing.copy(route = "items")
+        } else {
+            existing
+        }
+        next[key] = normalized
+    }
+    if (activeRoute.isPrimaryTab) {
+        next[activeRoute.screenKey] = activeRoute
+    }
+    // Sync outer campusView into a warm `campus` slot whenever campusView changes externally.
+    val warmCampus = next["campus"]
+    if (warmCampus != null && activeRoute.screenKey != "campus" && warmCampus.campusView != activeRoute.campusView) {
+        next["campus"] = warmCampus.copy(campusView = activeRoute.campusView)
+    }
+    return next
+}
+
+internal fun reduceWarmTabHost(
+    previous: WarmTabHostState,
+    target: NativePageRoute,
+    resetKey: Any? = previous.resetKey,
+    reducedMotion: Boolean,
+    activeVisual: PageVisual,
+    exitingVisual: PageVisual?,
+    activeVelocity: PageVisualVelocity = PageVisualVelocity.Zero,
+    exitingVelocity: PageVisualVelocity = PageVisualVelocity.Zero,
+): WarmTabHostState {
+    if (resetKey != previous.resetKey) {
+        return WarmTabHostState(
+            resetKey = resetKey,
+            transitionPlan = PageTransitionPlan(
+                active = PageSlotDescriptor(
+                    route = target,
+                    startVisual = PageVisual.Rest,
+                    endVisual = PageVisual.Rest,
+                    animated = false,
+                    isExiting = false,
+                ),
+                exiting = null,
+                exitingOnTop = false,
+                generation = previous.transitionPlan.generation + 1,
+            ),
+            warmPrimaryRoutes = if (target.isPrimaryTab) {
+                mapOf(target.screenKey to target)
+            } else {
+                emptyMap()
+            },
+        )
+    }
+
+    val nextPlan = reducePageTransitionPlan(
+        previous = previous.transitionPlan,
+        target = target,
+        reducedMotion = reducedMotion,
+        activeVisual = activeVisual,
+        exitingVisual = exitingVisual,
+        activeVelocity = activeVelocity,
+        exitingVelocity = exitingVelocity,
+    )
+    val nextWarm = sanitizeWarmPrimaryRoutes(
+        routes = previous.warmPrimaryRoutes,
+        activeRoute = nextPlan.active.route,
+        exitingRoute = nextPlan.exiting?.route,
+    )
+    if (nextPlan === previous.transitionPlan && nextWarm == previous.warmPrimaryRoutes) {
+        return previous
+    }
+    return WarmTabHostState(
+        resetKey = resetKey,
+        transitionPlan = nextPlan,
+        warmPrimaryRoutes = nextWarm,
+    )
+}
+
+internal fun settleWarmTabHostExiting(state: WarmTabHostState): WarmTabHostState {
+    if (state.transitionPlan.exiting == null) return state
+    val nextPlan = state.transitionPlan.copy(
+        exiting = null,
+        exitingOnTop = false,
+    )
+    return state.copy(
+        transitionPlan = nextPlan,
+        warmPrimaryRoutes = sanitizeWarmPrimaryRoutes(
+            routes = state.warmPrimaryRoutes,
+            activeRoute = nextPlan.active.route,
+            exitingRoute = null,
+        ),
+    )
+}
+
+internal fun settleWarmTabHostAll(state: WarmTabHostState): WarmTabHostState {
+    val plan = state.transitionPlan
+    if (!plan.active.animated && plan.exiting == null) return state
+    val nextPlan = plan.copy(
+        active = plan.active.copy(
+            startVisual = PageVisual.Rest,
+            endVisual = PageVisual.Rest,
+            animated = false,
+            initialVelocity = PageVisualVelocity.Zero,
+            transitionKind = null,
+        ),
+        exiting = null,
+        exitingOnTop = false,
+    )
+    return state.copy(
+        transitionPlan = nextPlan,
+        warmPrimaryRoutes = sanitizeWarmPrimaryRoutes(
+            routes = state.warmPrimaryRoutes,
+            activeRoute = nextPlan.active.route,
+            exitingRoute = null,
+        ),
+    )
+}
+
+/**
+ * Selects the next unvisited primary tab to prewarm during idle frames, prioritizing dock
+ * neighbors closest to the current active tab so the first lateral scrub is immediately warm.
+ */
+internal fun nextPrewarmPrimaryRoute(
+    state: WarmTabHostState,
+    defaultCampusView: String = "home",
+): NativePageRoute? {
+    if (state.transitionPlan.isAnimating) return null
+    val activeKey = state.transitionPlan.active.screenKey
+    val exitingKey = state.transitionPlan.exiting?.screenKey
+    val activeIndex = state.transitionPlan.active.route.index
+    val nextKey = PRIMARY_TAB_SCREEN_KEYS
+        .filter { key ->
+            key !in state.warmPrimaryRoutes && key != activeKey && key != exitingKey
+        }
+        .minWithOrNull(
+            compareBy<String> { key ->
+                abs(PRIMARY_TAB_SCREEN_KEYS.indexOf(key) - activeIndex)
+            }.thenBy { key ->
+                PRIMARY_TAB_SCREEN_KEYS.indexOf(key)
+            },
+        ) ?: return null
+    return NativePageRoute(route = nextKey, campusView = defaultCampusView)
+}
+
+internal fun prewarmPrimaryTab(
+    state: WarmTabHostState,
+    route: NativePageRoute,
+): WarmTabHostState {
+    if (!route.isPrimaryTab || route.screenKey in state.warmPrimaryRoutes) return state
+    return state.copy(
+        warmPrimaryRoutes = state.warmPrimaryRoutes + (route.screenKey to route),
+    )
+}
+
+private class LiveSlotAnim(start: PageVisual) {
+    val alpha: Animatable<Float, AnimationVector1D> = Animatable(start.alpha)
+    val translationXDp: Animatable<Float, AnimationVector1D> = Animatable(start.translationXDp)
+    val scale: Animatable<Float, AnimationVector1D> = Animatable(start.scale)
+
+    fun currentVisual(): PageVisual = PageVisual(
+        alpha = alpha.value.coerceIn(0f, 1f),
+        translationXDp = translationXDp.value,
+        scale = scale.value,
+    )
+
+    fun currentVelocity(): PageVisualVelocity = PageVisualVelocity(
+        alphaPerSec = alpha.velocity,
+        translationXDpPerSec = translationXDp.velocity,
+        scalePerSec = scale.velocity,
+    )
+}
+
+private class PageTransitionStateHolder(
+    initialRoute: NativePageRoute,
+    initialResetKey: Any?,
+) {
+    var hostState: WarmTabHostState = initialWarmTabHostState(initialRoute, initialResetKey)
+    var activeAnim: LiveSlotAnim = LiveSlotAnim(PageVisual.Rest)
     var exitingAnim: LiveSlotAnim? = null
 }
 
@@ -302,80 +670,110 @@ private fun Modifier.blockExitingPointers(): Modifier = pointerInput(Unit) {
 }
 
 /**
- * Synchronous, zero-lag, critically damped page transition host.
+ * Measures the tab subtree at full incoming viewport constraints (so `SubcomposeLayout` containers
+ * such as `BoxWithConstraints`, `HorizontalPager`, and `LazyColumn` stay composed at real dimensions
+ * and retain scroll/pager positions), while skipping placement when [isDormant] is `true`.
+ *
+ * In Compose UI, an unplaced `LayoutNode` (`isPlaced == false`) executes 0 draw passes, releases
+ * child `RenderNode` / `OwnedLayer` hardware buffers (0 GPU VRAM), and is automatically excluded
+ * from pointer hit-testing, focus traversal, and accessibility semantics.
+ */
+private fun Modifier.warmSlotPlacement(isDormant: Boolean): Modifier =
+    layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        layout(placeable.width, placeable.height) {
+            if (!isDormant) {
+                placeable.place(0, 0)
+            }
+        }
+    }
+
+private fun enterMotionStiffness(kind: PageTransitionKind?): Float = when (kind) {
+    PageTransitionKind.SUBPAGE_PUSH,
+    PageTransitionKind.SUBPAGE_POP -> NativeMotion.SubpageSwitchStiffness
+    else -> NativeMotion.TabSwitchStiffness
+}
+
+/**
+ * Synchronous, zero-lag, velocity-continuous, critically-damped page transition & warm-tab host.
  *
  * Key invariants:
- * - Resolves route changes synchronously during composition (zero 1-frame lag behind the bottom
- *   bar) using fresh per-generation [Animatable] instances (zero `snapTo` mutex suspension flash).
- * - Never records pages into extra offscreen `GraphicsLayer` display lists at rest or across
- *   child disposal — eliminating both double full-screen GPU recording and HWUI blank flashes
- *   when leaving screens that own a `rememberLayerBackdrop()` (such as Items).
- * - Retains the departing screen live only during its ~170ms exit with `LocalNativePageActive =
- *   false`, blocked pointers, blocked focus, and cleared semantics.
- * - Uses critically damped motion (`dampingRatio = 1.0f`) and complementary alpha curves so
- *   combined opacity stays above ~91% (zero background flash) with zero overshoot twitch.
+ * - Retains at most 5 primary tab UI trees (`today`, `week`, `items`, `campus`, `me`) warm in
+ *   composition (`LocalNativePageActive = false`, `LocalNativePageVisible = false`, unplaced ->
+ *   0 draw passes, 0 GPU `GraphicsLayer` VRAM), eliminating 40–90ms cold composition spikes.
+ * - Disposes transient sub-pages (`medical`, `import`) immediately after exit, and disposes all
+ *   warm slots immediately when [resetKey] changes.
+ * - Staggers idle prewarm one primary tab at a time (~450ms initial settle, ~300ms apart), pausing
+ *   immediately if a transition or modal overlay begins.
+ * - Preserves live spatial transform AND velocity across mid-flight interruptions (`A -> B -> C`
+ *   and `A -> B -> A`), and guarantees exact identity `graphicsLayer` (`alpha = 1f`,
+ *   `translationX = 0f`, `translationY = 0f`, `scaleX = 1f`, `scaleY = 1f`,
+ *   `CompositingStrategy.Auto`) at rest so Android HWUI never allocates an offscreen `SaveLayer`.
  */
 @Composable
 internal fun NativePageTransition(
     target: NativePageRoute,
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
+    resetKey: Any? = Unit,
+    prewarmEnabled: Boolean = false,
     content: @Composable (NativePageRoute) -> Unit,
 ) {
-    val holder = remember { PageTransitionStateHolder(target) }
+    val holder = remember { PageTransitionStateHolder(target, resetKey) }
     var settleTick by remember { mutableIntStateOf(0) }
     @Suppress("UNUSED_VARIABLE")
     val observedSettle = settleTick
 
-    val prevPlan = holder.plan
-    val nextPlan = Snapshot.withoutReadObservation {
+    val prevHost = holder.hostState
+    val prevPlan = prevHost.transitionPlan
+    val nextHost = Snapshot.withoutReadObservation {
         val activeVisual = if (!prevPlan.active.animated) {
             prevPlan.active.endVisual
         } else {
-            interpolatePageVisual(
-                prevPlan.active.startVisual,
-                prevPlan.active.endVisual,
-                holder.activeAnim.motion.value,
-                holder.activeAnim.fade.value,
-            )
+            holder.activeAnim.currentVisual()
         }
-        val exitingVisual = prevPlan.exiting?.let { ex ->
-            val anim = holder.exitingAnim
-            if (!ex.animated || anim == null) {
-                ex.endVisual
-            } else {
-                interpolatePageVisual(
-                    ex.startVisual,
-                    ex.endVisual,
-                    anim.motion.value,
-                    anim.fade.value,
-                )
-            }
+        val activeVel = if (!prevPlan.active.animated) {
+            PageVisualVelocity.Zero
+        } else {
+            holder.activeAnim.currentVelocity()
         }
-        reducePageTransitionPlan(
-            previous = prevPlan,
+        val prevEx = prevPlan.exiting
+        val prevExAnim = holder.exitingAnim
+        val exitingVisual = prevEx?.let { ex ->
+            if (!ex.animated || prevExAnim == null) ex.endVisual else prevExAnim.currentVisual()
+        }
+        val exitingVel = if (prevEx == null || !prevEx.animated || prevExAnim == null) {
+            PageVisualVelocity.Zero
+        } else {
+            prevExAnim.currentVelocity()
+        }
+        reduceWarmTabHost(
+            previous = prevHost,
             target = target,
+            resetKey = resetKey,
             reducedMotion = reducedMotion,
             activeVisual = activeVisual,
             exitingVisual = exitingVisual,
+            activeVelocity = activeVel,
+            exitingVelocity = exitingVel,
         )
     }
 
+    val nextPlan = nextHost.transitionPlan
     val nextActiveAnim: LiveSlotAnim
     val nextExitingAnim: LiveSlotAnim?
     if (nextPlan.generation != prevPlan.generation) {
-        val startVal = if (nextPlan.active.animated) 0f else 1f
-        nextActiveAnim = LiveSlotAnim(Animatable(startVal), Animatable(startVal))
-        nextExitingAnim = nextPlan.exiting?.let {
-            LiveSlotAnim(Animatable(0f), Animatable(0f))
-        }
+        nextActiveAnim = LiveSlotAnim(
+            if (nextPlan.active.animated) nextPlan.active.startVisual else PageVisual.Rest,
+        )
+        nextExitingAnim = nextPlan.exiting?.let { ex -> LiveSlotAnim(ex.startVisual) }
     } else {
         nextActiveAnim = holder.activeAnim
         nextExitingAnim = holder.exitingAnim
     }
 
     SideEffect {
-        holder.plan = nextPlan
+        holder.hostState = nextHost
         holder.activeAnim = nextActiveAnim
         holder.exitingAnim = nextExitingAnim
     }
@@ -385,126 +783,200 @@ internal fun NativePageTransition(
         val gen = nextPlan.generation
         coroutineScope {
             if (nextPlan.active.animated) {
+                val activeDesc = nextPlan.active
+                val stiffness = enterMotionStiffness(activeDesc.transitionKind)
                 launch {
-                    nextActiveAnim.motion.animateTo(
-                        targetValue = 1f,
+                    nextActiveAnim.translationXDp.animateTo(
+                        targetValue = activeDesc.endVisual.translationXDp,
                         animationSpec = spring(
                             dampingRatio = 1.0f,
-                            stiffness = 720f,
-                            visibilityThreshold = 0.004f,
+                            stiffness = stiffness,
+                            visibilityThreshold = 0.08f,
                         ),
+                        initialVelocity = activeDesc.initialVelocity.translationXDpPerSec,
                     )
                 }
                 launch {
-                    nextActiveAnim.fade.animateTo(
-                        targetValue = 1f,
-                        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+                    nextActiveAnim.scale.animateTo(
+                        targetValue = activeDesc.endVisual.scale,
+                        animationSpec = spring(
+                            dampingRatio = 1.0f,
+                            stiffness = stiffness,
+                            visibilityThreshold = 0.0005f,
+                        ),
+                        initialVelocity = activeDesc.initialVelocity.scalePerSec,
                     )
                 }
+                launch {
+                    if (abs(activeDesc.initialVelocity.alphaPerSec) > 0.05f) {
+                        nextActiveAnim.alpha.animateTo(
+                            targetValue = activeDesc.endVisual.alpha,
+                            animationSpec = spring(
+                                dampingRatio = 1.0f,
+                                stiffness = 820f,
+                                visibilityThreshold = 0.004f,
+                            ),
+                            initialVelocity = activeDesc.initialVelocity.alphaPerSec,
+                        )
+                    } else {
+                        nextActiveAnim.alpha.animateTo(
+                            targetValue = activeDesc.endVisual.alpha,
+                            animationSpec = tween(durationMillis = 135, easing = FastOutSlowInEasing),
+                        )
+                    }
+                }
             }
-            if (nextPlan.exiting != null && nextExitingAnim != null) {
+            val exitingDesc = nextPlan.exiting
+            if (exitingDesc != null && nextExitingAnim != null) {
                 launch {
                     coroutineScope {
                         launch {
-                            nextExitingAnim.motion.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 175, easing = FastOutSlowInEasing),
+                            nextExitingAnim.translationXDp.animateTo(
+                                targetValue = exitingDesc.endVisual.translationXDp,
+                                animationSpec = spring(
+                                    dampingRatio = 1.0f,
+                                    stiffness = 720f,
+                                    visibilityThreshold = 0.10f,
+                                ),
+                                initialVelocity = exitingDesc.initialVelocity.translationXDpPerSec,
                             )
                         }
                         launch {
-                            nextExitingAnim.fade.animateTo(
-                                targetValue = 1f,
-                                animationSpec = tween(durationMillis = 165, easing = ExitAlphaEasing),
+                            nextExitingAnim.scale.animateTo(
+                                targetValue = exitingDesc.endVisual.scale,
+                                animationSpec = spring(
+                                    dampingRatio = 1.0f,
+                                    stiffness = 720f,
+                                    visibilityThreshold = 0.0005f,
+                                ),
+                                initialVelocity = exitingDesc.initialVelocity.scalePerSec,
+                            )
+                        }
+                        launch {
+                            nextExitingAnim.alpha.animateTo(
+                                targetValue = exitingDesc.endVisual.alpha,
+                                animationSpec = tween(durationMillis = 155, easing = ExitAlphaEasing),
                             )
                         }
                     }
-                    // Dispose the exiting layer as soon as it becomes invisible so an on-top
-                    // popping sub-page never leaves a dead touch window over the revealed parent.
-                    if (holder.plan.generation == gen && holder.plan.exiting != null) {
-                        holder.plan = holder.plan.copy(
-                            exiting = null,
-                            exitingOnTop = false,
-                        )
+                    // Immediately unplace warm primary tabs / dispose transient sub-pages once invisible
+                    // so an on-top popping sub-page never leaves a dead touch window over the parent.
+                    if (holder.hostState.transitionPlan.generation == gen &&
+                        holder.hostState.transitionPlan.exiting != null
+                    ) {
+                        holder.hostState = settleWarmTabHostExiting(holder.hostState)
                         holder.exitingAnim = null
                         settleTick++
                     }
                 }
             }
         }
-        if (holder.plan.generation == gen && (holder.plan.active.animated || holder.plan.exiting != null)) {
-            holder.plan = holder.plan.copy(
-                active = holder.plan.active.copy(
-                    startVisual = PageVisual.Rest,
-                    endVisual = PageVisual.Rest,
-                    animated = false,
-                ),
-                exiting = null,
-                exitingOnTop = false,
-            )
+        if (holder.hostState.transitionPlan.generation == gen &&
+            holder.hostState.transitionPlan.isAnimating
+        ) {
+            holder.hostState = settleWarmTabHostAll(holder.hostState)
             holder.exitingAnim = null
             settleTick++
         }
     }
 
-    val pxPerDp = LocalDensity.current.density
-    val outerActive = LocalNativePageActive.current
-    val slots = remember(nextPlan, nextActiveAnim, nextExitingAnim) {
-        buildList(2) {
-            nextPlan.exiting?.let { ex ->
-                if (nextExitingAnim != null) add(ex to nextExitingAnim)
-            }
-            add(nextPlan.active to nextActiveAnim)
+    // Staggered idle prewarm: warms unvisited primary tabs one-by-one during idle frames and pauses
+    // immediately whenever a transition or modal overlay begins.
+    LaunchedEffect(
+        prewarmEnabled,
+        nextHost.resetKey,
+        nextPlan.isAnimating,
+        nextPlan.generation,
+    ) {
+        if (!prewarmEnabled || nextPlan.isAnimating) return@LaunchedEffect
+        if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) return@LaunchedEffect
+        delay(PREWARM_INITIAL_SETTLE_MS)
+        while (prewarmEnabled && !holder.hostState.transitionPlan.isAnimating) {
+            val nextPrewarm = nextPrewarmPrimaryRoute(holder.hostState, target.campusView) ?: break
+            withFrameNanos { }
+            if (!prewarmEnabled || holder.hostState.transitionPlan.isAnimating) break
+            holder.hostState = prewarmPrimaryTab(holder.hostState, nextPrewarm)
+            settleTick++
+            withFrameNanos { }
+            if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) break
+            delay(PREWARM_STEP_INTERVAL_MS)
         }
     }
 
-    Box(modifier.fillMaxSize().clipToBounds()) {
-        for ((slot, anim) in slots) {
-            key(slot.screenKey) {
-                val layerZ = if (slot.isExiting) {
-                    if (nextPlan.exitingOnTop) 1f else 0f
-                } else {
-                    if (nextPlan.exitingOnTop) 0f else 1f
-                }
-                val slotModifier = Modifier
-                    .fillMaxSize()
-                    .zIndex(layerZ)
-                    .graphicsLayer {
-                        if (!slot.animated) {
-                            alpha = 1f
-                            translationX = 0f
-                            scaleX = 1f
-                            scaleY = 1f
-                        } else {
-                            val visual = interpolatePageVisual(
-                                from = slot.startVisual,
-                                to = slot.endVisual,
-                                motionProgress = anim.motion.value,
-                                alphaProgress = anim.fade.value,
-                            )
-                            alpha = visual.alpha
-                            translationX = visual.translationXDp * pxPerDp
-                            scaleX = visual.scale
-                            scaleY = visual.scale
-                        }
+    val pxPerDp = LocalDensity.current.density
+    val outerActive = LocalNativePageActive.current
+
+    key(nextHost.resetKey) {
+        Box(
+            modifier
+                .fillMaxSize()
+                .clipToBounds()
+                .preferredFrameRate(
+                    if (nextPlan.isAnimating) FrameRateCategory.High else FrameRateCategory.Default,
+                ),
+        ) {
+            for (slot in nextHost.slots) {
+                key(slot.screenKey) {
+                    val descriptor = slot.descriptor
+                    val anim = when (slot.role) {
+                        PageSlotRole.ACTIVE -> nextActiveAnim
+                        PageSlotRole.EXITING -> nextExitingAnim
+                        PageSlotRole.DORMANT -> null
                     }
-                    .then(
-                        if (slot.isExiting) {
-                            Modifier
-                                .focusProperties {
-                                    canFocus = false
-                                    onEnter = { cancelFocusChange() }
-                                }
-                                .clearAndSetSemantics {}
-                                .blockExitingPointers()
-                        } else {
-                            Modifier
-                        },
-                    )
-                Box(slotModifier) {
-                    CompositionLocalProvider(
-                        LocalNativePageActive provides (outerActive && !slot.isExiting),
-                    ) {
-                        content(slot.route)
+                    val slotModifier = Modifier
+                        .warmSlotPlacement(isDormant = slot.isDormant)
+                        .fillMaxSize()
+                        .then(
+                            if (slot.isDormant) {
+                                Modifier
+                                    .focusProperties {
+                                        canFocus = false
+                                        onEnter = { cancelFocusChange() }
+                                    }
+                                    .clearAndSetSemantics {}
+                            } else {
+                                Modifier
+                                    .zIndex(slot.zIndex)
+                                    .graphicsLayer {
+                                        if (descriptor == null || !descriptor.animated || anim == null) {
+                                            alpha = 1f
+                                            translationX = 0f
+                                            translationY = 0f
+                                            scaleX = 1f
+                                            scaleY = 1f
+                                            compositingStrategy = CompositingStrategy.Auto
+                                        } else {
+                                            alpha = anim.alpha.value.coerceIn(0f, 1f)
+                                            translationX = anim.translationXDp.value * pxPerDp
+                                            translationY = 0f
+                                            val sc = anim.scale.value
+                                            scaleX = sc
+                                            scaleY = sc
+                                            compositingStrategy = CompositingStrategy.Auto
+                                        }
+                                    }
+                                    .then(
+                                        if (slot.isExiting) {
+                                            Modifier
+                                                .focusProperties {
+                                                    canFocus = false
+                                                    onEnter = { cancelFocusChange() }
+                                                }
+                                                .clearAndSetSemantics {}
+                                                .blockExitingPointers()
+                                        } else {
+                                            Modifier
+                                        },
+                                    )
+                            },
+                        )
+                    Box(slotModifier) {
+                        CompositionLocalProvider(
+                            LocalNativePageActive provides (outerActive && slot.isActive),
+                            LocalNativePageVisible provides slot.isPageVisible,
+                        ) {
+                            content(slot.route)
+                        }
                     }
                 }
             }

@@ -56,6 +56,13 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
+internal fun normalizeCampusSection(raw: String): String = when (raw.trim().lowercase(java.util.Locale.ROOT)) {
+    "notices", "notice", "news" -> "notices"
+    "life", "bus", "charging", "charge", "power", "utility", "library", "network", "webvpn", "entrances" -> "life"
+    "calendar", "cal", "schedule", "term" -> "calendar"
+    else -> "home"
+}
+
 /** Function-for-function presentation port of Campus.tsx, BusBoard.tsx and lib/live.ts. */
 @Composable
 fun NativeCampusScreen(
@@ -66,16 +73,17 @@ fun NativeCampusScreen(
     onSectionChange: (String) -> Unit = {},
 ) {
     val sectionOrder = listOf("home", "notices", "life", "calendar")
-    val normalizedInitial = initialSection.takeIf { it in sectionOrder } ?: "home"
-    var section by rememberSaveable { mutableStateOf(normalizedInitial) }
+    val normalizedInitial = normalizeCampusSection(initialSection)
+    var savedSection by rememberSaveable { mutableStateOf(normalizedInitial) }
     var lastExternalSection by rememberSaveable { mutableStateOf(normalizedInitial) }
     var showAllServices by rememberSaveable { mutableStateOf(false) }
     val chargingCache = remember { mutableStateOf<List<CampusCharge>>(emptyList()) }
     val busCache = remember { mutableStateOf<JSONObject?>(null) }
+    val section = if (normalizedInitial != lastExternalSection) normalizedInitial else savedSection
     LaunchedEffect(normalizedInitial) {
         if (normalizedInitial != lastExternalSection) {
             lastExternalSection = normalizedInitial
-            section = normalizedInitial
+            savedSection = normalizedInitial
         }
     }
     CampusAutoProbeEffect(store, s, enabled = section == "life" || (section == "home" && showAllServices))
@@ -85,7 +93,7 @@ fun NativeCampusScreen(
     var syncError by remember { mutableStateOf<String?>(null) }
     fun selectSection(next: String) {
         if (next != section) {
-            section = next
+            savedSection = next
             lastExternalSection = next
             onSectionChange(next)
         }
@@ -452,7 +460,8 @@ private fun CampusModePill(
 ) {
     val scope = rememberCoroutineScope()
     val reduced = LocalLiquidGlassReducedMotion.current
-    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing, reduced, "campus-mode-sync")
+    val pageActive = LocalNativePageActive.current
+    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing && pageActive, reduced, "campus-mode-sync")
     val busy = s.loading || s.syncing
     val label = academicCalmModeLabel(s)
     Box(

@@ -1,8 +1,12 @@
 package com.stuassistant.app.nativeapp
 
+import com.stuassistant.app.glass.ContinuousDragKernel
 import com.stuassistant.app.glass.DragLockDecision
 import com.stuassistant.app.glass.TabDragMath
+import com.stuassistant.app.glass.TabScrubSession
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BottomBarGestureTest {
@@ -247,5 +251,159 @@ class BottomBarGestureTest {
             0,
             TabDragMath.resolveDragTargetIndex(0.4f, velocityPxPerSec = 900f, totalDx = 80f, tabWidth, 1, true),
         )
+    }
+
+    @Test
+    fun rapid240HzDragAdvancesMonotonicallyEveryFrameWithoutFreezing() {
+        val kernel = ContinuousDragKernel(valueRange = 0f..4f, visibilityThreshold = 0.001f)
+        kernel.syncExternalValue(0f)
+        kernel.beginDrag(currentAnimatedValue = 0f, initialTarget = 0.05f, immediateLock = true)
+        assertTrue(kernel.lockedOneToOne)
+
+        val totalSamples = 72 // 72 samples at 240 Hz = 300 ms sweep from 0 -> 4
+        val dtVsync = 1f / 120f // 120 Hz display (2 touch samples per VSync!)
+        var prevFrameValue = 0f
+
+        for (frame in 1..36) {
+            val sampleA = ((frame * 2 - 1).toFloat() / totalSamples) * 4f
+            val sampleB = ((frame * 2).toFloat() / totalSamples) * 4f
+            // Two rapid 4.16 ms touch updates arrive before a single VSync frame runs:
+            kernel.updateTarget(sampleA)
+            kernel.updateTarget(sampleB)
+
+            val next = kernel.stepFrame(dtVsync, reducedMotion = false)
+            assertTrue("Frame $frame froze instead of advancing: $next <= $prevFrameValue", next > prevFrameValue)
+            assertEquals(sampleB, next, 1e-5f)
+            assertTrue("Expected positive drag velocity during sweep", kernel.valueVelocityPerSec > 1f)
+            prevFrameValue = next
+        }
+
+        assertEquals(4f, kernel.currentValue, 1e-5f)
+
+        // When finger holds stationary at tab 4, velocity decays smoothly to 0f and kernel parks at rest.
+        repeat(24) {
+            kernel.stepFrame(dtVsync, reducedMotion = false)
+        }
+        assertEquals(0f, kernel.valueVelocityPerSec, 1e-5f)
+        assertTrue(kernel.isAtRest())
+    }
+
+    @Test
+    fun unselectedTabCatchUpConvergesWithoutOvershootAndLocksOneToOne() {
+        val kernel = ContinuousDragKernel(valueRange = 0f..4f, visibilityThreshold = 0.001f)
+        kernel.syncExternalValue(0f)
+
+        // Active tab is 0, finger touches down on unselected tab 3 and scrubs right toward 3.6.
+        kernel.beginDrag(currentAnimatedValue = 0f, initialTarget = 3.0f, immediateLock = false)
+        assertFalse(kernel.lockedOneToOne)
+
+        val dtVsync = 1f / 120f
+        var prev = 0f
+        var lockedFrame = -1
+
+        for (frame in 1..28) {
+            val movingFingerTarget = (3.0f + frame * 0.02f).coerceAtMost(3.6f)
+            kernel.updateTarget(movingFingerTarget)
+            val current = kernel.stepFrame(dtVsync, reducedMotion = false)
+            assertTrue("Catch-up must advance immediately from frame 1 (frame=$frame)", current > prev || current == movingFingerTarget)
+            assertTrue("Critically-damped catch-up must never overshoot target", current <= movingFingerTarget + 1e-4f)
+            if (kernel.lockedOneToOne && lockedFrame < 0) {
+                lockedFrame = frame
+            }
+            if (kernel.lockedOneToOne) {
+                // Once locked in, tracking must be exact 1:1 with zero lag on every subsequent frame.
+                assertEquals(movingFingerTarget, current, 1e-5f)
+            }
+            prev = current
+        }
+
+        assertTrue("Expected catch-up to lock into 1:1 tracking within ~20 frames, got $lockedFrame", lockedFrame in 1..22)
+        assertTrue(kernel.lockedOneToOne)
+    }
+
+    @Test
+    fun scrubHysteresisTicksOncePerTabAndIgnoresBoundaryChatter() {
+        val session = TabScrubSession(tabsCount = 5, startSelectedIndex = 0)
+        assertFalse(session.onDragLocked(initialDragPos = 0.06f, uptimeMillis = 0L))
+
+        val tickedTabs = mutableListOf<Int>()
+        // Sweep 0 -> 4 in fine 0.04 tab increments: must tick strictly once for 1, 2, 3, 4.
+        var t = 4L
+        var pos = 0.08f
+        while (pos <= 4.0f) {
+            if (session.onDragMoved(pos, t)) {
+                tickedTabs += session.lastTickIndex
+            }
+            pos += 0.04f
+            t += 4L
+        }
+        assertEquals(listOf(1, 2, 3, 4), tickedTabs)
+
+        // Boundary chatter around 3.49 <-> 3.51 must NOT emit any false ticks.
+        val chatterTicks = mutableListOf<Int>()
+        for (osc in listOf(3.52f, 3.49f, 3.51f, 3.48f, 3.52f, 3.49f)) {
+            t += 4L
+            if (session.onDragMoved(osc, t)) {
+                chatterTicks += session.lastTickIndex
+            }
+        }
+        assertTrue("Boundary micro-jitter must not buzz repeatedly", chatterTicks.isEmpty())
+
+        // Reversing intentionally back into tab 3 and tab 2 ticks once each.
+        for (backPos in listOf(3.35f, 3.00f, 2.35f, 2.00f)) {
+            t += 8L
+            if (session.onDragMoved(backPos, t)) {
+                chatterTicks += session.lastTickIndex
+            }
+        }
+        assertEquals(listOf(3, 2), chatterTicks)
+    }
+
+    @Test
+    fun dwellCommitFiresOnceOnIntentionalHoldButNeverDuringFastOrSlowSweep() {
+        // 1. Fast 240 Hz sweep across 0 -> 4: zero intermediate dwell commits.
+        val fastSweep = TabScrubSession(tabsCount = 5, startSelectedIndex = 0)
+        fastSweep.onDragLocked(0.05f, uptimeMillis = 100L)
+        for (step in 1..60) {
+            val pos = (step / 60f) * 4f
+            val now = 100L + step * 4L
+            fastSweep.onDragMoved(pos, now)
+            assertEquals(-1, fastSweep.pollDwellCommit(now))
+        }
+
+        // 2. Steady moderate sweep across 0 -> 4 over 800 ms: zero intermediate dwell commits.
+        val steadySweep = TabScrubSession(tabsCount = 5, startSelectedIndex = 0)
+        steadySweep.onDragLocked(0.05f, uptimeMillis = 1000L)
+        for (step in 1..80) {
+            val pos = (step / 80f) * 4f // 0.05 tabs every 10 ms = 5 tabs/sec (> jitter threshold)
+            val now = 1000L + step * 10L
+            steadySweep.onDragMoved(pos, now)
+            assertEquals(-1, steadySweep.pollDwellCommit(now))
+        }
+
+        // 3. Intentional drag to tab 2 + stationary hold (with capacitive micro-jitter <= 0.025f) >= 115 ms:
+        val dwell = TabScrubSession(tabsCount = 5, startSelectedIndex = 0)
+        dwell.onDragLocked(0.05f, uptimeMillis = 2000L)
+        dwell.onDragMoved(1.10f, uptimeMillis = 2030L)
+        dwell.onDragMoved(2.02f, uptimeMillis = 2060L)
+
+        // Micro-jitter before 115 ms must not reset the dwell anchor or fire prematurely.
+        dwell.onDragMoved(2.035f, uptimeMillis = 2110L)
+        assertEquals(-1, dwell.pollDwellCommit(2110L))
+        dwell.onDragMoved(2.005f, uptimeMillis = 2150L)
+        assertEquals(-1, dwell.pollDwellCommit(2150L))
+        assertTrue(dwell.remainingMillisUntilDwellCommit(2150L) in 1L..30L)
+
+        // At 2060 + 115 = 2175 ms, dwell commits tab 2 strictly ONCE!
+        assertEquals(2, dwell.pollDwellCommit(2175L))
+        assertEquals(2, dwell.lastCommittedIndex)
+        assertEquals(Long.MAX_VALUE, dwell.remainingMillisUntilDwellCommit(2250L))
+        assertEquals(-1, dwell.pollDwellCommit(2300L))
+
+        // Continuing finger slide from tab 2 to tab 3 and holding another 115 ms commits tab 3 once.
+        dwell.onDragMoved(3.04f, uptimeMillis = 2350L)
+        assertEquals(-1, dwell.pollDwellCommit(2420L))
+        assertEquals(3, dwell.pollDwellCommit(2466L))
+        assertEquals(-1, dwell.pollDwellCommit(2600L))
     }
 }

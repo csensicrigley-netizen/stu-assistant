@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,9 +33,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -91,6 +92,7 @@ fun LiquidSlider(
         Color(0xFF787878).copy(0.2f), Color(0xFF787880).copy(0.36f), darkProgress,
     )
 
+    val capsuleShape = remember { Capsule() }
     val trackBackdrop = rememberLayerBackdrop()
 
     BoxWithConstraints(
@@ -130,13 +132,16 @@ fun LiquidSlider(
                 onDrag = { _, _ -> },
             )
         }
+        val isThumbElevated by remember(dampedDragAnimation) {
+            derivedStateOf { dampedDragAnimation.pressProgress > 0.001f }
+        }
         LaunchedEffect(dampedDragAnimation) {
-            // Keep upstream spring motion, but never use its asynchronous target
-            // as the next input position or let external rounding replace a drag.
-            snapshotFlow { if (isDragging) dragValue else latestValue().coerceIn(valueRange) }
-                .collectLatest { value ->
-                    if (dampedDragAnimation.targetValue != value) {
-                        dampedDragAnimation.updateValue(value)
+            // Observe external value mutations only when not actively dragging; active drag feeds
+            // DampedDragAnimation's zero-cancel frame kernel synchronously in pointerInput.
+            snapshotFlow { isDragging to latestValue().coerceIn(valueRange) }
+                .collectLatest { (dragging, externalValue) ->
+                    if (!dragging && abs(dampedDragAnimation.targetValue - externalValue) > visibilityThreshold * 0.5f) {
+                        dampedDragAnimation.settleToValue(externalValue)
                     }
                 }
         }
@@ -167,7 +172,7 @@ fun LiquidSlider(
         Box(Modifier.layerBackdrop(trackBackdrop)) {
             Box(
                 Modifier
-                    .clip(Capsule())
+                    .clip(capsuleShape)
                     .background(trackColor)
                     .height(6f.dp)
                     .fillMaxWidth()
@@ -209,23 +214,31 @@ fun LiquidSlider(
                             }
                         }
                     ),
-                    shape = { Capsule() },
+                    shape = { capsuleShape },
                     effects = {
                         val progress = dampedDragAnimation.pressProgress
-                        blur(8f.dp.toPx() * (1f - progress))
-                        lens(
-                            10f.dp.toPx() * progress,
-                            14f.dp.toPx() * progress,
-                            chromaticAberration = true
-                        )
+                        if (progress < 1f) {
+                            blur(8f.dp.toPx() * (1f - progress))
+                        }
+                        if (progress > 0f) {
+                            lens(
+                                10f.dp.toPx() * progress,
+                                14f.dp.toPx() * progress,
+                                chromaticAberration = true
+                            )
+                        }
                     },
-                    highlight = {
-                        val progress = dampedDragAnimation.pressProgress
-                        Highlight.Ambient.copy(
-                            width = Highlight.Ambient.width / 1.5f,
-                            blurRadius = Highlight.Ambient.blurRadius / 1.5f,
-                            alpha = progress
-                        )
+                    highlight = if (isThumbElevated) {
+                        {
+                            val progress = dampedDragAnimation.pressProgress
+                            Highlight.Ambient.copy(
+                                width = Highlight.Ambient.width / 1.5f,
+                                blurRadius = Highlight.Ambient.blurRadius / 1.5f,
+                                alpha = progress
+                            )
+                        }
+                    } else {
+                        null
                     },
                     shadow = {
                         Shadow(
@@ -233,12 +246,16 @@ fun LiquidSlider(
                             color = Color.Black.copy(alpha = 0.05f)
                         )
                     },
-                    innerShadow = {
-                        val progress = dampedDragAnimation.pressProgress
-                        InnerShadow(
-                            radius = 4f.dp * progress,
-                            alpha = progress
-                        )
+                    innerShadow = if (isThumbElevated) {
+                        {
+                            val progress = dampedDragAnimation.pressProgress
+                            InnerShadow(
+                                radius = 4f.dp * progress,
+                                alpha = progress
+                            )
+                        }
+                    } else {
+                        null
                     },
                     layerBlock = {
                         scaleX = dampedDragAnimation.scaleX
@@ -285,6 +302,10 @@ fun LiquidSlider(
                             dragInput.start(latestValue())
                             dragValue = dragInput.value
                             isDragging = true
+                            dampedDragAnimation.beginDrag(
+                                initialDragValue = dragValue,
+                                immediateLock = true,
+                            )
                             dampedDragAnimation.press()
                             pressedVisual = true
                         }
@@ -312,6 +333,8 @@ fun LiquidSlider(
                                             dampedDragAnimation.settleToValue(dragInput.value)
                                             latestOnValueChange(dragInput.value)
                                             latestOnValueChangeFinished()
+                                        } else {
+                                            dampedDragAnimation.settleToValue(dampedDragAnimation.targetValue)
                                         }
                                     } else {
                                         val targetValue = valueForPositionX(change.position.x)
@@ -351,6 +374,10 @@ fun LiquidSlider(
                                             isDragging = true
                                             didDrag = true
                                             emittedDraft = true
+                                            dampedDragAnimation.beginDrag(
+                                                initialDragValue = dragValue,
+                                                immediateLock = false,
+                                            )
                                             dampedDragAnimation.press()
                                             pressedVisual = true
                                             latestOnValueChange(dragValue)
@@ -361,6 +388,7 @@ fun LiquidSlider(
                                                 didDrag = true
                                                 emittedDraft = true
                                                 dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                                dampedDragAnimation.updateValue(dragValue)
                                                 latestOnValueChange(dragValue)
                                             }
                                         }
@@ -371,6 +399,7 @@ fun LiquidSlider(
                                             didDrag = true
                                             emittedDraft = true
                                             dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                            dampedDragAnimation.updateValue(dragValue)
                                             latestOnValueChange(dragValue)
                                         }
                                     }
@@ -382,6 +411,7 @@ fun LiquidSlider(
                                         didDrag = true
                                         emittedDraft = true
                                         dragValue = dragInput.dragBy(stepX, trackWidth, isLtr)
+                                        dampedDragAnimation.updateValue(dragValue)
                                         latestOnValueChange(dragValue)
                                     }
                                 }
