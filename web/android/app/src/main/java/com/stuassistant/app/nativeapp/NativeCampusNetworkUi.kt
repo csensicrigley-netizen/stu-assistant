@@ -423,28 +423,50 @@ internal fun campusSourceStatusDetail(
     return listOfNotNull(cacheNote, hint.takeIf { it.isNotBlank() }).joinToString(" · ").takeIf { it.isNotBlank() }
 }
 
-internal fun campusLastSuccessMs(state: NativeState): Long? {
-    val fromSources = state.statusSources
-        .filter { it.source != "public" }
-        .mapNotNull { src ->
-            src.lastSuccessAt
-                ?.takeIf { it.isFinite() && it > 0.0 }
-                ?.let { (it * 1000.0).toLong() }
-        }
-        .maxOrNull()
-    val synced = state.syncedAt?.takeIf { it > 0L }
-    return listOfNotNull(synced, fromSources).maxOrNull()
-}
+private fun StatusSource.successMillis(): Long? =
+    lastSuccessAt?.takeIf { it.isFinite() && it > 0.0 }?.let { (it * 1000.0).toLong() }
+
+// Only these sources participate in a direct school sync. A successful notice
+// fetch, a manual import or an old account's timestamp says nothing about them.
+internal fun NativeState.hasSchoolSync() = boundSources.any { it in CampusDeferredSyncStore.SYNCABLE_SOURCES }
+
+private fun NativeState.schoolStatuses() = boundSources
+    .filter { it in CampusDeferredSyncStore.SYNCABLE_SOURCES }
+    .map { statusSource(it) }
+
+private fun List<StatusSource?>.latestSuccessMs(): Long? = maxOfOrNull { it?.successMillis() ?: 0L }?.takeIf { it > 0L }
+
+internal fun campusLastSuccessMs(state: NativeState): Long? = state.schoolStatuses().latestSuccessMs()
 
 internal fun academicCalmModeLabel(
     state: NativeState,
     nowMs: Long = AcademicClock.nowMillis(),
 ): String {
-    if (state.syncing) return "同步中…"
+    if (state.syncing) return if (state.hasSchoolSync()) "同步中…" else "刷新通知中…"
     if (state.loading) return "读取中…"
     if (state.sample) return "示例数据 ›"
-    val lastMs = campusLastSuccessMs(state)
     val net = state.campusNetwork
+    if (!state.hasSchoolSync()) {
+        val noticeMs = state.statusSource("public")?.successMillis()
+        return when {
+            net.isCaptivePortal -> "待认证"
+            net.isOffline -> "离线"
+            noticeMs == null -> "刷新通知"
+            else -> "通知 · ${AcademicClock.ago(noticeMs, nowMs)}"
+        }
+    }
+    val states = state.schoolStatuses()
+    if (states.any { it?.state == "need_login" }) return "需重新登录"
+    if (!net.isOffline && !net.isCaptivePortal && !net.isProxyInterfered) {
+        val synced = states.count { it?.state == "ok" && it.successMillis() != null }
+        if (synced in 1 until states.size) return "部分未同步"
+        states.firstOrNull { it?.state == "maintenance" }?.let {
+            return if (it.failureKind.isBlank()) "待同步" else campusSourceShortStatus(it, net)
+        }
+        if (states.any { it?.state == "failed" }) return "同步失败"
+        if (net.deferredSources.any { it in state.boundSources }) return "待同步"
+    }
+    val lastMs = states.latestSuccessMs()
     if (state.mode == "cached" || net.isOffline || net.isCaptivePortal || net.isProxyInterfered) {
         if (lastMs != null) {
             val ago = AcademicClock.ago(lastMs, nowMs)
@@ -457,15 +479,14 @@ internal fun academicCalmModeLabel(
         return when {
             net.isCaptivePortal -> "待认证"
             net.isOffline -> "离线"
-            state.boundSources.isNotEmpty() -> "待同步"
-            else -> "未连接"
+            else -> "待同步"
         }
     }
-    return lastMs?.let { "${AcademicClock.ago(it, nowMs)}更新" } ?: "已更新"
+    return lastMs?.let { "${AcademicClock.ago(it, nowMs)}同步" } ?: "待同步"
 }
 
 @Composable
-internal fun CampusSyncButton(state: NativeState, onClick: () -> Unit) {
+internal fun CampusSyncButton(state: NativeState, nowMs: Long, onClick: () -> Unit) {
     val reduced = LocalLiquidGlassReducedMotion.current
     val pulse = rememberSubtlePulseAlpha(
         state.syncing && LocalNativePageActive.current, reduced, "campus-sync-label",
@@ -474,7 +495,7 @@ internal fun CampusSyncButton(state: NativeState, onClick: () -> Unit) {
     // Neither a rectangular bounds clip nor an offscreen alpha buffer may
     // surround the glass shadow and interactive press deformation.
     NButton(
-        label = academicCalmModeLabel(state),
+        label = academicCalmModeLabel(state, nowMs),
         onClick = onClick,
         enabled = !state.loading && !state.syncing,
         haptic = if (state.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,

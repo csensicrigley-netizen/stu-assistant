@@ -154,7 +154,7 @@ fun NativeMeScreen(
     val foregroundActive = campusForeground()
     var sourcesNowMs by remember { mutableLongStateOf(AcademicClock.nowMillis()) }
     LaunchedEffect(effectivePanel, foregroundActive) {
-        if (effectivePanel != "sources" || !foregroundActive) return@LaunchedEffect
+        if (effectivePanel !in setOf("main", "sources") || !foregroundActive) return@LaunchedEffect
         while (true) {
             sourcesNowMs = AcademicClock.nowMillis()
             delay(60_000)
@@ -255,6 +255,7 @@ fun NativeMeScreen(
         when (activePanel) {
             "main" -> NativeMeOverview(
                 s = s,
+                nowMs = sourcesNowMs,
                 connected = connected,
                 hasCampusBound = hasCampusBound,
                 hasMedBound = hasMedBound,
@@ -481,7 +482,11 @@ fun NativeMeScreen(
                                 NText("数据来源", 19, bold = true, maxLines = 1, softWrap = false)
                             }
                             NButton(
-                                label = if (s.syncing || busyAction == "sync") "同步中…" else "立即同步",
+                                label = when {
+                                    s.syncing || busyAction == "sync" -> if (s.hasSchoolSync()) "同步中…" else "刷新中…"
+                                    s.hasSchoolSync() -> "立即同步"
+                                    else -> "刷新通知"
+                                },
                                 enabled = !s.syncing && !busy,
                                 onClick = {
                                     if (s.syncing || busyAction != null) return@NButton
@@ -492,7 +497,9 @@ fun NativeMeScreen(
                                 haptic = NativeButtonHaptic.Submit,
                             )
                         }
-                        s.syncedAt?.let { NText("${AcademicClock.ago(it, sourcesNowMs)}更新", 13, muted = true, tabularNums = true) }
+                        if (!s.sample && (hasCampusBound || hasMedBound || s.statusSource("public") != null)) {
+                            NText(academicCalmModeLabel(s, sourcesNowMs), 13, muted = true, tabularNums = true)
+                        }
                         message?.let { NText(it, 13, muted = true) }
                         NError(actionError ?: s.error)
                         NCard {
@@ -795,6 +802,7 @@ fun NativeMeScreen(
 @OptIn(ExperimentalLayoutApi::class)
 private fun NativeMeOverview(
     s: NativeState,
+    nowMs: Long,
     connected: Boolean,
     hasCampusBound: Boolean,
     hasMedBound: Boolean,
@@ -914,8 +922,7 @@ private fun NativeMeOverview(
     val paletteName = NATIVE_PALETTES.firstOrNull { it.key == s.palette }?.label ?: "海蓝"
     val styleName = if (s.style == "modern") "简约" else "液态玻璃"
     val sourceStatus = when {
-        s.syncedAt != null && connected -> "${AcademicClock.ago(s.syncedAt)}同步"
-        hasCampusBound || hasMedBound -> "已连接"
+        hasCampusBound || hasMedBound -> academicCalmModeLabel(s, nowMs)
         hasManualTimetable -> "已导入"
         else -> "未连接"
     }

@@ -101,7 +101,7 @@ fun NativeCampusScreen(
             onSectionChange(next)
         }
     }
-    NPage("校园", "", actions = { CampusModePill(store, s, onConnect) { syncError = it } }) {
+    NPage("校园", "", actions = { CampusModePill(store, s, now.ms, onConnect) { syncError = it } }) {
         NError(syncError)
         val c = LocalNativeColors.current
         val reduced = LocalLiquidGlassReducedMotion.current
@@ -412,6 +412,7 @@ private fun campusNow(active: Boolean): AcademicMoment {
 private fun CampusModePill(
     store: NativeStore,
     s: NativeState,
+    nowMs: Long,
     onConnect: () -> Unit,
     onError: (String?) -> Unit = {},
 ) {
@@ -420,7 +421,7 @@ private fun CampusModePill(
         return
     }
     val scope = rememberCoroutineScope()
-    CampusSyncButton(s) {
+    CampusSyncButton(s, nowMs) {
         if (s.sample) onConnect()
         else scope.launch {
             onError(null)

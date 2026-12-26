@@ -1282,7 +1282,7 @@ class NativeStore internal constructor(
                 val boundSet = (stringSet(next.optJSONArray("boundSources")) + boundNow).toMutableSet()
                 next.put("boundSources", JSONArray(boundSet.toList()))
                 next.put("onboarded", true)
-                next.put("syncedAt", clockMs())
+                // Binding can succeed even if the initial data pull failed.
                 commit(owner, next, error = null, mode = "live")
             }
             syncCampusMetadataToState(owner)
@@ -1574,7 +1574,7 @@ class NativeStore internal constructor(
             next.put("boundSources", JSONArray(boundSet.toList()))
             updateSourceEntry(next, "manual", "ok", 0)
             next.put("onboarded", true)
-            next.put("syncedAt", System.currentTimeMillis())
+            next.put("syncedAt", clockMs())
             commit(owner, next, error = null, mode = "live")
         }
         JSONObject()
@@ -2061,7 +2061,7 @@ class NativeStore internal constructor(
             val next = copyRawLocked()
             next.put("notices", JSONArray(flat))
             updateSourceEntry(next, "public", "ok", 0, failureKind = "", reachability = SourceReachability.REACHABLE.name)
-            if (next.optLong("syncedAt", 0L) <= 0L) next.put("syncedAt", clockMs())
+            // Public notices have their own timestamp, independent of account data.
             commit(owner, next, error = null, mode = "live")
         }
     }

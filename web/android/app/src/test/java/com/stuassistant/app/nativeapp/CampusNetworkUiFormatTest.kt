@@ -364,16 +364,18 @@ class CampusNetworkUiFormatTest {
             assertNull("Healthy $directEnv must not show calm cached strip", campusCalmCachedHint(directFakeIp, nowMs - 600_000L, nowMs))
             val liveState = NativeState(
                 mode = "live",
-                syncedAt = nowMs - 5 * 60_000L,
+                boundSources = setOf("jw"),
+                sources = listOf(StatusSource("jw", "ok", at = nowMs / 1000.0 - 300).toJson()),
                 campusNetwork = directFakeIp,
             )
-            assertEquals("5 分钟前更新", academicCalmModeLabel(liveState, nowMs = nowMs))
+            assertEquals("5 分钟前同步", academicCalmModeLabel(liveState, nowMs = nowMs))
         }
 
         // Academic mode label uses lastSuccessAt cleanly under offline cached mode
         val cachedState = NativeState(
             mode = "cached",
-            syncedAt = nowMs - 5 * 60_000L,
+            boundSources = setOf("jw"),
+            sources = listOf(StatusSource("jw", "ok", at = nowMs / 1000.0 - 300).toJson()),
             campusNetwork = CampusNetworkSnapshot(environment = CampusEnvironment.OFFLINE),
         )
         assertEquals("离线 · 5 分钟前", academicCalmModeLabel(cachedState, nowMs = nowMs))
@@ -381,6 +383,63 @@ class CampusNetworkUiFormatTest {
         // Breaker hint sanitizes raw technical text
         val sanitized = campusBreakerHint("java.lang.IllegalStateException: boom")
         assertCalmChineseCopy("breakerSanitized", sanitized)
+    }
+
+    @Test
+    fun noticesAdvanceIndependentlyOfOldImportsAndRemovedAccounts() {
+        val now = AcademicClock.parseTime("2026-12-26T21:10:00+08:00")!!
+        val yesterday = now - 86_400_000L
+        val manual = StatusSource("manual", "ok", at = yesterday / 1000.0).toJson()
+        val removed = StatusSource("med", "ok", at = now / 1000.0).toJson()
+        for (bound in listOf(emptySet(), setOf("manual"))) {
+            val state = NativeState(mode = "live", boundSources = bound,
+                syncedAt = yesterday, sources = listOf(manual, removed))
+            assertNull(campusLastSuccessMs(state))
+            assertEquals("刷新通知", academicCalmModeLabel(state, now))
+            val refreshed = state.copy(sources = state.sources + StatusSource("public", "ok", at = now / 1000.0).toJson())
+            assertEquals("通知 · 刚刚", academicCalmModeLabel(refreshed, now))
+            assertEquals("通知 · 1 分钟前", academicCalmModeLabel(refreshed, now + 60_000L))
+            assertNull(campusLastSuccessMs(refreshed))
+        }
+    }
+
+    @Test
+    fun schoolFailureCannotBeClearedByPublicSuccessOrAccountBinding() {
+        val now = AcademicClock.parseTime("2026-12-26T21:10:00+08:00")!!
+        val yesterday = now - 86_400_000L
+        for (source in listOf("jw", "mystu", "med")) {
+            val public = StatusSource("public", "ok", at = now / 1000.0).toJson()
+            val state = NativeState(mode = "live", boundSources = setOf(source, "manual"),
+                syncedAt = now, sources = listOf(public, StatusSource("manual", "ok", at = now / 1000.0).toJson()))
+            assertEquals("待同步", academicCalmModeLabel(state, now))
+            val doc = org.json.JSONObject()
+            upsertSourceStatusEntry(doc, source, "ok", 0, yesterday / 1000.0)
+            fun read() = state.copy(sources = state.sources + doc.getJSONArray("sources").getJSONObject(0))
+            assertEquals("23 小时前同步", academicCalmModeLabel(read(), now - 1))
+            assertEquals("昨天同步", academicCalmModeLabel(read(), now))
+            for ((status, expected) in listOf("failed" to "同步失败", "need_login" to "需重新登录", "maintenance" to "系统维护中")) {
+                val kind = if (status == "maintenance") CampusFailureKind.UNAVAILABLE.name else ""
+                upsertSourceStatusEntry(doc, source, status, 1, now / 1000.0, failureKind = kind)
+                assertEquals(expected, academicCalmModeLabel(read(), now))
+                assertEquals(yesterday, campusLastSuccessMs(read()))
+            }
+            upsertSourceStatusEntry(doc, source, "ok", 0, now / 1000.0)
+            assertEquals("刚刚同步", academicCalmModeLabel(read(), now))
+            assertEquals("1 分钟前同步", academicCalmModeLabel(read(), now + 60_000L))
+        }
+    }
+
+    @Test
+    fun mixedSuccessAndDeferredSourcesRemainVisible() {
+        val now = 1_760_000_000_000L
+        val jw = StatusSource("jw", "ok", at = now / 1000.0).toJson()
+        val failed = StatusSource("mystu", "failed", code = 1).toJson()
+        val mixed = NativeState(mode = "live", boundSources = setOf("jw", "mystu"), sources = listOf(jw, failed))
+        assertEquals("部分未同步", academicCalmModeLabel(mixed, now))
+        val deferred = mixed.copy(boundSources = setOf("jw"), campusNetwork = CampusNetworkSnapshot(deferredSources = setOf("jw")))
+        assertEquals("待同步", academicCalmModeLabel(deferred, now))
+        assertEquals("同步中…", academicCalmModeLabel(deferred.copy(syncing = true), now))
+        assertEquals("刚刚同步", academicCalmModeLabel(mixed.copy(boundSources = setOf("jw")), now))
     }
 
     @Test

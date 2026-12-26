@@ -435,6 +435,7 @@ private fun AcademicMilestones(items: List<AcademicMilestone>) {
 private fun AcademicMode(
     store: NativeStore,
     s: NativeState,
+    nowMs: Long,
     onConnect: () -> Unit,
     onError: (String?) -> Unit,
 ) {
@@ -446,7 +447,7 @@ private fun AcademicMode(
     LaunchedEffect(s.syncing) {
         if (s.syncing) onError(null)
     }
-    CampusSyncButton(s) {
+    CampusSyncButton(s, nowMs) {
         if (s.sample) onConnect() else scope.launch {
             onError(null)
             try { store.refresh("sync") } catch (e: Exception) { onError(academicError(e)) }
@@ -568,7 +569,7 @@ fun NativeTodayScreen(
     val notices = remember(s.notices) {
         s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)
     }
-    val lastSuccessMs = remember(s.sources, s.syncedAt) { campusLastSuccessMs(s) }
+    val lastSuccessMs = remember(s.sources, s.boundSources) { campusLastSuccessMs(s) }
     val milestones = remember(now.date) { AcademicCalendar.milestones(now.date, 2) }
     val reconnectSources = remember(s.sources, s.boundSources, s.user) {
         val bound = s.boundSources.ifEmpty { academicStrings(s.user?.optJSONArray("bound")).toSet() }
@@ -595,7 +596,7 @@ fun NativeTodayScreen(
     NPage(
         title = "今天",
         eyebrow = dateLine,
-        actions = { AcademicMode(store, s, onConnect) { error = it } },
+        actions = { AcademicMode(store, s, now.ms, onConnect) { error = it } },
     ) {
         if (reconnect.isNotEmpty()) NCard {
             val onlyMed = reconnectSources.all { it == "med" }
@@ -1130,7 +1131,7 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
     val termTitle = if (LocalDensity.current.fontScale >= 1.7f && LocalConfiguration.current.screenWidthDp < 390) {
         term.label.replace(" 学年 ", "·")
     } else term.label
-    NPage("课表", termTitle, actions = { AcademicMode(store, s, onConnect) { syncError = it } }) {
+    NPage("课表", termTitle, actions = { AcademicMode(store, s, now.ms, onConnect) { syncError = it } }) {
         NError(syncError)
         if (BuildConfig.LOCAL_PREVIEW && doc == null) {
             AcademicEmpty("暂无本地课表", "重新打开预览版可再次读取。") {}

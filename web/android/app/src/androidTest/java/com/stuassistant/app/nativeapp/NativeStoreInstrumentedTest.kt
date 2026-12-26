@@ -147,6 +147,34 @@ class NativeStoreInstrumentedTest {
     }
 
     @Test
+    fun refreshNoticesAfterYesterdayManualImportSurvivesReopen() = runBlocking {
+        val server = server()
+        var now = AcademicClock.parseTime("2026-12-25T19:00:00+08:00")!!
+        fun openStore() = NativeStore(
+            context, configuredServerForTests = server.base, clockMs = { now }, autoStartInitRefresh = false,
+        ).also { stores += it }
+        val store = openStore()
+        val parsed = store.importManualTextLocal("高数 | 周二 3-4节 | 1-16周 | 林老师 | A101", "paste", "2026-2027-1")
+        val doc = JSONObject().put("semester", "2026-2027-1").put("courses", parsed.getJSONArray("courses"))
+        assertTrue(store.saveManualTimetableLocal(doc, "main").optBoolean("ok"))
+        val imported = store.state.value.statusSource("manual")!!.lastSuccessAt
+        store.refresh("read")
+        now += 25 * 3_600_000L
+        assertEquals("通知 · 昨天", academicCalmModeLabel(store.state.value, now))
+        store.refresh("sync")
+        assertEquals(2, server.count("GET", "/v1/public/notices"))
+        assertEquals("通知 · 刚刚", academicCalmModeLabel(store.state.value, now))
+        assertEquals(imported, store.state.value.statusSource("manual")!!.lastSuccessAt)
+        assertNull(campusLastSuccessMs(store.state.value))
+        store.close()
+
+        val reopened = openStore()
+        assertEquals("通知 · 1 分钟前", academicCalmModeLabel(reopened.state.value, now + 60_000L))
+        assertEquals(imported, reopened.state.value.statusSource("manual")!!.lastSuccessAt)
+        assertEquals("manual", reopened.state.value.activeTimetableSource)
+    }
+
+    @Test
     fun manualTimetableImportAndAnonymousTodayExportWorkWithoutLogin() = runBlocking {
         val server = server()
         val store = store(server)
