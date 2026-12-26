@@ -46,13 +46,32 @@ internal data class CalendarBox(val slot: CalendarSlot, val left: Float, val top
 }
 
 /** Drawing and hit testing must use exactly the same day/viewport mapping. */
+internal data class CalendarLanes(val singleDay: Boolean) {
+    val count = if (singleDay) 1 else 3
+    val gutterDp = if (singleDay) 68f else 52f
+    fun width(viewport: Float, density: Float) =
+        (viewport - (gutterDp + 12f) * density).coerceAtLeast(1f) / count
+    fun dayOffset(x: Float, viewport: Float, density: Float): Int =
+        ((x - gutterDp * density) / width(viewport, density)).toInt().coerceIn(0, count - 1) - count / 2
+}
+
+internal fun calendarWindow(mark: CalendarMark?): Pair<Float, Float> {
+    if (mark == null) return 480f to 360f
+    val duration = ((mark.end ?: mark.start) - mark.start) / 60000f
+    val minutes = (duration + 240f).coerceIn(360f, 1440f)
+    val center = AcademicClock.moment(mark.start).minutes + duration / 2f
+    return (center - minutes / 2f).coerceIn(0f, 1440f - minutes) to minutes
+}
+
 internal fun calendarBoxes(slots: List<CalendarSlot>, midnight: Long, startMinutes: Float,
-    minutes: Float, width: Float, height: Float, density: Float): List<CalendarBox> {
-    val gutter = 52f * density
-    val laneWidth = (width - gutter - 12f*density).coerceAtLeast(1f) / 3f
-    return slots.map { slot ->
+    minutes: Float, width: Float, height: Float, density: Float,
+    lanes: CalendarLanes = CalendarLanes(false)): List<CalendarBox> {
+    val gutter = lanes.gutterDp * density
+    val laneWidth = lanes.width(width, density)
+    return slots.mapNotNull { slot ->
+        if (lanes.singleDay && slot.midnight != midnight) return@mapNotNull null
         val columnWidth = laneWidth / slot.columns
-        val dayIndex = ((slot.midnight - midnight) / 86400000L).toInt() + 1
+        val dayIndex = ((slot.midnight - midnight) / 86400000L).toInt() + lanes.count / 2
         val left = gutter + dayIndex * laneWidth + slot.column * columnWidth + 3f*density
         val point = slot.mark.end == null
         fun y(time: Long) = ((time-slot.midnight)/60000f-startMinutes)/minutes * height

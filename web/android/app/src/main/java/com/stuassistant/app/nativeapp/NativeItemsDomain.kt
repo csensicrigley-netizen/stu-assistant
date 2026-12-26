@@ -784,11 +784,35 @@ internal object ItemsQuickParser {
         return s to e
     }
 
-    private fun to24Minutes(ampm: String?, hourStr: String, minStr: String?): Int {
-        var h = hourStr.toIntOrNull() ?: 12
-        val m = minStr?.toIntOrNull() ?: 0
-        if ((ampm == "下午" || ampm == "晚上" || ampm == "晚") && h < 12) h += 12
-        return h * 60 + m
+    // Capture entire numeric fields before validation so 125:90 cannot become 5:00.
+    // After 点, spaced digits need 分 to avoid swallowing a room number in the title.
+    private val clockToken = Regex(
+        """(?<![\d.第])(?:(上午|下午|晚上|晚)\s*)?(\d+|[一二两三四五六七八九十]+)\s*(?:[:：]\s*(\d*)|点(?!点)(?:\s*(半|\d+\s*分)|(\d+))?)""",
+    )
+    private val rangeSeparator = Regex("""\s*[-–—~～至到]\s*""")
+    private val spokenHours = listOf("一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二")
+
+    private fun MatchResult.to24Minutes(defaultPeriod: String): Int? {
+        val (period, hour, colonMinute, pointMinute, bareMinute) = destructured
+        // Require an explicit or inherited period for Chinese hours. A title such as
+        // “整理三点建议” or “一点点进步” should not acquire a time on its own.
+        val h = hour.takeIf { it.length <= 2 }?.toIntOrNull()?.takeIf { it in 0..23 }
+            ?: if (period.isNotEmpty() || defaultPeriod.isNotEmpty()) {
+                (spokenHours.indexOf(if (hour == "两") "二" else hour) + 1).takeIf { it > 0 }
+            } else null
+        if (h == null) return null
+        val m = when {
+            groups[3] != null -> colonMinute.takeIf { it.length == 2 }?.toIntOrNull()
+            pointMinute == "半" -> 30
+            pointMinute.isNotEmpty() -> pointMinute.dropLast(1).trimEnd().takeIf { it.length <= 2 }?.toIntOrNull()
+            bareMinute.isNotEmpty() -> bareMinute.takeIf { it.length == 2 }?.toIntOrNull()
+            else -> 0
+        }?.takeIf { it in 0..59 } ?: return null
+        val pm = when (period.ifEmpty { defaultPeriod }) {
+            "下午", "晚上", "晚" -> true
+            else -> false
+        }
+        return (if (pm && h < 12) h + 12 else h) * 60 + m
     }
 
     fun parse(
@@ -797,7 +821,7 @@ internal object ItemsQuickParser {
         focusDate: String = todayDate,
     ): ItemsQuickParseResult {
         val cleanOriginal = raw.trim()
-        var title = raw
+        var title = raw.replace('\u3000', ' ')
         var date: String? = null
         var rawStartMin: Int? = null
         var durMin = 60
@@ -863,6 +887,7 @@ internal object ItemsQuickParser {
             }
         }
 
+        val titleBeforeDuration = title
         if (title.contains("半小时")) {
             durMin = 30
             title = title.replaceFirst("半小时", "")
@@ -877,31 +902,28 @@ internal object ItemsQuickParser {
             }
         }
 
-        val rangeRegex = Regex("(上午|下午|晚上|晚)?\\s*(\\d{1,2})[:：点](\\d{2})?\\s*[-–~至到]\\s*(上午|下午|晚上|晚)?\\s*(\\d{1,2})[:：点](\\d{2})?")
-        val singleRegex = Regex("(上午|下午|晚上|晚)?\\s*(\\d{1,2})[:：点](\\d{2})?")
-        val rm = rangeRegex.find(title)
-        if (rm != null) {
-            val s = to24Minutes(rm.groupValues[1].takeIf { it.isNotEmpty() }, rm.groupValues[2], rm.groupValues[3].takeIf { it.isNotEmpty() })
-            var e = to24Minutes(
-                rm.groupValues[4].takeIf { it.isNotEmpty() } ?: rm.groupValues[1].takeIf { it.isNotEmpty() },
-                rm.groupValues[5],
-                rm.groupValues[6].takeIf { it.isNotEmpty() },
-            )
-            if (e <= s) e = s + 60
-            rawStartMin = s
-            durMin = (e - s).coerceAtLeast(30)
-            title = title.replaceFirst(rm.value, "")
-        } else {
-            val tm = singleRegex.find(title)
-            if (tm != null) {
-                rawStartMin = to24Minutes(
-                    tm.groupValues[1].takeIf { it.isNotEmpty() },
-                    tm.groupValues[2],
-                    tm.groupValues[3].takeIf { it.isNotEmpty() },
-                )
-                title = title.replaceFirst(tm.value, "")
+        val first = clockToken.find(title)
+        if (first != null) {
+            val second = first.next()?.takeIf {
+                rangeSeparator.matches(title.substring(first.range.last + 1, it.range.first))
+            }
+            val defaultPeriod = when {
+                "今晚" in cleanOriginal -> "晚上"
+                "明早" in cleanOriginal -> "上午"
+                else -> ""
+            }
+            val start = first.to24Minutes(defaultPeriod)
+            val end = second?.to24Minutes(first.groupValues[1].ifEmpty { defaultPeriod })
+            // A malformed range must not turn into a plausible one-hour event.
+            if (start != null && (second == null || (end != null && end > start))) {
+                rawStartMin = start
+                if (end != null) durMin = end - start
+                title = title.removeRange(first.range.first..(second ?: first).range.last)
+            } else {
+                rawStartMin = null
             }
         }
+        if (rawStartMin == null) title = titleBeforeDuration
 
         var startMin: Int? = null
         var endMin: Int? = null

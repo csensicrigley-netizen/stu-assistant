@@ -3,7 +3,7 @@ package com.stuassistant.app.nativeapp
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
@@ -33,7 +33,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
-import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -281,7 +281,9 @@ internal fun reducePageTransitionPlan(
                 transitionKind = kind,
             ),
             exiting = demoted,
-            exitingOnTop = exitTop,
+            // The current top layer stays on top when roles swap. Flipping two translucent
+            // layers in place changes the colour of every overlapping glyph for one frame.
+            exitingOnTop = demoted != null && !previous.exitingOnTop,
             generation = nextGeneration,
         )
     }
@@ -558,6 +560,16 @@ internal fun reduceWarmTabHost(
     )
 }
 
+/** Active and exiting layers are owned by the motion plan. Preserve those layers
+ * and their velocity while letting the outer SaveableStateHolder park offscreen tabs. */
+internal fun trimWarmTabs(state: WarmTabHostState): WarmTabHostState {
+    val plan = state.transitionPlan
+    val active = plan.active.screenKey
+    val leaving = plan.exiting?.screenKey
+    if (state.warmPrimaryRoutes.keys.all { it == active || it == leaving }) return state
+    return state.copy(warmPrimaryRoutes = state.warmPrimaryRoutes.filterKeys { it == active || it == leaving })
+}
+
 internal fun settleWarmTabHostExiting(state: WarmTabHostState): WarmTabHostState {
     if (state.transitionPlan.exiting == null) return state
     val nextPlan = state.transitionPlan.copy(
@@ -599,28 +611,21 @@ internal fun settleWarmTabHostAll(state: WarmTabHostState): WarmTabHostState {
 }
 
 /**
- * Selects the next unvisited primary tab to prewarm during idle frames, prioritizing dock
- * neighbors closest to the current active tab so the first lateral scrub is immediately warm.
+ * Warm only the direct neighbors of the current tab. A cold launch should not inflate all
+ * five screens when the user only needs today's classes. Keep previously visited tabs intact.
  */
 internal fun nextPrewarmPrimaryRoute(
     state: WarmTabHostState,
     defaultCampusView: String = "home",
 ): NativePageRoute? {
     if (state.transitionPlan.isAnimating) return null
-    val activeKey = state.transitionPlan.active.screenKey
-    val exitingKey = state.transitionPlan.exiting?.screenKey
-    val activeIndex = state.transitionPlan.active.route.index
-    val nextKey = PRIMARY_TAB_SCREEN_KEYS
-        .filter { key ->
-            key !in state.warmPrimaryRoutes && key != activeKey && key != exitingKey
-        }
-        .minWithOrNull(
-            compareBy<String> { key ->
-                abs(PRIMARY_TAB_SCREEN_KEYS.indexOf(key) - activeIndex)
-            }.thenBy { key ->
-                PRIMARY_TAB_SCREEN_KEYS.indexOf(key)
-            },
-        ) ?: return null
+    val active = state.transitionPlan.active.route
+    if (!active.isPrimaryTab) return null
+    val nextKey = PRIMARY_TAB_SCREEN_KEYS.getOrNull(active.index - 1)
+        ?.takeUnless { it in state.warmPrimaryRoutes }
+        ?: PRIMARY_TAB_SCREEN_KEYS.getOrNull(active.index + 1)
+            ?.takeUnless { it in state.warmPrimaryRoutes }
+        ?: return null
     return NativePageRoute(route = nextKey, campusView = defaultCampusView)
 }
 
@@ -661,7 +666,25 @@ private class PageTransitionStateHolder(
     var exitingAnim: LiveSlotAnim? = null
 }
 
-private val ExitAlphaEasing = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
+// Use one blend clock. With over-compositing, two half-transparent cards expose
+// 25% of the background. The symmetric shoulder limits the trough to 16% and
+// keeps both legs monotone, even if the old alpha velocity pointed the wrong way.
+internal fun pageBlendProgress(progress: Float, entering: Boolean): Float {
+    val p = progress.coerceIn(0f, 1f)
+    val shoulder = .40f * p * (1f - p)
+    return if (entering) p + shoulder else p - shoulder
+}
+
+private val PageBlendEase = CubicBezierEasing(.30f, .13f, .26f, 1f)
+private val EnterAlphaEasing = Easing { pageBlendProgress(PageBlendEase.transform(it), entering = true) }
+private val ExitAlphaEasing = Easing { pageBlendProgress(PageBlendEase.transform(it), entering = false) }
+
+internal fun pageBlendMillis(plan: PageTransitionPlan): Int {
+    val remaining = maxOf(1f - plan.active.startVisual.alpha, plan.exiting?.startVisual?.alpha ?: 0f)
+    val full = if (plan.active.transitionKind == PageTransitionKind.SUBPAGE_POP ||
+        plan.active.transitionKind == PageTransitionKind.SUBPAGE_PUSH) 166 else 143
+    return (72f + (full - 72) * remaining.coerceIn(0f, 1f)).roundToInt()
+}
 
 private fun Modifier.blockExitingPointers(): Modifier = pointerInput(Unit) {
     awaitPointerEventScope {
@@ -717,6 +740,7 @@ internal fun NativePageTransition(
     modifier: Modifier = Modifier,
     resetKey: Any? = Unit,
     prewarmEnabled: Boolean = false,
+    trimInactive: Boolean = false,
     content: @Composable (NativePageRoute) -> Unit,
 ) {
     val holder = remember { PageTransitionStateHolder(target, resetKey) }
@@ -747,7 +771,7 @@ internal fun NativePageTransition(
         } else {
             prevExAnim.currentVelocity()
         }
-        reduceWarmTabHost(
+        val host = reduceWarmTabHost(
             previous = prevHost,
             target = target,
             resetKey = resetKey,
@@ -757,6 +781,7 @@ internal fun NativePageTransition(
             activeVelocity = activeVel,
             exitingVelocity = exitingVel,
         )
+        if (trimInactive) trimWarmTabs(host) else host
     }
 
     val nextPlan = nextHost.transitionPlan
@@ -781,6 +806,7 @@ internal fun NativePageTransition(
     LaunchedEffect(nextPlan.generation) {
         if (!nextPlan.isAnimating) return@LaunchedEffect
         val gen = nextPlan.generation
+        val blendMs = pageBlendMillis(nextPlan)
         coroutineScope {
             if (nextPlan.active.animated) {
                 val activeDesc = nextPlan.active
@@ -808,29 +834,17 @@ internal fun NativePageTransition(
                     )
                 }
                 launch {
-                    if (abs(activeDesc.initialVelocity.alphaPerSec) > 0.05f) {
-                        nextActiveAnim.alpha.animateTo(
-                            targetValue = activeDesc.endVisual.alpha,
-                            animationSpec = spring(
-                                dampingRatio = 1.0f,
-                                stiffness = 820f,
-                                visibilityThreshold = 0.004f,
-                            ),
-                            initialVelocity = activeDesc.initialVelocity.alphaPerSec,
-                        )
-                    } else {
-                        nextActiveAnim.alpha.animateTo(
-                            targetValue = activeDesc.endVisual.alpha,
-                            animationSpec = tween(durationMillis = 135, easing = FastOutSlowInEasing),
-                        )
-                    }
+                    nextActiveAnim.alpha.animateTo(
+                        targetValue = activeDesc.endVisual.alpha,
+                        animationSpec = tween(durationMillis = blendMs, easing = EnterAlphaEasing),
+                    )
                 }
             }
             val exitingDesc = nextPlan.exiting
             if (exitingDesc != null && nextExitingAnim != null) {
                 launch {
                     coroutineScope {
-                        launch {
+                        val slide = launch {
                             nextExitingAnim.translationXDp.animateTo(
                                 targetValue = exitingDesc.endVisual.translationXDp,
                                 animationSpec = spring(
@@ -841,7 +855,7 @@ internal fun NativePageTransition(
                                 initialVelocity = exitingDesc.initialVelocity.translationXDpPerSec,
                             )
                         }
-                        launch {
+                        val resize = launch {
                             nextExitingAnim.scale.animateTo(
                                 targetValue = exitingDesc.endVisual.scale,
                                 animationSpec = spring(
@@ -852,12 +866,13 @@ internal fun NativePageTransition(
                                 initialVelocity = exitingDesc.initialVelocity.scalePerSec,
                             )
                         }
-                        launch {
-                            nextExitingAnim.alpha.animateTo(
-                                targetValue = exitingDesc.endVisual.alpha,
-                                animationSpec = tween(durationMillis = 155, easing = ExitAlphaEasing),
-                            )
-                        }
+                        nextExitingAnim.alpha.animateTo(
+                            targetValue = exitingDesc.endVisual.alpha,
+                            animationSpec = tween(durationMillis = blendMs, easing = ExitAlphaEasing),
+                        )
+                        // A transparent outgoing layer must not intercept another tap.
+                        slide.cancel()
+                        resize.cancel()
                     }
                     // Immediately unplace warm primary tabs / dispose transient sub-pages once invisible
                     // so an on-top popping sub-page never leaves a dead touch window over the parent.
@@ -884,11 +899,12 @@ internal fun NativePageTransition(
     // immediately whenever a transition or modal overlay begins.
     LaunchedEffect(
         prewarmEnabled,
+        trimInactive,
         nextHost.resetKey,
         nextPlan.isAnimating,
         nextPlan.generation,
     ) {
-        if (!prewarmEnabled || nextPlan.isAnimating) return@LaunchedEffect
+        if (!prewarmEnabled || trimInactive || nextPlan.isAnimating) return@LaunchedEffect
         if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) return@LaunchedEffect
         delay(PREWARM_INITIAL_SETTLE_MS)
         while (prewarmEnabled && !holder.hostState.transitionPlan.isAnimating) {

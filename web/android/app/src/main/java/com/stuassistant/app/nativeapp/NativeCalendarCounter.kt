@@ -18,8 +18,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.text
@@ -32,9 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isUnspecified
 import androidx.compose.ui.unit.sp
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
-import kotlinx.coroutines.delay
 
-private val DigitPopEase = CubicBezierEasing(.34f, 1.45f, .64f, 1f)
+private val DigitPopEase = CubicBezierEasing(.20f, .75f, .25f, 1f)
 
 private sealed interface CounterToken {
     data class Digit(val slotKey: String, val index: Int, val char: Char) : CounterToken
@@ -86,7 +84,7 @@ internal fun CalendarCounter(
     order: Long,
     style: TextStyle,
     modifier: Modifier = Modifier,
-    duration: Int = 500,
+    duration: Int = 230,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
     val effectiveLineHeight = if (style.lineHeight.isUnspecified) {
@@ -159,28 +157,28 @@ private fun CalendarDigit(
         outgoing = if (rapid) null else current
         progress.snapTo(if (rapid) .35f else 0f)
         current = target
-        if (!rapid) delay(index.coerceAtMost(2) * 55L)
         progress.animateTo(
             1f,
             tween(
-                if (rapid) 220 else duration,
+                if (rapid) 120 else duration,
+                delayMillis = if (rapid) 0 else index.coerceAtMost(2) * 14,
                 easing = if (rapid) FastOutSlowInEasing else DigitPopEase,
             ),
         )
         outgoing = null
     }
-    val remaining = (1f - progress.value).coerceIn(0f, 1f)
-    Box(contentAlignment = Alignment.Center) {
+    // Keep both glyphs inside the same digit cell. Layer-only motion avoids the
+    // old per-digit blur pass and never paints into adjacent rows.
+    Box(Modifier.clipToBounds(), contentAlignment = Alignment.Center) {
         outgoing?.let { old ->
-            val outBlur = 2f * (1f - remaining)
             BasicText(
                 old.toString(),
                 Modifier
                     .graphicsLayer {
-                        alpha = remaining
-                        translationY = -direction * 7.dp.toPx() * (1f - remaining)
-                    }
-                    .then(if (outBlur > 0.05f) Modifier.blur(outBlur.dp, BlurredEdgeTreatment.Unbounded) else Modifier),
+                        val p = progress.value.coerceIn(0f, 1f)
+                        alpha = 1f - p
+                        translationY = -direction * size.height * .60f * p
+                    },
                 style = style,
                 maxLines = 1,
                 softWrap = false,
@@ -190,10 +188,10 @@ private fun CalendarDigit(
             current.toString(),
             Modifier
                 .graphicsLayer {
-                    alpha = if (rapid) 1f else (1f - remaining)
-                    translationY = direction * (if (rapid) 2.dp.toPx() else 7.dp.toPx()) * (1f - progress.value)
-                }
-                .then(if (remaining > 0.02f) Modifier.blur((2f * remaining).dp, BlurredEdgeTreatment.Unbounded) else Modifier),
+                    val p = progress.value.coerceIn(0f, 1f)
+                    alpha = if (rapid) 1f else p
+                    translationY = direction * (if (rapid) 2.dp.toPx() else size.height * .60f) * (1f - p)
+                },
             style = style,
             maxLines = 1,
             softWrap = false,

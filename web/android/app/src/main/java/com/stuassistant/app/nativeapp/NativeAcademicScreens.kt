@@ -1,7 +1,5 @@
 package com.stuassistant.app.nativeapp
 
-import android.animation.ValueAnimator
-import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -11,9 +9,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -31,6 +27,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,13 +41,12 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
@@ -73,22 +70,24 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import com.stuassistant.app.glass.liquidGlassThemeProgress
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.Capsule
+import com.stuassistant.app.BuildConfig
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import kotlinx.coroutines.CancellationException
@@ -96,10 +95,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.random.Random
+import org.json.JSONObject
 
 @Composable
 private fun academicNow(interval: Long = 30_000): AcademicMoment {
@@ -222,7 +218,7 @@ private fun AcademicText(
 }
 
 @Composable
-private fun AcademicProgress(value: Float, color: Color, modifier: Modifier = Modifier) {
+internal fun AcademicProgress(value: Float, color: Color, modifier: Modifier = Modifier) {
     val safeFraction = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
     Box(
         modifier
@@ -313,6 +309,9 @@ private fun AcademicDuePreview(task: AcademicTask, now: Long) {
     val tones = academicTones()
     val soon = AcademicRecords.bucket(task, now) == "soon"
     val tone = if (soon) tones.amber else c.danger
+    val stacked = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 285f
+    val deadline = AcademicRecords.todayDue(task, now)
+    val deadlineColor = if (soon) tones.amber else tones.dueInk
     Row(
         Modifier
             .fillMaxWidth()
@@ -328,15 +327,16 @@ private fun AcademicDuePreview(task: AcademicTask, now: Long) {
                 .background(tone),
         )
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            AcademicText(task.title, c.ink, 15, bold = true, maxLines = 2)
+            if (stacked) NTag(text = deadline, color = deadlineColor)
+            AcademicText(task.title, c.ink, 15, bold = true, maxLines = if (stacked) 4 else 2)
             NText(
                 "${task.course} · ${AcademicRecords.source(task.source)}",
                 12,
                 muted = true,
-                maxLines = 1,
+                maxLines = if (stacked) 3 else 1,
             )
         }
-        NTag(text = AcademicRecords.todayDue(task, now), color = if (soon) tones.amber else tones.dueInk)
+        if (!stacked) NTag(text = deadline, color = deadlineColor)
     }
 }
 
@@ -443,6 +443,10 @@ private fun AcademicMode(
     val scope = rememberCoroutineScope()
     val reduced = LocalLiquidGlassReducedMotion.current
     val pageActive = LocalNativePageActive.current
+    if (BuildConfig.LOCAL_PREVIEW) {
+        PreviewAppearanceButton(onConnect)
+        return
+    }
     val pulseAlpha = rememberSubtlePulseAlpha(s.syncing && pageActive, reduced, "academic-mode-sync")
     val label = academicCalmModeLabel(s)
     LaunchedEffect(s.syncing) {
@@ -528,12 +532,21 @@ private fun AcademicRibbon(
                 drawLine(colors.danger, Offset(x(nowMinute), 0f), Offset(x(nowMinute), size.height), 2.dp.toPx())
             }
         }
-        if (labelled) BoxWithConstraints(Modifier.fillMaxWidth().height(16.dp)) {
-            val safeSpan = (maxWidth.value - 18f).coerceAtLeast(1f)
-            listOf(8, 10, 12, 14, 16, 18, 20, 22).forEach { hour ->
+        if (labelled) BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val measurer = rememberTextMeasurer(cacheSize = 1)
+            val labelWidth = with(LocalDensity.current) { measurer.weekLabelWidth("22", 11f).toDp() }
+            // The full-week spectrum is narrower than the daily ribbon. Keep the end
+            // labels and let text determine line height, including at 200% font size.
+            val hours = when {
+                maxWidth >= (labelWidth + 7.dp) * 8 -> listOf(8, 10, 12, 14, 16, 18, 20, 22)
+                maxWidth >= (labelWidth + 5.dp) * 5 -> listOf(8, 12, 16, 19, 22)
+                else -> listOf(8, 15, 22)
+            }
+            val safeSpan = (maxWidth - labelWidth).coerceAtLeast(0.dp)
+            hours.forEach { hour ->
                 val fraction = ((hour * 60).coerceAtMost(AcademicTimetable.gridEnd) - AcademicTimetable.gridStart).toFloat() /
                     (AcademicTimetable.gridEnd - AcademicTimetable.gridStart)
-                Box(Modifier.offset(x = (safeSpan * fraction).dp)) {
+                Box(Modifier.offset(x = safeSpan * fraction)) {
                     NText("$hour", 11, muted = true, maxLines = 1, softWrap = false, tabularNums = true)
                 }
             }
@@ -542,7 +555,13 @@ private fun AcademicRibbon(
 }
 
 @Composable
-fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -> Unit, onConnect: () -> Unit) {
+fun NativeTodayScreen(
+    store: NativeStore,
+    s: NativeState,
+    onNavigate: (String) -> Unit,
+    onConnect: () -> Unit,
+    calendar: androidx.compose.runtime.State<List<JSONObject>?>? = null,
+) {
     val now = academicNow(20_000)
     val doc = rememberNormalizedTimetable(s.timetable)
     val plan = remember(doc, now.date) { AcademicTimetable.planFor(doc, now.date) }
@@ -554,12 +573,14 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
     val later = remember(doc, now.date, needLater) {
         if (needLater) AcademicTimetable.nextClass(doc, now.date, 24 * 60) else null
     }
+    val upcomingExam = remember(s.exams, now.date, now.minutes, later, needLater) {
+        if (needLater && later == null) TodayOutline.upcomingExam(s.exams, now) else null
+    }
     val waiting = !s.sample && doc == null
     val tasks = remember(s.tasks, s.done, now.ms) {
         s.tasks.map(AcademicRecords::task)
             .filter { it.id !in s.done && AcademicRecords.bucket(it, now.ms) in listOf("overdue", "today", "soon") }
             .sortedBy { it.dueMs ?: 0 }
-            .take(4)
     }
     val notices = remember(s.notices) {
         s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)
@@ -578,9 +599,14 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
     var error by remember { mutableStateOf<String?>(null) }
     val openComposer = LocalCalendarComposer.current
 
-    val dateLine = remember(now.date, now.weekday, pos) {
+    val shortDate = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 213f
+    val dateLine = remember(now.date, now.weekday, pos, shortDate) {
         "${AcademicClock.monthDay(now.date)} ${AcademicClock.weekdayText(now.weekday)}" +
-            if (pos != null) " · 第 ${pos.week} 周 · ${pos.phase?.label.orEmpty()}" else ""
+            when {
+                pos == null -> ""
+                shortDate -> " · 第${pos.week}周"
+                else -> " · 第 ${pos.week} 周 · ${pos.phase?.label.orEmpty()}"
+            }
     }
 
     NPage(
@@ -613,7 +639,10 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
                 onOpenSettings = { onNavigate("me:sources") },
             )
 
-            if (waiting) NCard {
+            if (waiting && BuildConfig.LOCAL_PREVIEW) NCard {
+                NText("暂时无法读取本地课表", 18, bold = true)
+                NText("重新打开预览版可再次读取。已有事项仍可在「事项」中查看。", 14, muted = true)
+            } else if (waiting) NCard {
                 val busy = s.syncing
                 val calmNetNote = campusCalmCachedHint(s.campusNetwork, lastSuccessMs)
                 val reduced = LocalLiquidGlassReducedMotion.current
@@ -667,19 +696,16 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
                     NButton("手动导入课表", { onNavigate("import") }, modifier = Modifier.fillMaxWidth(), haptic = NativeButtonHaptic.Navigation)
                 }
             } else {
-                AcademicNowCard(current, next, later, blocks, now.minutes, plan.status) {
-                    open = AcademicCourseSelection(it, plan.date)
+                CampusTodayHero(current, next, later, blocks, now.minutes, plan.status, upcomingExam,
+                    onExam = { onNavigate("items:academic") }) { block, date ->
+                    open = AcademicCourseSelection(block, date ?: plan.date)
                 }
             }
         }
 
         TodayActionRow(
-            activeBlock = current ?: next ?: later?.block,
-            activeDate = if (current != null || next != null) plan.date else later?.date ?: plan.date,
             urgentTasks = tasks.size,
-            onOpenBlock = { block, date -> open = AcademicCourseSelection(block, date) },
-            onOpenWeek = { onNavigate("week") },
-            onOpenItems = { onNavigate("items") },
+            onOpenItems = { onNavigate("items:school") },
             onAdd = {
                 if (s.preview) onConnect()
                 else openComposer(CalendarComposerDraft("", "", ItemsPriority.NORMAL, now.date, null, null))
@@ -689,17 +715,18 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
         NError(error)
         if (s.sample) AcademicCta("这是示例课表", "本地直连校园账号或手动导入，换成你的真实课表", "shield", onConnect)
 
-        if (blocks.isNotEmpty()) AcademicSection("今天的时间") {
-            NCard {
-                AcademicDayOverview(blocks, now.minutes)
-                NDivider()
-                AcademicAgenda(blocks, now.minutes, compact = true) { open = AcademicCourseSelection(it, plan.date) }
-            }
-        }
+        TodaySchedule(
+            now, blocks, calendar?.value, s,
+            onCourse = { open = AcademicCourseSelection(it, plan.date) },
+            onNavigate = onNavigate,
+            onPlan = { window ->
+                openComposer(CalendarComposerDraft("", "", ItemsPriority.NORMAL, now.date, window.start, window.end))
+            },
+        )
 
         AcademicSection("快到期", action = if (tasks.isNotEmpty()) "全部作业" else null, onAction = { onNavigate("items:school") }) {
             when {
-                waiting -> NLoading()
+                waiting && !BuildConfig.LOCAL_PREVIEW -> NLoading()
                 tasks.isEmpty() -> Row(
                     Modifier
                         .fillMaxWidth()
@@ -712,7 +739,7 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
                     NText("未来 4 天没有到期的作业，安心推进自己的安排吧", 13, muted = true, modifier = Modifier.weight(1f))
                 }
                 else -> NCard {
-                    tasks.forEachIndexed { idx, task ->
+                    tasks.take(2).forEachIndexed { idx, task ->
                         if (idx > 0) NDivider()
                         AcademicDuePreview(task, now.ms)
                     }
@@ -750,28 +777,16 @@ fun NativeTodayScreen(store: NativeStore, s: NativeState, onNavigate: (String) -
 
 @Composable
 private fun TodayActionRow(
-    activeBlock: AcademicBlock?,
-    activeDate: String,
     urgentTasks: Int,
-    onOpenBlock: (AcademicBlock, String) -> Unit,
-    onOpenWeek: () -> Unit,
     onOpenItems: () -> Unit,
     onAdd: () -> Unit,
 ) {
     val c = LocalNativeColors.current
+    val tones = currentNativeSemanticTones()
+    val narrow = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 205f
     val items = listOf(
-        Triple(
-            if (activeBlock != null) "本节详情" else "记一件事",
-            if (activeBlock != null) "pin" else "plus",
-        ) {
-            if (activeBlock != null) onOpenBlock(activeBlock, activeDate) else onAdd()
-        },
-        Triple("本周课表", "week", onOpenWeek),
-        Triple(
-            if (urgentTasks > 0) "$urgentTasks 项快到期" else "记一件事",
-            if (urgentTasks > 0) "items" else "plus",
-            if (urgentTasks > 0) onOpenItems else onAdd,
-        ),
+        Triple("记事项", "plus", onAdd),
+        Triple(if (urgentTasks == 0 || narrow) "作业" else "作业 · $urgentTasks", "items", onOpenItems),
     )
     Row(
         Modifier.fillMaxWidth(),
@@ -779,23 +794,30 @@ private fun TodayActionRow(
     ) {
         items.forEach { (label, icon, action) ->
             val shape = RoundedRectangle(18.dp)
+            val primary = icon == "plus"
             Row(
                 Modifier
                     .weight(1f)
                     .heightIn(min = 52.dp)
                     .nativeCardAction(action, shape = shape)
-                    .nativeGlassCard(18)
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                    .nativeGlassCard(18, tint = if (primary) tones.soft else null, elevated = primary)
+                    .padding(horizontal = 5.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
             ) {
-                NativeIcon(icon, c.brand, size = 17.dp, strokeWidth = 2.0f)
-                AcademicText(label, c.ink, 13, bold = true, maxLines = 1, softWrap = false)
+                val ink = if (primary) tones.softInk else c.ink
+                NativeIcon(icon, if (primary) ink else c.brand, size = 18.dp, strokeWidth = 2.0f)
+                AcademicText(label, ink, 14, bold = true, maxLines = 1, softWrap = false)
             }
         }
     }
 }
 
+@Composable
+private fun compactAcademicWidth(): Boolean =
+    LocalConfiguration.current.screenWidthDp < 366 || LocalDensity.current.fontScale > 1.15f
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AcademicDayOverview(blocks: List<AcademicBlock>, nowMinute: Int? = null) {
     val c = LocalNativeColors.current
@@ -803,374 +825,24 @@ private fun AcademicDayOverview(blocks: List<AcademicBlock>, nowMinute: Int? = n
     val last = blocks.maxByOrNull { it.endMin }
     val totalMinutes = AcademicTimetable.minutes(blocks)
     val hops = AcademicTimetable.hops(blocks)
+    val narrow = compactAcademicWidth()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             val windowText = if (first != null && last != null) "${first.start}–${last.end}" else "今日课程"
-            AcademicText(windowText, c.ink, 14, bold = true, maxLines = 1, softWrap = false, tabularNums = true)
-            val metaText = "${blocks.size} 节 · ${AcademicClock.span(totalMinutes)}" +
+            AcademicText(windowText, c.ink, 14, bold = true, tabularNums = true, modifier = Modifier.align(Alignment.CenterVertically))
+            val metaText = (if (narrow) "${blocks.size} 节" else AcademicClock.span(totalMinutes)) +
                 if (hops.isNotEmpty()) " · 换 ${hops.size} 次教室" else ""
-            NText(metaText, 12, muted = true, maxLines = 1, softWrap = false, tabularNums = true)
+            NText(metaText, 12, muted = true, tabularNums = true, modifier = Modifier.align(Alignment.CenterVertically))
         }
         AcademicRibbon(blocks, nowMinute, compact = true, labelled = true)
     }
 }
 
-private data class AcademicNowContent(
-    val block: AcademicBlock?,
-    val inProgress: Boolean,
-    val later: AcademicNextClass?,
-    val finished: Boolean,
-    val status: AcademicDayStatus,
-    val previousRoom: AcademicBlock?,
-)
-
-@Composable
-private fun AcademicNowCard(
-    current: AcademicBlock?,
-    upcoming: AcademicBlock?,
-    later: AcademicNextClass?,
-    blocks: List<AcademicBlock>,
-    minute: Int,
-    status: AcademicDayStatus,
-    onOpen: (AcademicBlock) -> Unit,
-) {
-    val block = if (status.kind == "closed") null else current ?: upcoming
-    val previousRoom = if (current == null && block != null && block.location.isNotEmpty()) {
-        blocks.getOrNull(blocks.indexOf(block) - 1)?.takeIf {
-            it.location.isNotEmpty() && it.location != block.location && block.startMin - it.endMin <= 30
-        }
-    } else null
-    val content = AcademicNowContent(block, current != null, later, blocks.isNotEmpty(), status, previousRoom)
-    val reduced = LocalLiquidGlassReducedMotion.current
-    val themeProgress = liquidGlassThemeProgress()
-    val shape = RoundedRectangle(26.dp)
-    val shadowTint = if (block != null) Color(0xFF0A1424).copy(alpha = 0.24f) else Color.Transparent
-
-    Box(
-        Modifier.fillMaxWidth()
-            .shadow(if (block != null) 12.dp else 0.dp, shape, ambientColor = shadowTint, spotColor = shadowTint)
-            .then(if (block != null) Modifier.nativeCardAction({ onOpen(block) }, shape = shape) else Modifier),
-    ) {
-        AnimatedContent(
-            targetState = block?.course?.hue,
-            modifier = Modifier.matchParentSize(),
-            transitionSpec = {
-                if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                else (fadeIn(tween(150, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(150, easing = FastOutSlowInEasing))).using(null)
-            },
-            label = "today card surface",
-        ) { hue ->
-            if (hue == null) {
-                Box(Modifier.fillMaxSize().nativeGlassCard(22))
-            } else {
-                val mark = academicCourseColors(hue).mark
-                val heroSurface = lerp(Color(0xFF132238), Color(0xFF1E3250), themeProgress)
-                val heroTop = lerp(heroSurface, mark, 0.22f)
-                Box(
-                    Modifier.fillMaxSize()
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(heroTop, heroSurface),
-                                start = Offset.Zero,
-                                end = Offset(900f, 700f),
-                            ),
-                            shape,
-                        )
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), shape),
-                ) {
-                    AcademicHeroDecoration(mark, Modifier.matchParentSize())
-                }
-            }
-        }
-        AnimatedContent(
-            targetState = content,
-            modifier = Modifier.fillMaxWidth(),
-            transitionSpec = {
-                if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
-                else (fadeIn(tween(150, easing = FastOutSlowInEasing)) togetherWith fadeOut(tween(150, easing = FastOutSlowInEasing)))
-                    .using(SizeTransform { _, _ -> tween(200, easing = FastOutSlowInEasing) })
-            },
-            // Countdown and progress use the current minute without restarting the card transition.
-            contentKey = {
-                listOf(it.block?.key, it.inProgress, it.later?.date, it.later?.block?.key,
-                    it.finished, it.status.kind, it.status.note.isNotEmpty(), it.previousRoom?.key)
-            },
-            label = "today course status",
-        ) { shown ->
-            val lesson = shown.block
-            if (lesson == null) {
-                AcademicIdleHero(shown.status, shown.finished, shown.later)
-            } else {
-                AcademicLessonHero(
-                    lesson, shown.inProgress, minute, shown.previousRoom,
-                    shown.status.note.takeIf { shown.status.kind == "makeup" }.orEmpty(),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun AcademicIdleHero(status: AcademicDayStatus, finished: Boolean, later: AcademicNextClass?) {
-    val colors = LocalNativeColors.current
-    val closed = status.kind == "closed"
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val tint = if (finished && !closed) academicLeafColor() else colors.brand
-            NIconBadge(
-                icon = when {
-                    closed -> "calendar"
-                    finished -> "check"
-                    else -> "spark"
-                },
-                tint = tint,
-                sizeDp = 36,
-                iconDp = 18,
-            )
-            NTag(
-                text = when {
-                    closed -> "今日停课"
-                    finished -> "今天的课上完了"
-                    else -> "今天没有课"
-                },
-                color = tint,
-            )
-        }
-        when {
-            closed -> {
-                NText(status.label, 20, bold = true)
-                NText("按教务处校历，今天没有课。", 14, muted = true)
-            }
-            later != null -> {
-                val whenPrefix = if (later.offset == 1) "明天" else "${AcademicClock.monthDay(later.date)} ${AcademicClock.weekdayText(later.plan.weekday)}"
-                NText("$whenPrefix ${later.block.start} · ${later.block.course.title}", 18, bold = true)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    NativeIcon("pin", colors.muted, size = 14.dp)
-                    NText(
-                        later.block.location.ifEmpty { "地点未标注" } +
-                            if (later.offset == 1 && later.block.startMin <= 480) " · 早八记得定闹钟" else "",
-                        13,
-                        muted = true,
-                    )
-                }
-            }
-            else -> NText("接下来两周没有排课", 18, bold = true)
-        }
-    }
-}
-
-@Composable
-private fun AcademicLessonHero(
-    block: AcademicBlock,
-    inProgress: Boolean,
-    minute: Int,
-    previous: AcademicBlock?,
-    makeupNote: String,
-) {
-    val mark = academicCourseColors(block.course.hue).mark
-    val heroPrimary = Color(0xFFF8FAFC)
-    val heroSecondary = Color(0xFFCBD5E1)
-    val heroChipBg = Color.White.copy(alpha = 0.12f)
-    Column(
-        Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(Modifier.size(8.dp).clip(CircleShape).background(mark))
-                AcademicText(
-                    text = if (inProgress) {
-                        "正在上课 · 还剩 ${AcademicClock.span((block.endMin - minute).coerceIn(0, block.span))}"
-                    } else {
-                        "下一节 · ${if (block.startMin <= minute) "马上开始" else "还有 ${AcademicClock.span(block.startMin - minute)}"}"
-                    },
-                    color = heroSecondary,
-                    fontSize = 13,
-                    bold = true,
-                    maxLines = 1,
-                    softWrap = false,
-                    tabularNums = true,
-                )
-            }
-            AcademicText(
-                AcademicTimetable.periodsText(block.periods),
-                heroSecondary,
-                12,
-                maxLines = 1,
-                softWrap = false,
-                tabularNums = true,
-            )
-        }
-
-        AcademicText(block.course.title, heroPrimary, 24, bold = true, maxLines = 2)
-
-        Row(
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            AcademicText(block.start, heroPrimary, 40, bold = true, maxLines = 1, softWrap = false, tabularNums = true)
-            AcademicText(
-                "– ${block.end}",
-                heroSecondary,
-                20,
-                bold = true,
-                maxLines = 1,
-                softWrap = false,
-                tabularNums = true,
-                modifier = Modifier.padding(bottom = 4.dp),
-            )
-        }
-
-        Box(Modifier.fillMaxWidth().height(0.75.dp).background(Color.White.copy(alpha = 0.12f)))
-
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            NativeIcon("pin", mark, size = 15.dp)
-            AcademicText(
-                block.location.ifEmpty { "教务未标注地点" },
-                heroPrimary,
-                14,
-                bold = true,
-                maxLines = 1,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            if (block.teacher.isNotEmpty()) {
-                AcademicText("· ${block.teacher}", heroSecondary, 13, maxLines = 1)
-            }
-        }
-
-        if (previous != null) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedRectangle(12.dp))
-                    .background(heroChipBg)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                NativeIcon("spark", mark, size = 14.dp)
-                AcademicText(
-                    "换教室：上一节在 ${previous.location}，课间 ${AcademicClock.span(block.startMin - previous.endMin)}",
-                    heroPrimary,
-                    12,
-                    bold = true,
-                )
-            }
-        }
-        if (makeupNote.isNotEmpty()) AcademicText(makeupNote, heroSecondary, 13, bold = true)
-        if (inProgress) {
-            AcademicProgress((minute - block.startMin).toFloat() / block.span, mark, Modifier.padding(top = 2.dp))
-        }
-    }
-}
-
-private var academicHeroSeen = false
-
-@Composable
-private fun AcademicHeroDecoration(mark: Color, modifier: Modifier) {
-    val pageActive = LocalNativePageActive.current
-    val allowed = Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()
-    val kind = remember { if (!academicHeroSeen && allowed) Random.nextInt(3) else -1 }
-    val opening = remember { Animatable(if (kind >= 0) 0f else 1f) }
-    val sweep = remember { Animatable(0f) }
-    LaunchedEffect(kind, pageActive) {
-        if (kind >= 0 && pageActive && !academicHeroSeen) {
-            academicHeroSeen = true
-            opening.animateTo(1f, tween(3600, easing = LinearEasing))
-        }
-    }
-    LaunchedEffect(mark, pageActive) {
-        if (allowed && pageActive) {
-            sweep.snapTo(0f)
-            sweep.animateTo(1f, tween(1150, easing = FastOutSlowInEasing))
-        }
-    }
-    if (!allowed) return
-    Canvas(modifier) {
-        if (size.width <= 1f || size.height <= 1f) return@Canvas
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(mark.copy(alpha = 0.16f), Color.Transparent),
-                center = Offset(size.width * 0.88f, size.height * 0.16f),
-                radius = (size.width * 0.65f).coerceAtLeast(1f),
-            ),
-            radius = size.width * 0.65f,
-            center = Offset(size.width * 0.88f, size.height * 0.16f),
-        )
-        val p = opening.value
-        if (kind >= 0 && p < 1f) {
-            val life = sin(p * PI).toFloat().coerceAtLeast(0f)
-            when (kind) {
-                0 -> {
-                    val path = Path().apply {
-                        moveTo(size.width, size.height)
-                        cubicTo(size.width * .72f, size.height * .8f, size.width * .92f, size.height * .2f, size.width * .65f, 0f)
-                    }
-                    drawPath(path, mark.copy(alpha = .13f * life), style = Stroke(8.dp.toPx()))
-                    repeat(6) { i ->
-                        val x = size.width * (.78f + .07f * sin(i.toFloat()))
-                        val y = size.height * i / 6
-                        drawOval(mark.copy(alpha = .13f * life), Offset(x, y), Size(26.dp.toPx() * life, 12.dp.toPx() * life))
-                    }
-                }
-                1 -> {
-                    val x = size.width * .8f
-                    val y = size.height * .68f
-                    drawRoundRect(mark.copy(alpha = .13f * life), Offset(x - 25.dp.toPx(), y), Size(50.dp.toPx(), 37.dp.toPx()), CornerRadius(6.dp.toPx()))
-                    repeat(3) { i ->
-                        val theta = p * PI * 6 + i * PI * 2 / 3
-                        drawCircle(mark.copy(alpha = .15f * life), 5.dp.toPx(), Offset(x + cos(theta).toFloat() * 55.dp.toPx(), y + sin(theta).toFloat() * 33.dp.toPx()))
-                    }
-                }
-                else -> {
-                    val surface = size.height * (1 - life * .65f)
-                    val water = Path().apply {
-                        moveTo(0f, size.height)
-                        lineTo(0f, surface)
-                        var x = 0f
-                        while (x <= size.width) {
-                            lineTo(x, surface + sin(x / 30 + p * 10) * 8.dp.toPx())
-                            x += 6.dp.toPx()
-                        }
-                        lineTo(size.width, size.height)
-                        close()
-                    }
-                    drawPath(water, mark.copy(alpha = .11f))
-                }
-            }
-        }
-        val s = sweep.value
-        if (s > 0.001f && s < 0.999f) {
-            val x = -size.width * 0.5f + size.width * 2.1f * s
-            drawRect(
-                Brush.linearGradient(
-                    listOf(Color.Transparent, Color.White.copy(alpha = 0.15f), mark.copy(alpha = 0.09f), Color.Transparent),
-                    Offset(x, 0f),
-                    Offset(x + size.width * 0.52f, size.height),
-                ),
-            )
-        }
-    }
-}
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AcademicAgenda(blocks: List<AcademicBlock>, minute: Int, compact: Boolean = false, onOpen: (AcademicBlock) -> Unit) {
     val colors = LocalNativeColors.current
@@ -1191,7 +863,7 @@ private fun AcademicAgenda(blocks: List<AcademicBlock>, minute: Int, compact: Bo
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(Modifier.width(54.dp)) { NText(gap.start, 12, muted = true, maxLines = 1, softWrap = false, tabularNums = true) }
+                Box(Modifier.widthIn(min = 48.dp)) { NText(gap.start, 12, muted = true, maxLines = 1, softWrap = false, tabularNums = true) }
                 Row(
                     Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1206,7 +878,10 @@ private fun AcademicAgenda(blocks: List<AcademicBlock>, minute: Int, compact: Bo
                             pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 3.dp.toPx())),
                         )
                     }
-                    NText("${gap.label} ${AcademicClock.span(gap.span)}", 12, muted = true, maxLines = 1)
+                    FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        NText(gap.label, 12, muted = true)
+                        NText(AcademicClock.span(gap.span).replace(" ", ""), 12, muted = true, tabularNums = true)
+                    }
                 }
             }
         } else if (gap != null) {
@@ -1239,6 +914,7 @@ private fun AcademicAgenda(blocks: List<AcademicBlock>, minute: Int, compact: Bo
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AcademicLesson(block: AcademicBlock, onOpen: (AcademicBlock) -> Unit, status: String = "", compact: Boolean = false) {
     val c = LocalNativeColors.current
@@ -1247,25 +923,63 @@ private fun AcademicLesson(block: AcademicBlock, onOpen: (AcademicBlock) -> Unit
     val lessonShape = RoundedRectangle(18.dp)
     if (compact) {
         val isLive = status == "live"
+        val card = Modifier
+            .fillMaxWidth()
+            .nativeCardAction({ onOpen(block) }, shape = lessonShape)
+            .then(
+                if (isLive) {
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(recipe.soft.copy(alpha = 0.72f))
+                        .border(1.dp, mark.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 9.dp)
+                } else {
+                    Modifier.padding(vertical = 8.dp)
+                },
+            )
+        if (compactAcademicWidth()) {
+            // Give the title and location the full card width. Keep the teacher's
+            // name together rather than breaking it across the end of an address.
+            val ink = if (status == "past") c.muted else c.ink
+            Column(card, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.width(4.dp).height(18.dp).clip(Capsule()).background(mark))
+                    AcademicText(
+                        "${block.start}–${block.end}", ink, 14, bold = true,
+                        tabularNums = true, modifier = Modifier.weight(1f),
+                    )
+                    NativeIcon("chevron-right", c.muted, size = 16.dp)
+                }
+                AcademicText(block.course.title, ink, 16, bold = true)
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        NativeIcon("pin", if (isLive) mark else c.muted, size = 13.dp)
+                        NText(block.location.ifEmpty { "地点未标注" }, 13, muted = true)
+                    }
+                    if (block.teacher.isNotEmpty()) NText(block.teacher, 13, muted = true)
+                    if (isLive) NTag("上课中", mark)
+                }
+                if (block.conflict) NText("与其他课时间重叠", 12, color = c.danger, bold = true)
+            }
+            return
+        }
         Row(
-            Modifier
-                .fillMaxWidth()
-                .nativeCardAction({ onOpen(block) }, shape = lessonShape)
-                .then(
-                    if (isLive) {
-                        Modifier
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(recipe.soft.copy(alpha = 0.72f))
-                            .border(1.dp, mark.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 10.dp, vertical = 9.dp)
-                    } else {
-                        Modifier.padding(vertical = 8.dp)
-                    },
-                ),
+            card,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(Modifier.width(48.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(Modifier.widthIn(min = 48.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 AcademicText(block.start, if (status == "past") c.muted else c.ink, 15, bold = true, maxLines = 1, softWrap = false, tabularNums = true)
                 NText(block.end, 12, muted = true, maxLines = 1, softWrap = false, tabularNums = true)
             }
@@ -1283,7 +997,7 @@ private fun AcademicLesson(block: AcademicBlock, onOpen: (AcademicBlock) -> Unit
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Box(Modifier.weight(1f)) {
-                        AcademicText(block.course.title, if (status == "past") c.muted else c.ink, 16, bold = true, maxLines = 2)
+                        AcademicText(block.course.title, if (status == "past") c.muted else c.ink, 16, bold = true)
                     }
                     if (!isLive) {
                         NativeIcon("chevron-right", c.muted, size = 16.dp)
@@ -1299,7 +1013,6 @@ private fun AcademicLesson(block: AcademicBlock, onOpen: (AcademicBlock) -> Unit
                         block.location.ifEmpty { "地点未标注" } + if (block.teacher.isNotEmpty()) " · ${block.teacher}" else "",
                         13,
                         muted = true,
-                        maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
                     if (isLive) {
@@ -1351,132 +1064,45 @@ private fun AcademicLesson(block: AcademicBlock, onOpen: (AcademicBlock) -> Unit
 }
 
 @Composable
-private fun AcademicWeekStrip(
-    plans: List<AcademicDayPlan>,
-    selectedDay: Int,
-    todayWeekday: Int?,
-    onSelectDay: (Int) -> Unit,
+private fun WeekAgendaSection(
+    date: String,
+    weekday: Int,
+    note: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
 ) {
-    val c = LocalNativeColors.current
-    val tick = nSelectionFeedback()
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .nativeGlassCard(20)
-            .padding(horizontal = 8.dp, vertical = 10.dp)
-            .selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        plans.forEachIndexed { index, plan ->
-            val wd = index + 1
-            val selected = selectedDay == wd
-            val isToday = todayWeekday == wd
-            val dayLabel = listOf("一", "二", "三", "四", "五", "六", "日")[index]
-            val dateNum = plan.date.takeLast(2).toIntOrNull()?.toString() ?: plan.date.takeLast(2)
-            val shape = RoundedCornerShape(14.dp)
-            val interaction = remember { MutableInteractionSource() }
-            val pressed by interaction.collectIsPressedAsState()
-            val scale = rememberPressScale(pressed, NativeMotion.PressCell)
-            val cellBg by animateColorAsState(
-                targetValue = when {
-                    selected -> c.ink
-                    isToday -> c.brand.copy(alpha = 0.12f)
-                    else -> Color.Transparent
-                },
-                animationSpec = NativeMotion.select(),
-                label = "week-strip-bg",
-            )
-            val labelInk by animateColorAsState(
-                targetValue = when {
-                    selected -> c.bg.copy(alpha = 0.78f)
-                    isToday -> c.brand
-                    else -> c.muted
-                },
-                animationSpec = NativeMotion.select(),
-                label = "week-strip-label",
-            )
-            val dateInk by animateColorAsState(
-                targetValue = when {
-                    selected -> c.bg
-                    isToday -> c.brand
-                    else -> c.ink
-                },
-                animationSpec = NativeMotion.select(),
-                label = "week-strip-date",
-            )
-            Column(
-                Modifier
-                    .weight(1f)
-                    .nativeScale(scale)
-                    .clip(shape)
-                    .background(cellBg, shape)
-                    .selectable(
-                        selected = selected,
-                        interactionSource = interaction,
-                        indication = null,
-                        role = Role.Tab,
-                    ) {
-                        if (!selected) {
-                            tick()
-                            onSelectDay(wd)
-                        }
-                    }
-                    .semantics {
-                        contentDescription = "${AcademicClock.weekdayText(wd)} ${AcademicClock.slash(plan.date)}，${
-                            if (plan.status.kind == "closed") "停课"
-                            else if (plan.blocks.isEmpty()) "没有课"
-                            else "${plan.blocks.size} 节课"
-                        }"
-                    }
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                AcademicText(
-                    text = dayLabel,
-                    color = labelInk,
-                    fontSize = 11,
-                    bold = true,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                AcademicText(
-                    text = dateNum,
-                    color = dateInk,
-                    fontSize = 16,
-                    bold = true,
-                    maxLines = 1,
-                    softWrap = false,
-                    tabularNums = true,
-                )
-                Row(
-                    Modifier.height(6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val count = plan.blocks.size.coerceAtMost(4)
-                    if (count == 0) {
-                        Box(Modifier.size(4.dp))
-                    } else {
-                        plan.blocks.take(4).forEach { block ->
-                            val dotColor = if (selected) c.bg else academicCourseColor(block.course.hue)
-                            Box(
-                                Modifier
-                                    .size(4.5.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor),
-                            )
-                        }
-                    }
-                }
-            }
-        }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val measure = rememberTextMeasurer()
+        val dayName = AcademicClock.weekdayText(weekday)
+        val longTitle = "$dayName · ${AcademicClock.monthDay(date)}"
+        val shortTitle = "$dayName ${AcademicClock.slash(date)}"
+        val action = if (expanded) "收起" else "全周概览"
+        // Leave the button intact before fitting optional detail into the remaining space.
+        val room = constraints.maxWidth - with(LocalDensity.current) { 64.dp.roundToPx() }
+        val actionWidth = measure.weekLabelWidth(action, 12f, FontWeight.SemiBold)
+        val title = if (measure.weekLabelWidth(longTitle, 17f, FontWeight.SemiBold) + actionWidth <= room) {
+            longTitle
+        } else shortTitle
+        val spare = room - measure.weekLabelWidth(title, 17f, FontWeight.SemiBold) - actionWidth
+        val noteGap = with(LocalDensity.current) { 10.dp.roundToPx() }
+        AcademicSection(
+            title = title,
+            note = note.takeIf { it.isNotEmpty() && measure.weekLabelWidth(it, 12f) + noteGap <= spare }.orEmpty(),
+            action = if (!expanded && spare < 0) "全周" else action,
+            onAction = onToggle,
+            content = content,
+        )
     }
 }
 
 @Composable
 fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) -> Unit, onConnect: () -> Unit) {
     val now = academicNow()
+    val examsByDate = remember(s.exams) {
+        s.exams.map(AcademicRecords::exam).filter { it.date != null }
+            .distinctBy { it.id }.sortedBy { it.startMs }.groupBy { it.date }
+    }
     val position = remember(now.date) { AcademicCalendar.position(now.date) }
     val term = remember(now.date, position) { position?.term ?: AcademicCalendar.currentOrNext(now.date) }
     val pager = key(term.id) {
@@ -1518,9 +1144,14 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
         }
     }
 
-    NPage("课表", term.label, actions = { AcademicMode(store, s, onConnect) { syncError = it } }) {
+    val termTitle = if (LocalDensity.current.fontScale >= 1.7f && LocalConfiguration.current.screenWidthDp < 390) {
+        term.label.replace(" 学年 ", "·")
+    } else term.label
+    NPage("课表", termTitle, actions = { AcademicMode(store, s, onConnect) { syncError = it } }) {
         NError(syncError)
-        if (!s.sample && doc == null) {
+        if (BuildConfig.LOCAL_PREVIEW && doc == null) {
+            AcademicEmpty("暂无本地课表", "重新打开预览版可再次读取。") {}
+        } else if (!s.sample && doc == null) {
             AcademicEmpty(
                 if (s.syncing || s.loading) "正在读取课表…" else "还没有课表",
                 if (s.syncing || s.loading) "第一次同步通常要半分钟左右。"
@@ -1541,27 +1172,52 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
             }
             val total = headerPlans.sumOf { AcademicTimetable.minutes(it.blocks) }
             val isCurrent = position?.week == week
+            val narrow = compactAcademicWidth()
             val phaseLabel = AcademicCalendar.phase(term, week)?.label
             val rangeText = "${AcademicClock.slash(AcademicCalendar.monday(term, week))}–${AcademicClock.slash(AcademicCalendar.dateOf(term, week, 7))}"
 
-            NativeStepSwitcherBar(
-                title = "第 $week 周" + (phaseLabel?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""),
-                order = week.toLong(),
-                previousLabel = "上一周",
-                nextLabel = "下一周",
-                canPrevious = pager.targetPage > 0,
-                canNext = pager.targetPage < term.totalWeeks - 1,
-                onPrevious = { goToPage(pager.targetPage - 1) },
-                onNext = { goToPage(pager.targetPage + 1) },
-                idleSubtitle = (if (isCurrent) "本周 · $rangeText" else rangeText) +
-                    (if (total > 0) " · ${AcademicClock.span(total)}" else " · 左右轻滑切换周次"),
-                resetLabel = if (position != null && !isCurrent) "回到本周" else null,
-                resetPrefix = if (position != null && !isCurrent) rangeText else null,
-                onReset = if (position != null && !isCurrent) ({
-                    day = now.weekday
-                    goToPage(position.week - 1)
-                }) else null,
-            )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val measurer = rememberTextMeasurer()
+                // Two 48dp buttons, two gaps, the outer insets and a small allowance
+                // for the individually animated digit runs in CalendarCounter.
+                val room = constraints.maxWidth - with(LocalDensity.current) { 136.dp.roundToPx() }
+                val full = "第 $week 周" + (phaseLabel?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
+                val tight = "第${week}周" + (phaseLabel?.takeIf { it.isNotEmpty() }?.let { "·$it" } ?: "")
+                val title = when {
+                    measurer.weekLabelWidth(full, 17f, FontWeight.Bold) <= room -> full
+                    measurer.weekLabelWidth(tight, 17f, FontWeight.Bold) <= room -> tight
+                    else -> "第${week}周"
+                }
+                val detail = if (title != full && title != tight && !phaseLabel.isNullOrEmpty()) {
+                    "$phaseLabel · $rangeText"
+                } else if (narrow) {
+                    rangeText
+                } else {
+                    (if (isCurrent) "本周 · $rangeText" else rangeText) +
+                        (if (total > 0) " · ${AcademicClock.span(total)}" else " · 左右轻滑切换周次")
+                }
+                val showReset = position != null && !isCurrent
+                val resetFits = measurer.weekLabelWidth(rangeText, 11f) +
+                    measurer.weekLabelWidth("回到本周", 11.5f, FontWeight.SemiBold) +
+                    with(LocalDensity.current) { 26.dp.roundToPx() } <= room
+                NativeStepSwitcherBar(
+                    title = title,
+                    order = week.toLong(),
+                    previousLabel = "上一周",
+                    nextLabel = "下一周",
+                    canPrevious = pager.targetPage > 0,
+                    canNext = pager.targetPage < term.totalWeeks - 1,
+                    onPrevious = { goToPage(pager.targetPage - 1) },
+                    onNext = { goToPage(pager.targetPage + 1) },
+                    idleSubtitle = if (measurer.weekLabelWidth(detail, 11f) <= room) detail else rangeText,
+                    resetLabel = if (showReset) "回到本周" else null,
+                    resetPrefix = if (showReset && resetFits) rangeText else null,
+                    onReset = if (position != null && !isCurrent) ({
+                        day = now.weekday
+                        goToPage(position.week - 1)
+                    }) else null,
+                )
+            }
 
             HorizontalPager(
                 state = pager,
@@ -1579,13 +1235,20 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                 }
                 val targetIsCurrent = position?.week == targetWeek
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    AcademicWeekStrip(
+                    CampusWeekStrip(
                         plans = plans,
+                        examDays = examsByDate.keys,
                         selectedDay = day,
                         todayWeekday = if (targetIsCurrent) now.weekday else null,
                         onSelectDay = { day = it },
                     )
                     if (showWeekSpectrum) {
+                        val labelMeasure = rememberTextMeasurer(cacheSize = 2)
+                        val weekdayWidth = with(LocalDensity.current) {
+                            val weekday = labelMeasure.weekLabelWidth("四", 14f, FontWeight.SemiBold)
+                            val date = labelMeasure.weekLabelWidth("88", 12f)
+                            ((weekday + date).toDp() + 7.dp).coerceAtLeast(45.dp)
+                        }
                         Column(
                             Modifier
                                 .fillMaxWidth()
@@ -1597,7 +1260,7 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                                 Modifier.fillMaxWidth().padding(horizontal = 6.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Spacer(Modifier.width(52.dp))
+                                Spacer(Modifier.width(weekdayWidth))
                                 Box(Modifier.weight(1f)) {
                                     AcademicRibbon(emptyList(), labelled = true, compact = true, scaleOnly = true)
                                 }
@@ -1618,7 +1281,12 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                                         .fillMaxWidth()
                                         .clip(RoundedRectangle(14.dp))
                                         .drawBehind { drawRect(colors.brand.copy(alpha = 0.11f * emphasis)) }
-                                        .selectable(selected = on, role = Role.RadioButton, onClick = { if (!on) day = wd })
+                                        .selectable(selected = on, role = Role.RadioButton, onClick = {
+                                            if (!on) {
+                                                selectionFeedback()
+                                                day = wd
+                                            }
+                                        })
                                         .semantics {
                                             contentDescription = "${AcademicClock.weekdayText(wd)} ${AcademicClock.slash(plan.date)}，${
                                                 if (plan.status.kind == "closed") "停课"
@@ -1626,13 +1294,13 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                                                 else "${plan.blocks.size} 节，${AcademicClock.span(AcademicTimetable.minutes(plan.blocks))}"
                                             }"
                                         }
-                                        .heightIn(min = 44.dp)
+                                        .heightIn(min = 48.dp)
                                         .padding(horizontal = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     Row(
-                                        Modifier.width(52.dp),
+                                        Modifier.width(weekdayWidth),
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
@@ -1697,14 +1365,37 @@ fun NativeWeekScreen(store: NativeStore, s: NativeState, onNavigate: (String) ->
                         label = "weekday agenda",
                     ) { selectedDay ->
                         val selected = plans[selectedDay - 1]
+                        val selectedExams = examsByDate[selected.date].orEmpty()
                         val isSelectedToday = targetIsCurrent && selectedDay == now.weekday
-                        AcademicSection(
-                            "${AcademicClock.weekdayText(selectedDay)} · ${AcademicClock.monthDay(selected.date)}",
-                            if (selected.blocks.isNotEmpty()) "${selected.blocks.size} 节 · ${AcademicClock.span(AcademicTimetable.minutes(selected.blocks))}" else "",
-                            action = if (showWeekSpectrum) "收起全周光谱" else "全周光谱",
-                            onAction = { showWeekSpectrum = !showWeekSpectrum },
+                        WeekAgendaSection(
+                            date = selected.date,
+                            weekday = selectedDay,
+                            note = if (selected.blocks.isNotEmpty() && !narrow) "${selected.blocks.size} 节" else "",
+                            expanded = showWeekSpectrum,
+                            onToggle = { showWeekSpectrum = !showWeekSpectrum },
                         ) {
+                            selectedExams.forEach { exam ->
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .nativeCardAction({ onNavigate("items:academic") }, shape = RoundedRectangle(18.dp))
+                                        .nativeGlassCard(18).padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    val c = LocalNativeColors.current
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        NTag("考试", currentNativeSemanticTones().amber)
+                                        NText(exam.title, 17, bold = true)
+                                        NText(exam.timeRaw, 14, tabularNums = true)
+                                        NText(listOf(exam.location.ifBlank { "考场待定" },
+                                            exam.seat.takeIf { it.isNotBlank() }?.let { "座位 $it" })
+                                            .filterNotNull().joinToString(" · "), 13, muted = true)
+                                    }
+                                    NativeIcon("chevron-right", c.muted, size = 17.dp)
+                                }
+                            }
                             when {
+                                selected.blocks.isEmpty() && selectedExams.isNotEmpty() -> Unit
                                 selected.status.kind == "closed" -> AcademicEmpty("${selected.status.label} · 停课", "按教务处校历，这一天不上课。")
                                 selected.blocks.isEmpty() -> AcademicEmpty("这天没有理论课", "实验课和临时调课以学院通知为准。")
                                 else -> NCard {

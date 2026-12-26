@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">STU 助手 · 预览</string>
+    <string name="title_activity_main">STU 助手 · 预览</string>
+    <string name="package_name">com.stuassistant.app.preview</string>
+    <string name="custom_url_scheme">com.stuassistant.app.preview</string>
+</resources>

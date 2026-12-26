@@ -12,6 +12,7 @@ import kotlin.math.floor
  * restart input. All hit rectangles share the renderer's viewport calculation.
  */
 @Composable internal fun Modifier.calendarGestures(date: String, slots: List<CalendarSlot>,
+    lanes: CalendarLanes,
     viewport: () -> Pair<Float, Float>, updateViewport: (Float, Float) -> Unit, active: (Boolean) -> Unit,
     onEdit: (Int, String, Long, Long?) -> Unit, selectByDrag: (Int) -> Unit,
     onTap: (CalendarMark) -> Unit, onCreate: (Long) -> Unit, onScrollTick: () -> Unit): Modifier {
@@ -24,7 +25,7 @@ import kotlin.math.floor
     val tap by rememberUpdatedState(onTap)
     val create by rememberUpdatedState(onCreate)
     val scrollTick by rememberUpdatedState(onScrollTick)
-    return pointerInput(date) {
+    return pointerInput(date, lanes) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             setActive(true)
@@ -32,9 +33,8 @@ import kotlin.math.floor
             val centerDay = AcademicClock.dayStart(date)
             val height = size.height.toFloat().coerceAtLeast(1f)
             val width = size.width.toFloat()
-            val gutter = 52.dp.toPx()
-            val dayWidth = ((width-gutter-12.dp.toPx())/3f).coerceAtLeast(1f)
-            val geometry = calendarBoxes(latestSlots, centerDay, baseStart, baseMinutes, width, height, density)
+            val gutter = lanes.gutterDp.dp.toPx()
+            val geometry = calendarBoxes(latestSlots, centerDay, baseStart, baseMinutes, width, height, density, lanes)
             val box = geometry.asReversed().firstOrNull { b ->
                 b.slot.mark.item >= 0 && down.position.x in b.left..b.right && down.position.y in b.top..b.bottom
             }
@@ -95,8 +95,8 @@ import kotlin.math.floor
                                     val shift = (delta.y/height*baseMinutes*60000).toLong()
                                     val originalDay = AcademicClock.dayStart(AcademicClock.moment(hit.start).date)
                                     val dayDelta = if (edge == 0 && !grow) {
-                                        val targetColumn = floor((down.position.x+delta.x-gutter)/dayWidth).toInt().coerceIn(0,2)
-                                        (centerDay+(targetColumn-1)*86400000L) - box.slot.midnight
+                                        val offset = lanes.dayOffset(down.position.x+delta.x, width, density)
+                                        (centerDay + offset * 86400000L) - box.slot.midnight
                                     } else 0L
                                     val targetDay = originalDay + dayDelta
                                     a = when {
@@ -118,8 +118,7 @@ import kotlin.math.floor
                                 pointer.consume()
                                 if (hit != null) tap(hit)
                                 else if (down.position.x >= gutter && pointer.uptimeMillis-down.uptimeMillis >= viewConfiguration.longPressTimeoutMillis) {
-                                    val column = floor((down.position.x-gutter)/dayWidth).toInt().coerceIn(0,2)
-                                    val day = centerDay+(column-1)*86400000L
+                                    val day = centerDay + lanes.dayOffset(down.position.x, width, density) * 86400000L
                                     create(CalendarDrafts.snap(day+((baseStart+down.position.y/height*baseMinutes)*60000).toLong()))
                                 }
                             }

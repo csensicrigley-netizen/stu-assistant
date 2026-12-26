@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -244,7 +245,7 @@ private fun ItemsSheetScheduleButton(
         label = "items-date-fill",
     )
     Row(
-        modifier.heightIn(min = 40.dp)
+        modifier.heightIn(min = 44.dp)
             .clip(RoundedRectangle(10.dp))
             .background(fill)
             .clickable(role = Role.Button) { follow(); onClick() }
@@ -255,9 +256,9 @@ private fun ItemsSheetScheduleButton(
     ) {
         NativeIcon("calendar", c.muted, size = 14.dp)
         BasicText(
-            label,
+            if (LocalDensity.current.fontScale > 1.15f) label.replace(" · ", "\n") else label,
             modifier = Modifier.weight(1f),
-            maxLines = 1,
+            maxLines = 3,
             overflow = TextOverflow.Ellipsis,
             style = nativeTextStyle(c.ink, 12.5f, 16f, FontWeight.Bold, tabularNums = true),
         )
@@ -270,14 +271,14 @@ private fun ItemsSheetPriorityButton(priority: ItemsPriority, accent: Color, onC
     val c = LocalNativeColors.current
     val tick = nSelectionFeedback()
     Row(
-        Modifier.heightIn(min = 40.dp)
+        Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp)
             .clip(RoundedRectangle(10.dp))
             .background(c.ink.copy(alpha = 0.055f))
             .clickable(role = Role.Button) { tick(); onClick() }
             .semantics { contentDescription = "优先级：${priority.label}" }
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
     ) {
         NativeIcon("flag", if (priority == ItemsPriority.NORMAL) c.muted else accent, size = 14.dp)
         if (priority != ItemsPriority.NORMAL) {
@@ -295,7 +296,7 @@ private fun ItemsSheetPrimaryButton(
 ) {
     val c = LocalNativeColors.current
     Box(
-        modifier.heightIn(min = 42.dp)
+        modifier.heightIn(min = 46.dp)
             .clip(Capsule())
             .background(if (enabled) c.brand else c.ink.copy(alpha = 0.06f))
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -315,7 +316,7 @@ private fun ItemsSheetTextAction(
     onClick: () -> Unit,
 ) {
     Row(
-        modifier.heightIn(min = 42.dp)
+        modifier.heightIn(min = 44.dp)
             .clip(RoundedRectangle(9.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp),
@@ -323,7 +324,7 @@ private fun ItemsSheetTextAction(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         NativeIcon(icon, color, size = 14.dp)
-        BasicText(label, maxLines = 1, style = nativeTextStyle(color, 12.5f, 16f, FontWeight.SemiBold))
+        BasicText(label, maxLines = 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(color, 12.5f, 16f, FontWeight.SemiBold))
     }
 }
 
@@ -624,7 +625,7 @@ internal fun ItemsEventEditSheet(
                                                 Box(Modifier.size(6.dp).clip(CircleShape).background(tones.warnAccent))
                                                 BasicText(
                                                     "与「${itemsCleanTitle(clashName)}」撞课",
-                                                    maxLines = 1,
+                                                    maxLines = 3,
                                                     overflow = TextOverflow.Ellipsis,
                                                     style = nativeTextStyle(if (dark) warnTone else tones.warnInk, 12f, 15f, FontWeight.SemiBold),
                                                 )
@@ -638,7 +639,7 @@ internal fun ItemsEventEditSheet(
                                                             submitHaptic()
                                                             onMoveToDateTime(item, d, freeSlot.first, freeSlot.second, false)
                                                         }
-                                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                                        .padding(horizontal = 8.dp, vertical = 8.dp)
                                                         .testTag("items-clash-fix"),
                                                 ) {
                                                     BasicText(
@@ -1288,7 +1289,7 @@ internal fun ItemsQuickAddSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (canUseOnlineAi) {
-                            ItemsSheetTextAction("AI", "spark", c.brand) {
+                            ItemsSheetTextAction("详细编辑", "spark", c.brand) {
                                 tick()
                                 onOpenAiComposer(
                                     CalendarComposerDraft(
@@ -1402,7 +1403,7 @@ internal fun ItemsDayStepper(date: String, onPick: (String) -> Unit) {
         ItemsStepButton("chevron-left", "前一天") { tick(); onPick(AcademicClock.addDays(date, -1)) }
         BasicText(
             "${AcademicClock.slash(date)} ${AcademicClock.weekdayText(AcademicClock.weekday(date))}",
-            modifier = Modifier.clip(RoundedRectangle(8.dp))
+            modifier = Modifier.weight(1f, fill = false).clip(RoundedRectangle(8.dp))
                 .background(c.surface.copy(alpha = if (dark) 0.42f else 0.92f))
                 .clickable(role = Role.Button) {
                     tick()
@@ -1416,9 +1417,8 @@ internal fun ItemsDayStepper(date: String, onPick: (String) -> Unit) {
                 }
                 .semantics { contentDescription = "选择日期 ${AcademicClock.monthDay(date)}" }
                 .padding(horizontal = 10.dp, vertical = 10.dp),
-            maxLines = 1,
-            softWrap = false,
-            style = nativeTextStyle(c.ink, 12f, 15f, FontWeight.Bold),
+            maxLines = 2,
+            style = nativeTextStyle(c.ink, 12f, 15f, FontWeight.Bold, align = androidx.compose.ui.text.style.TextAlign.Center),
         )
         ItemsStepButton("chevron-right", "后一天") { tick(); onPick(AcademicClock.addDays(date, 1)) }
     }
@@ -1430,7 +1430,7 @@ private fun ItemsStepButton(icon: String, label: String, onClick: () -> Unit) {
     val dark = LocalLiquidGlassDarkTheme.current == true
     Box(
         Modifier
-            .size(36.dp)
+            .size(42.dp)
             .clip(RoundedRectangle(8.dp))
             .background(c.surface.copy(alpha = if (dark) 0.42f else 0.88f))
             .clickable(role = Role.Button, onClick = onClick)

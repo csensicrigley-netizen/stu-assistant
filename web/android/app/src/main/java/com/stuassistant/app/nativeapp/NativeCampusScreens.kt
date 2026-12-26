@@ -1,5 +1,6 @@
 package com.stuassistant.app.nativeapp
 
+import com.stuassistant.app.BuildConfig
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.compose.animation.AnimatedVisibility
@@ -107,7 +108,7 @@ fun NativeCampusScreen(
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                horizontalArrangement = if (BuildConfig.LOCAL_PREVIEW) Arrangement.Start else Arrangement.spacedBy(24.dp),
             ) {
                 tabs.forEach { (key, label) ->
                     val selected = section == key
@@ -130,7 +131,7 @@ fun NativeCampusScreen(
                         label = "campus-tab-bar-scale",
                     )
                     Column(
-                        Modifier
+                        (if (BuildConfig.LOCAL_PREVIEW) Modifier.weight(1f) else Modifier)
                             .nativeScale(tabScale)
                             .selectable(
                                 selected = selected,
@@ -143,9 +144,10 @@ fun NativeCampusScreen(
                                     selectSection(key)
                                 }
                             }
+                            .then(if (BuildConfig.LOCAL_PREVIEW) Modifier.heightIn(min = 48.dp) else Modifier)
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                     ) {
                         NText(
                             label,
@@ -207,6 +209,87 @@ fun NativeCampusScreen(
 
 @Composable
 private fun CampusHome(
+    s: NativeState,
+    now: AcademicMoment,
+    showAllServices: Boolean,
+    onToggleAllServices: () -> Unit,
+    onSelectSection: (String) -> Unit,
+) {
+    val c = LocalNativeColors.current
+    val context = LocalContext.current
+    val reduced = LocalLiquidGlassReducedMotion.current
+    if (BuildConfig.LOCAL_PREVIEW) {
+        val latest = remember(s.notices) {
+            s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs }.take(2)
+        }
+        CampusPreviewOverview(now, latest, onSelectSection)
+        return
+    }
+    CampusServices(s, now, showAllServices, onToggleAllServices, onSelectSection)
+
+    val notices = remember(s.notices) { s.notices.map(AcademicRecords::notice).take(3) }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NText("校园新鲜事", 19, bold = true)
+            NButton(
+                label = "全部通知",
+                onClick = { onSelectSection("notices") },
+                haptic = NativeButtonHaptic.Navigation,
+            )
+        }
+        if (notices.isEmpty()) {
+            NCard {
+                NText("暂无最新校园通知", 14, muted = true)
+            }
+        } else {
+            NCard {
+                notices.forEachIndexed { index, notice ->
+                    if (index > 0) NDivider()
+                    val noticeInteraction = remember { MutableInteractionSource() }
+                    val noticePressed by noticeInteraction.collectIsPressedAsState()
+                    val noticeScale = rememberPressScale(noticePressed, NativeMotion.PressRow)
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .nativeScale(noticeScale)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(
+                                interactionSource = noticeInteraction,
+                                indication = null,
+                                role = Role.Button,
+                            ) {
+                                notice.url?.let { nativeOpenLink(context, it) } ?: onSelectSection("notices")
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            NTag(AcademicRecords.source(notice.source), c.brand)
+                            if (notice.publishedRaw.isNotEmpty()) {
+                                NText(notice.publishedRaw, 12, muted = true, tabularNums = true, maxLines = 1, softWrap = false)
+                            }
+                        }
+                        NText(notice.title, 15, bold = true, maxLines = 2)
+                        if (notice.section.isNotEmpty()) {
+                            NText(notice.section, 12, muted = true, maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CampusServices(
     s: NativeState,
     now: AcademicMoment,
     showAllServices: Boolean,
@@ -356,66 +439,6 @@ private fun CampusHome(
             }
         }
     }
-
-    val notices = remember(s.notices) { s.notices.map(AcademicRecords::notice).take(3) }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            NText("校园新鲜事", 19, bold = true)
-            NButton(
-                label = "全部通知",
-                onClick = { onSelectSection("notices") },
-                haptic = NativeButtonHaptic.Navigation,
-            )
-        }
-        if (notices.isEmpty()) {
-            NCard {
-                NText("暂无最新校园通知", 14, muted = true)
-            }
-        } else {
-            NCard {
-                notices.forEachIndexed { index, notice ->
-                    if (index > 0) NDivider()
-                    val noticeInteraction = remember { MutableInteractionSource() }
-                    val noticePressed by noticeInteraction.collectIsPressedAsState()
-                    val noticeScale = rememberPressScale(noticePressed, NativeMotion.PressRow)
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .nativeScale(noticeScale)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(
-                                interactionSource = noticeInteraction,
-                                indication = null,
-                                role = Role.Button,
-                            ) {
-                                notice.url?.let { nativeOpenLink(context, it) } ?: onSelectSection("notices")
-                            }
-                            .padding(vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            NTag(AcademicRecords.source(notice.source), c.brand)
-                            if (notice.publishedRaw.isNotEmpty()) {
-                                NText(notice.publishedRaw, 12, muted = true, tabularNums = true, maxLines = 1, softWrap = false)
-                            }
-                        }
-                        NText(notice.title, 15, bold = true, maxLines = 2)
-                        if (notice.section.isNotEmpty()) {
-                            NText(notice.section, 12, muted = true, maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /** Native equivalent of the visible-page polling guard; no background network timer. */
@@ -458,6 +481,10 @@ private fun CampusModePill(
     onConnect: () -> Unit,
     onError: (String?) -> Unit = {},
 ) {
+    if (BuildConfig.LOCAL_PREVIEW) {
+        PreviewAppearanceButton(onConnect)
+        return
+    }
     val scope = rememberCoroutineScope()
     val reduced = LocalLiquidGlassReducedMotion.current
     val pageActive = LocalNativePageActive.current
@@ -837,6 +864,10 @@ private fun CampusLife(
     var charging by remember { mutableStateOf(chargingCache?.value.orEmpty()) }
     var place by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(store, s.server, active) {
+        if (BuildConfig.LOCAL_PREVIEW) {
+            charging = campusDevices.map(::campusSampleCharging)
+            return@LaunchedEffect
+        }
         if (!active) return@LaunchedEffect
         while (true) {
             val fetched = campusFetchCharging(store, s.server)
@@ -884,7 +915,7 @@ private fun CampusLife(
         !s.campusNetwork.isOffline &&
         !s.campusNetwork.isCaptivePortal
     val primaryDirectQuery = !preferWebVpn && !s.campusNetwork.isOffline && !s.campusNetwork.isCaptivePortal
-    CampusSection("宿舍水电", utilitySectionNote, icon = "bolt", noteColor = utilitySectionNoteColor) {
+    if (!BuildConfig.LOCAL_PREVIEW) CampusSection("宿舍水电", utilitySectionNote, icon = "bolt", noteColor = utilitySectionNoteColor) {
         NCard(
             modifier = Modifier.animateContentSize(
                 animationSpec = if (reduced) snap() else NativeMotion.expand(),
@@ -1093,7 +1124,7 @@ private fun CampusLife(
         }
     }
 
-    CampusSection("图书馆", icon = "book") {
+    CampusSection("图书馆", if (BuildConfig.LOCAL_PREVIEW) "参考时段" else "", icon = "book") {
         NCard {
             listOf("桑浦山校区图书馆", "东海岸校区图书馆").forEachIndexed { index, name ->
                 if (index > 0) NDivider()
@@ -1133,7 +1164,7 @@ private fun CampusLife(
         }
     }
 
-    CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf, busCache) }
+    if (!BuildConfig.LOCAL_PREVIEW) CampusSection("实时公交", icon = "bus") { CampusBusBoard(store, s.server, now, active, tones.leaf, busCache) }
 
     CampusSection("到桑浦山校区", icon = "pin") {
         NCard {
@@ -1168,15 +1199,15 @@ private fun CampusLife(
                     "线路会调整，出发前以公交官方信息为准",
                 ).forEach { NText("• $it", 13, muted = true) }
             }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!BuildConfig.LOCAL_PREVIEW) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 NButton("车来了查实时 ↗", { nativeOpenLink(context, "https://www.chelaile.net.cn/") }, haptic = NativeButtonHaptic.Navigation)
                 NButton("高德地图查实时 ↗", { nativeOpenLink(context, "https://www.amap.com/") }, haptic = NativeButtonHaptic.Navigation)
             }
         }
-        CampusFootnote("线路来自学校 2023 年来访交通指引（仅供参考）。助手不提供实时到站：唯一找到的实时数据源不允许第三方转用。")
+        CampusFootnote("线路参考学校 2023 年来访交通指引，出发前请核对运营方的最新信息。")
     }
 
-    CampusSection("常用入口", icon = "grid") { CampusEntrances(s.campusNetwork) }
+    if (!BuildConfig.LOCAL_PREVIEW) CampusSection("常用入口", icon = "grid") { CampusEntrances(s.campusNetwork) }
 }
 
 @Composable

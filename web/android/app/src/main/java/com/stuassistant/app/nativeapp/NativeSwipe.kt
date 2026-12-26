@@ -26,16 +26,101 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.sign
+import kotlin.math.sqrt
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+
+internal enum class SwipeDestination { NONE, PREVIOUS, NEXT }
+
+/** Screen-space samples, independent of the moving content layer. One instance per gesture. */
+internal class SwipeMotion(
+    touchSlop: Float,
+    private val distanceThreshold: Float,
+    private val velocityThreshold: Float,
+    private val maxFollow: Float,
+) {
+    private val slop = touchSlop.coerceAtLeast(1f)
+    private var displacement = 0f
+    private var turningPoint = 0f
+    private var direction = 0f
+    private var motionAnchor = 0f
+    private var lastMotionMs = 0L
+    var locked = false
+        private set
+    var rejected = false
+        private set
+
+    fun move(dx: Float, dy: Float, timeMs: Long) {
+        if (rejected) return
+        if (!dx.isFinite() || !dy.isFinite()) {
+            rejected = true
+            return
+        }
+        if (!locked) {
+            if (abs(dy) > slop && abs(dy) >= abs(dx) * 0.85f) {
+                rejected = true
+                return
+            }
+            if (abs(dx) <= slop || abs(dx) <= abs(dy) * 1.4f) return
+            locked = true
+        }
+        displacement = dx
+        // Track the last deliberate stroke independently of the net displacement.
+        // A small tremor near a peak should not veto a long, intentional swipe.
+        val delta = dx - turningPoint
+        if (direction == 0f || delta * direction > 0f || abs(delta) >= slop * 1.25f) {
+            direction = delta.sign
+            turningPoint = dx
+        }
+        if (abs(dx - motionAnchor) >= slop * 0.35f) {
+            motionAnchor = dx
+            lastMotionMs = timeMs
+        }
+    }
+
+    /** Remove touch slop, then ease into a smaller elastic limit at the first/last page. */
+    fun offset(start: Float, canPrevious: Boolean, canNext: Boolean): Float {
+        val distance = (abs(displacement) - slop).coerceAtLeast(0f)
+        if (distance == 0f || maxFollow <= 0f) return start
+        val allowed = if (displacement > 0f) canPrevious else canNext
+        val limit = maxFollow * if (allowed) 1f else 0.3f
+        val pull = distance * if (allowed) 0.26f else 0.07f
+        val fraction = pull / hypot(pull, limit)
+        return start + (displacement.sign * limit - start) * fraction
+    }
+
+    fun release(
+        dx: Float, dy: Float, timeMs: Long, velocity: Float,
+        canPrevious: Boolean, canNext: Boolean,
+    ): SwipeDestination {
+        if (!locked || rejected) return SwipeDestination.NONE
+        // UP can carry a final reversal or cross the distance threshold. A stale
+        // tracker estimate must not gain a new lease on life from the UP sample.
+        val fresh = (timeMs - lastMotionMs) in 0L until 60L
+        move(dx, dy, timeMs)
+        if (rejected || dx * direction <= 0f) return SwipeDestination.NONE
+        val speed = if (fresh && velocity.isFinite()) velocity * dx.sign else 0f
+        val retreat = (turningPoint - dx) * dx.sign
+        if (retreat > slop * 0.5f && speed < -velocityThreshold) return SwipeDestination.NONE
+        val flick = abs(dx) > slop * 1.5f && speed > velocityThreshold
+        if (abs(dx) <= distanceThreshold && !flick) return SwipeDestination.NONE
+        return when {
+            dx > 0f && canPrevious -> SwipeDestination.PREVIOUS
+            dx < 0f && canNext -> SwipeDestination.NEXT
+            else -> SwipeDestination.NONE
+        }
+    }
+}
 
 /**
  * Ergonomic horizontal swipe modifier designed for mobile thumb navigation:
@@ -53,11 +138,13 @@ internal fun Modifier.ergonomicHorizontalSwipe(
     onSwipePrevious: () -> Unit,
     onSwipeNext: () -> Unit,
 ): Modifier = composed {
-    if (!enabled) return@composed Modifier
+    if (!enabled || !LocalNativePageActive.current || !LocalNativePageVisible.current) {
+        return@composed Modifier
+    }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val reducedMotion = LocalLiquidGlassReducedMotion.current
-    val tick = nSelectionFeedback()
+    val tick = rememberUpdatedState(nSelectionFeedback())
     var dragOffsetPx by remember { mutableFloatStateOf(0f) }
     val settleJob = remember { arrayOfNulls<Job>(1) }
 
@@ -71,122 +158,140 @@ internal fun Modifier.ergonomicHorizontalSwipe(
     val velocityThresholdPx = with(density) { 440.dp.toPx() }
     val maxFollowPx = with(density) { 32.dp.toPx() }
 
-    this
-        .graphicsLayer {
-            val x = dragOffsetPx
-            if (abs(x) < 0.05f) {
-                translationX = 0f
-                translationY = 0f
-                scaleX = 1f
-                scaleY = 1f
-            } else {
-                translationX = x
-                translationY = 0f
-                val progress = (abs(x) / (maxFollowPx * 3.2f)).coerceIn(0f, 1f)
-                val s = 1f - 0.010f * progress
-                scaleX = s
-                scaleY = s
-            }
-            compositingStrategy = CompositingStrategy.Auto
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) {
+            settleJob[0]?.cancel()
+            settleJob[0] = null
+            dragOffsetPx = 0f
         }
+    }
+
+    this
+        // Keep the pointer host stationary so the moving layer never alters the next sample.
         .pointerInput(distanceThresholdPx, velocityThresholdPx) {
             val slop = viewConfiguration.touchSlop
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                val pointerId = down.id
-                val velocityTracker = VelocityTracker()
-                velocityTracker.addPosition(down.uptimeMillis, down.position)
+                val motion = SwipeMotion(slop, distanceThresholdPx, velocityThresholdPx, maxFollowPx)
+                val tracker = VelocityTracker()
+                tracker.addPosition(down.uptimeMillis, down.position)
+                var startOffset = 0f
+                var destination = SwipeDestination.NONE
 
-                var totalDx = 0f
-                var totalDy = 0f
-                var lockedHorizontal = false
-                var rejected = false
-
-                while (true) {
-                    val event = awaitPointerEvent(PointerEventPass.Main)
-                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                    if (!change.pressed) {
-                        velocityTracker.addPosition(change.uptimeMillis, change.position)
-                        break
-                    }
-                    if (!lockedHorizontal && change.isConsumed) {
-                        rejected = true
-                        break
-                    }
-                    val delta = change.positionChange()
-                    totalDx += delta.x
-                    totalDy += delta.y
-                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-
-                    if (!lockedHorizontal) {
-                        val absX = abs(totalDx)
-                        val absY = abs(totalDy)
-                        if (absY > slop && absY >= absX * 0.85f) {
-                            rejected = true
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.singleOrNull() ?: break
+                        if (change.id != down.id || change.isConsumed) break
+                        val delta = change.position - down.position
+                        if (!change.pressed) {
+                            if (event.type == PointerEventType.Release && motion.locked) {
+                                if (delta.x.isFinite() && delta.y.isFinite()) {
+                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                }
+                                destination = motion.release(
+                                    delta.x, delta.y, change.uptimeMillis, tracker.calculateVelocity().x,
+                                    latestCanPrev.value, latestCanNext.value,
+                                )
+                                change.consume()
+                            }
                             break
                         }
-                        if (absX > slop && absX > absY * 1.4f) {
-                            lockedHorizontal = true
+
+                        val wasLocked = motion.locked
+                        motion.move(delta.x, delta.y, change.uptimeMillis)
+                        if (motion.rejected) break
+                        tracker.addPosition(change.uptimeMillis, change.position)
+                        if (!motion.locked) continue
+                        if (!wasLocked) {
+                            // A tap or vertical scroll should never interrupt the previous return.
                             settleJob[0]?.cancel()
-                            change.consume()
+                            settleJob[0] = null
+                            startOffset = dragOffsetPx
                         }
-                    } else {
                         change.consume()
                         if (!latestReduced.value) {
-                            val allowed = (totalDx > 0f && latestCanPrev.value) || (totalDx < 0f && latestCanNext.value)
-                            val factor = if (allowed) 0.26f else 0.07f
-                            dragOffsetPx = (totalDx * factor).coerceIn(-maxFollowPx, maxFollowPx)
+                            dragOffsetPx = motion.offset(startOffset, latestCanPrev.value, latestCanNext.value)
                         }
                     }
-                }
-
-                var committedSwipe = false
-                if (lockedHorizontal && !rejected) {
-                    val vx = velocityTracker.calculateVelocity().x
-                    val triggerPrev = latestCanPrev.value &&
-                        (totalDx > distanceThresholdPx || (totalDx > slop * 1.5f && vx > velocityThresholdPx))
-                    val triggerNext = latestCanNext.value &&
-                        (totalDx < -distanceThresholdPx || (totalDx < -slop * 1.5f && vx < -velocityThresholdPx))
-
-                    if (triggerPrev) {
-                        committedSwipe = true
-                        tick()
-                        latestPrev.value()
-                    } else if (triggerNext) {
-                        committedSwipe = true
-                        tick()
-                        latestNext.value()
-                    }
-                }
-
-                if (dragOffsetPx != 0f) {
-                    settleJob[0]?.cancel()
-                    if (latestReduced.value || committedSwipe) {
-                        // Hand off directly to the incoming directional transition so the
-                        // gesture settle spring never collides with the page enter spring.
-                        dragOffsetPx = 0f
-                    } else {
-                        val startOffset = dragOffsetPx
-                        settleJob[0] = scope.launch {
-                            animate(
-                                initialValue = startOffset,
-                                targetValue = 0f,
-                                animationSpec = spring(dampingRatio = 1.0f, stiffness = 560f),
-                            ) { value, _ -> dragOffsetPx = value }
+                } finally {
+                    // Cancellation, secondary pointers and child consumption can never commit.
+                    if (motion.locked) {
+                        if (latestReduced.value || destination != SwipeDestination.NONE) {
+                            // Hand the next frame to the directional enter motion alone.
                             dragOffsetPx = 0f
+                        } else if (dragOffsetPx != 0f) {
+                            val start = dragOffsetPx
+                            settleJob[0] = scope.launch {
+                                animate(
+                                    initialValue = start,
+                                    targetValue = 0f,
+                                    animationSpec = spring(dampingRatio = 1.0f, stiffness = 560f),
+                                ) { value, _ -> dragOffsetPx = value }
+                                dragOffsetPx = 0f
+                            }
                         }
                     }
+                }
+                if (destination != SwipeDestination.NONE) {
+                    tick.value()
+                    if (destination == SwipeDestination.PREVIOUS) latestPrev.value() else latestNext.value()
                 }
             }
+        }
+        .graphicsLayer {
+            val x = if (reducedMotion) 0f else dragOffsetPx
+            translationX = if (abs(x) < 0.05f) 0f else x
+            translationY = 0f
+            val progress = (abs(translationX) / (maxFollowPx * 3.2f)).coerceIn(0f, 1f)
+            scaleX = 1f - 0.010f * progress
+            scaleY = scaleX
+            compositingStrategy = CompositingStrategy.Auto
         }
 }
 
 private const val DIRECTIONAL_STEP_DISTANCE_DP = 16f
 
+internal data class DirectionalStepStart(
+    val offsetDp: Float,
+    val velocityDp: Float,
+    val alpha: Float,
+    val animate: Boolean,
+)
+
+/** A new target replaces the previous subtree. Never add a full entrance to a live one. */
+internal fun directionalStepStart(
+    enabled: Boolean,
+    direction: Float,
+    previousDirection: Float,
+    inFlight: Boolean,
+    liveOffsetDp: Float,
+    liveVelocityDp: Float,
+    liveAlpha: Float,
+): DirectionalStepStart {
+    if (!enabled) return DirectionalStepStart(0f, 0f, 1f, false)
+    if (!inFlight) return DirectionalStepStart(direction * DIRECTIONAL_STEP_DISTANCE_DP, 0f, 0.82f, true)
+    val remaining = abs(liveOffsetDp).coerceAtMost(DIRECTIONAL_STEP_DISTANCE_DP)
+    val settled = 1f - remaining / DIRECTIONAL_STEP_DISTANCE_DP
+    val same = direction == previousDirection
+    val travel = if (same) {
+        // Continue the running glide. Near rest the next step needs only a short cue.
+        remaining + 4f * settled * settled
+    } else {
+        // On reversal, discard outward momentum and keep the opposite cue small.
+        2f + 4f * settled
+    }
+    val speed = if (same) {
+        val limit = sqrt(NativeMotion.DirectionalStepStiffness) * travel
+        (-liveVelocityDp * direction).coerceIn(0f, limit)
+    } else 0f
+    return DirectionalStepStart(direction * travel, -direction * speed, liveAlpha.coerceIn(0.82f, 1f), true)
+}
+
 private class DirectionalMotionState<T>(
     var committedState: T,
     var committedOrder: Comparable<*>,
-    var wasPageVisible: Boolean,
+    var wasMotionEnabled: Boolean,
 ) {
     var lastDirection: Float = 1f
     var generation: Int = 0
@@ -216,10 +321,10 @@ internal fun <T> NativeDirectionalContent(
     content: @Composable (T) -> Unit,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
-    val pageVisible = LocalNativePageVisible.current
+    val motionEnabled = !reduced && LocalNativePageVisible.current && LocalNativePageActive.current
     val pxPerDp = LocalDensity.current.density
     val targetOrder = orderOf(targetState)
-    val state = remember { DirectionalMotionState(targetState, targetOrder, pageVisible) }
+    val state = remember { DirectionalMotionState(targetState, targetOrder, motionEnabled) }
     var settleTick by remember { mutableIntStateOf(0) }
     @Suppress("UNUSED_VARIABLE")
     val observedSettle = settleTick
@@ -237,50 +342,30 @@ internal fun <T> NativeDirectionalContent(
         val prev = state.committedOrder as Comparable<Any>
         nextDirection = if (prev.compareTo(targetOrder as Any) <= 0) 1f else -1f
         nextGeneration = state.generation + 1
-        val startOffsetDp: Float
-        val startAlpha: Float
-        if (reduced || !pageVisible || !state.wasPageVisible) {
-            nextAnimating = false
-            nextInitialVelDp = 0f
-            startOffsetDp = 0f
-            startAlpha = 1f
-        } else {
-            val (liveOffsetDp, liveVelDp, liveAlpha) = Snapshot.withoutReadObservation {
-                if (state.animating) {
-                    Triple(
-                        state.offsetDp.value,
-                        state.offsetDp.velocity,
-                        state.alpha.value.coerceIn(0f, 1f),
-                    )
-                } else {
-                    Triple(0f, 0f, 1f)
-                }
-            }
-            if (state.animating) {
-                if (nextDirection == state.lastDirection) {
-                    startOffsetDp = nextDirection * maxOf(abs(liveOffsetDp), 9f).coerceAtMost(DIRECTIONAL_STEP_DISTANCE_DP)
-                    nextInitialVelDp = if (nextDirection > 0f) minOf(liveVelDp, -45f) else maxOf(liveVelDp, 45f)
-                    startAlpha = maxOf(liveAlpha, 0.88f)
-                } else {
-                    startOffsetDp = (liveOffsetDp * 0.35f + nextDirection * 10f)
-                        .coerceIn(-DIRECTIONAL_STEP_DISTANCE_DP, DIRECTIONAL_STEP_DISTANCE_DP)
-                    nextInitialVelDp = liveVelDp * 0.35f
-                    startAlpha = maxOf(liveAlpha, 0.90f)
-                }
-            } else {
-                startOffsetDp = nextDirection * DIRECTIONAL_STEP_DISTANCE_DP
-                nextInitialVelDp = 0f
-                startAlpha = 0.82f
-            }
-            nextAnimating = true
+        val start = Snapshot.withoutReadObservation {
+            directionalStepStart(
+                enabled = motionEnabled && state.wasMotionEnabled,
+                direction = nextDirection,
+                previousDirection = state.lastDirection,
+                inFlight = state.animating,
+                liveOffsetDp = state.offsetDp.value,
+                liveVelocityDp = state.offsetDp.velocity,
+                liveAlpha = state.alpha.value,
+            )
         }
-        // Each transition owns its animatables until SideEffect commits them to state.
-        nextOffsetAnim = remember(nextGeneration) { Animatable(startOffsetDp) }
-        nextAlphaAnim = remember(nextGeneration) { Animatable(startAlpha) }
+        nextAnimating = start.animate
+        nextInitialVelDp = start.velocityDp
+        // A dormant slot needs neither an animation nor new animatables to display identity.
+        nextOffsetAnim = if (start.animate) {
+            remember(nextGeneration, targetState) { Animatable(start.offsetDp) }
+        } else state.offsetDp
+        nextAlphaAnim = if (start.animate) {
+            remember(nextGeneration, targetState) { Animatable(start.alpha) }
+        } else state.alpha
     } else {
         nextDirection = state.lastDirection
         nextGeneration = state.generation
-        nextAnimating = state.animating && !reduced
+        nextAnimating = state.animating && motionEnabled
         nextInitialVelDp = state.initialVelocityDp
         nextOffsetAnim = state.offsetDp
         nextAlphaAnim = state.alpha
@@ -289,7 +374,7 @@ internal fun <T> NativeDirectionalContent(
     SideEffect {
         state.committedState = targetState
         state.committedOrder = targetOrder
-        state.wasPageVisible = pageVisible
+        state.wasMotionEnabled = motionEnabled
         state.lastDirection = nextDirection
         state.generation = nextGeneration
         state.animating = nextAnimating
@@ -298,14 +383,8 @@ internal fun <T> NativeDirectionalContent(
         state.alpha = nextAlphaAnim
     }
 
-    LaunchedEffect(nextGeneration, reduced) {
-        if (!nextAnimating || reduced) {
-            if (state.animating) {
-                state.animating = false
-                settleTick++
-            }
-            return@LaunchedEffect
-        }
+    LaunchedEffect(nextGeneration, motionEnabled) {
+        if (!nextAnimating) return@LaunchedEffect
         val gen = nextGeneration
         coroutineScope {
             launch {
@@ -315,11 +394,13 @@ internal fun <T> NativeDirectionalContent(
                     initialVelocity = nextInitialVelDp,
                 )
             }
-            launch {
-                nextAlphaAnim.animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween(durationMillis = 135, easing = FastOutSlowInEasing),
-                )
+            if (nextAlphaAnim.value < 1f) {
+                launch {
+                    nextAlphaAnim.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 135, easing = FastOutSlowInEasing),
+                    )
+                }
             }
         }
         if (state.generation == gen && state.animating) {
@@ -330,10 +411,7 @@ internal fun <T> NativeDirectionalContent(
 
     Box(
         modifier = modifier.graphicsLayer {
-            // Read animatable values unconditionally while animating so SnapshotStateObserver tracks frames.
-            val currentOffsetDp = nextOffsetAnim.value
-            val currentAlpha = nextAlphaAnim.value
-            if (!nextAnimating || reduced) {
+            if (!nextAnimating) {
                 alpha = 1f
                 translationX = 0f
                 translationY = 0f
@@ -341,6 +419,8 @@ internal fun <T> NativeDirectionalContent(
                 scaleY = 1f
                 compositingStrategy = CompositingStrategy.Auto
             } else {
+                val currentOffsetDp = nextOffsetAnim.value
+                val currentAlpha = nextAlphaAnim.value
                 val fracRemaining = (abs(currentOffsetDp) / DIRECTIONAL_STEP_DISTANCE_DP).coerceIn(0f, 1f)
                 alpha = currentAlpha.coerceIn(0f, 1f)
                 translationX = currentOffsetDp * pxPerDp

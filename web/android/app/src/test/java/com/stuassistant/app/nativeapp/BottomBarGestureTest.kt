@@ -3,7 +3,10 @@ package com.stuassistant.app.nativeapp
 import com.stuassistant.app.glass.ContinuousDragKernel
 import com.stuassistant.app.glass.DragLockDecision
 import com.stuassistant.app.glass.TabDragMath
+import com.stuassistant.app.glass.TabDragOrigin
+import com.stuassistant.app.glass.TabRelease
 import com.stuassistant.app.glass.TabScrubSession
+import com.stuassistant.app.glass.monotonicSpringVelocity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -251,6 +254,168 @@ class BottomBarGestureTest {
             0,
             TabDragMath.resolveDragTargetIndex(0.4f, velocityPxPerSec = 900f, totalDx = 80f, tabWidth, 1, true),
         )
+    }
+
+    @Test
+    fun holdingAfterFastDragDoesNotJumpPastTheCommittedTabOnRelease() {
+        for (ltr in listOf(true, false)) {
+            val sign = if (ltr) 1f else -1f
+            val session = TabScrubSession(5, 0)
+            session.onDragLocked(0.08f, 100L)
+            session.onDragMoved(2.20f, 180L)
+            assertEquals(2, session.pollDwellCommit(295L))
+            // A stationary finger need not deliver any MOVE events. Even if a jitter sample
+            // arrives just before UP, the last speed of +6 tabs/s must not select tab 3.
+            session.onDragMoved(2.21f, 320L)
+            val release = session.release(324L, 2.21f, 1200f * sign, 442f * sign, 200f, ltr, false)
+            assertEquals(TabRelease(2, 0f), release)
+            assertEquals(-1, session.pollDwellCommit(600L))
+        }
+    }
+
+    @Test
+    fun onlyFreshFlicksProjectAndReducedMotionKeepsTheSameDestination() {
+        fun flick(delayMs: Long, reduced: Boolean): TabRelease {
+            val session = TabScrubSession(5, 0)
+            session.onDragLocked(0.08f, 100L)
+            session.onDragMoved(0.30f, 120L)
+            return session.release(120L + delayMs, 0.30f, 700f, 60f, 200f, true, reduced)
+        }
+        assertEquals(TabRelease(1, 3.5f), flick(8L, false))
+        assertEquals(TabRelease(1, 0f), flick(8L, true))
+        assertEquals(TabRelease(1, 3.5f), flick(TabDragMath.RELEASE_IDLE_MILLIS - 1L, false))
+        assertEquals(TabRelease(0, 0f), flick(TabDragMath.RELEASE_IDLE_MILLIS, false))
+        assertEquals(TabRelease(0, 0f), flick(200L, true))
+        assertEquals(TabRelease(0, 0f), flick(-1L, false))
+    }
+
+    @Test
+    fun renewedReverseFlickAfterDwellUsesRecentDirectionEvenInRtl() {
+        for (ltr in listOf(true, false)) {
+            val sign = if (ltr) 1f else -1f
+            fun reverse(end: Float, speed: Float): TabRelease {
+                val session = TabScrubSession(5, 0)
+                session.onDragLocked(0.1f, 1000L)
+                session.onDragMoved(3.05f, 1100L)
+                assertEquals(3, session.pollDwellCommit(1250L))
+                session.onDragMoved(end, 1310L)
+                return session.release(1318L, end, speed * sign, end * 200f * sign, 200f, ltr, false)
+            }
+            // The total displacement is still positive in logical coordinates.
+            assertEquals(TabRelease(2, -3.5f), reverse(2.70f, -700f))
+            // An estimate still pointing the old way must not undo the latest reversal.
+            assertEquals(TabRelease(2, 0f), reverse(2.30f, 700f))
+        }
+    }
+
+    @Test
+    fun upSampleCanCrossMidpointWithoutRevivingOppositeMomentum() {
+        val origin = TabDragOrigin(112f, 0, 12f, 1000f, 5, true)
+        assertTrue(origin.startedOnSelected)
+        val session = TabScrubSession(5, 0)
+        session.onDragLocked(origin.positionAt(12f), 100L)
+        session.onDragMoved(origin.positionAt(88f), 135L)
+        // Last MOVE was at 0.44, but UP actually lands at 0.56.
+        val release = session.release(141L, origin.positionAt(112f), -800f, 112f, 200f, true, false)
+        assertEquals(TabRelease(1, 0f), release)
+    }
+
+    @Test
+    fun pointerHandoffPreservesUnselectedOriginAndEdgesRejectOutwardVelocity() {
+        for (ltr in listOf(true, false)) {
+            val sign = if (ltr) 1f else -1f
+            val origin = TabDragOrigin(512f, 0, 12f, 1000f, 5, ltr)
+            assertFalse(origin.startedOnSelected)
+            val previousDx = 40f * sign
+            val secondFingerX = 867f
+            val rebasedDown = secondFingerX - previousDx
+            assertEquals(2.20f, origin.positionAt(secondFingerX - rebasedDown), 0.001f)
+            assertEquals(2.30f, origin.positionAt(secondFingerX + 20f * sign - rebasedDown), 0.001f)
+            for (direction in listOf(-1f, 1f)) {
+                val session = TabScrubSession(5, 0)
+                session.onDragLocked(origin.positionAt(previousDx), 10L)
+                val dx = 800f * direction * sign
+                val position = origin.positionAt(dx)
+                session.onDragMoved(position, 100L)
+                val release = session.release(104L, position, 2400f * direction * sign, dx, 200f, ltr, false)
+                assertEquals(TabRelease(if (direction > 0f) 4 else 0, 0f), release)
+            }
+        }
+    }
+
+    @Test
+    fun draggingANewlySelectedTabDuringTapTravelKeepsTheActualLensPosition() {
+        val origin = TabDragOrigin(912f, 4, 12f, 1000f, 5, true)
+        assertTrue(origin.startedOnSelected)
+        assertFalse(origin.canTrackImmediately(0.6f))
+        val kernel = ContinuousDragKernel(0f..4f, 0.001f)
+        val target = origin.positionAt(-24f)
+        kernel.beginDrag(0.6f, target, origin.canTrackImmediately(0.6f), currentAnimatedVelocity = 8f)
+        val first = kernel.stepFrame(1f / 120f, false)
+        assertTrue(first > 0.6f && first < 1.6f)
+        // Starting on the settled lens still tracks a large, coalesced MOVE in one frame.
+        kernel.beginDrag(4f, origin.positionAt(-160f), origin.canTrackImmediately(4f))
+        assertEquals(3.2f, kernel.stepFrame(1f / 120f, false), 0.0001f)
+        kernel.beginDrag(0.6f, target, origin.canTrackImmediately(0.6f))
+        assertEquals(target, kernel.stepFrame(1f / 120f, true), 0f)
+        assertTrue(kernel.isAtRest())
+    }
+
+    @Test
+    fun reversingDuringCatchUpNeverMovesTheLensAwayFromTheFinger() {
+        for (hz in listOf(60f, 90f, 120f, 144f)) {
+            for (dir in listOf(-1f, 1f)) {
+                val kernel = ContinuousDragKernel(0f..4f, 0.001f)
+                val initial = 2f - dir
+                kernel.beginDrag(initial, 2f + dir * 2f, immediateLock = false)
+                val first = kernel.stepFrame(1f / hz, false)
+                // The finger moves back but remains well ahead of the travelling lens.
+                val target = first + dir * 0.6f
+                kernel.updateTarget(target)
+                val second = kernel.stepFrame(1f / hz, false)
+                assertTrue((second - first) * dir > 0f)
+                assertTrue((target - second) * dir >= 0f)
+                // Crossing the actual lens acquires direct control with no residual pull.
+                val across = second - dir * 0.1f
+                kernel.updateTarget(across)
+                assertEquals(across, kernel.stepFrame(1f / hz, false), 0f)
+                assertTrue(kernel.lockedOneToOne)
+            }
+        }
+    }
+
+    @Test
+    fun springHandoffDropsOpposingMomentumAndLimitsOvershootNearTheTarget() {
+        for (dir in listOf(-1f, 1f)) {
+            val current = 2f - 0.05f * dir
+            assertEquals(0f, monotonicSpringVelocity(current, 2f, -12f * dir), 0f)
+            assertEquals(0f, monotonicSpringVelocity(2f, 2f, 12f * dir), 0f)
+            assertEquals(dir, monotonicSpringVelocity(current, 2f, dir), 0f)
+            assertEquals(1.58114f * dir, monotonicSpringVelocity(current, 2f, 32f * dir), 0.0001f)
+        }
+        assertEquals(0f, monotonicSpringVelocity(1f, 2f, Float.NaN), 0f)
+    }
+
+    @Test
+    fun lensDeformationIsSymmetricAndIconMagnificationFollowsTheRenderedPosition() {
+        assertEquals(1f, TabDragMath.lensStretch(0f), 0f)
+        assertEquals(1f, TabDragMath.lensStretch(Float.NaN), 0f)
+        for (speed in listOf(0.1f, 1f, 3f, 10f, Float.MAX_VALUE)) {
+            val stretch = TabDragMath.lensStretch(speed)
+            assertTrue(stretch in 1f..1.2f)
+            assertEquals(stretch, TabDragMath.lensStretch(-speed), 0f)
+        }
+        assertEquals(1f, TabDragMath.accentScale(2, 2f, 0f), 0f)
+        assertEquals(1.2f, TabDragMath.accentScale(2, 2f, 1f), 0.0001f)
+        assertEquals(1f, TabDragMath.accentScale(3, 2f, 1f), 0f)
+        var previous = 1.2f
+        for (step in 1..100) {
+            val position = 2f + step / 100f
+            val scale = TabDragMath.accentScale(2, position, 1f)
+            assertTrue(scale <= previous && previous - scale < 0.005f)
+            assertEquals(scale, TabDragMath.accentScale(3, 5f - position, 1f), 0.0001f)
+            previous = scale
+        }
     }
 
     @Test

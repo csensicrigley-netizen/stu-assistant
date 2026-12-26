@@ -35,6 +35,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -75,6 +76,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -100,12 +102,14 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -127,6 +131,25 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+// Each tap has a distinct identity, including the third tap in true → false → true.
+private class PendingTaskEdit(val done: Boolean)
+
+/** A failure earlier in a burst still needs readback when the final edit succeeds. */
+internal data class CalendarEditState(
+    val confirmed: List<JSONObject>,
+    val pending: Int = 0,
+    val needsReadback: Boolean = false,
+) {
+    val idle: Boolean get() = pending == 0
+
+    fun begin() = copy(pending = pending + 1)
+
+    fun finish(failed: Boolean) = copy(pending = pending - 1, needsReadback = needsReadback || failed)
+
+    fun rollback(shared: List<JSONObject>?): List<JSONObject>? =
+        if (idle && needsReadback) shared ?: confirmed else null
+}
 
 @Composable
 fun NativeCalendarItemsScreen(
@@ -152,39 +175,40 @@ fun NativeCalendarItemsScreen(
     }
     var plansLoaded by remember(s.preview) { mutableStateOf(false) }
     var error by remember(s.preview) { mutableStateOf<String?>(null) }
-    var pendingWrites by remember(s.preview) { mutableIntStateOf(0) }
+    var edits by remember(s.preview) { mutableStateOf(CalendarEditState(records)) }
+    val pendingTasks = remember(s.preview) { mutableStateMapOf<String, PendingTaskEdit>() }
     var busyPlans by remember(s.preview) { mutableStateOf<Set<String>>(emptySet()) }
     val scope = rememberCoroutineScope()
     val openAiComposer = LocalCalendarComposer.current
 
-    fun publishRecords(next: List<JSONObject>) {
-        records = next
-        if (!s.preview) cachedRecords?.value = next
-    }
-
+    // Optimistic edits belong to this page only. Today and other consumers share
+    // only acknowledged snapshots, including when this screen is evicted mid-write.
     LaunchedEffect(cachedRecords?.value, s.preview) {
-        if (!s.preview && pendingWrites == 0) {
+        if (!s.preview && edits.idle && !edits.needsReadback) {
             cachedRecords?.value?.let { preloaded ->
                 records = preloaded
+                edits = CalendarEditState(preloaded)
                 if (lastLoadedRevision < 0L) lastLoadedRevision = s.calendarRevision
             }
         }
     }
 
-    LaunchedEffect(s.calendarRevision, s.preview, pendingWrites == 0, pageActive) {
-        if (!s.preview && pendingWrites == 0) {
+    LaunchedEffect(s.calendarRevision, s.preview, edits.idle, pageActive, edits.needsReadback) {
+        if (!s.preview && edits.idle) {
             val needReload = lastLoadedRevision != s.calendarRevision || (pageActive && cachedRecords?.value == null)
-            if (needReload && (pageActive || lastLoadedRevision >= 0L)) {
+            if (edits.needsReadback || (needReload && (pageActive || lastLoadedRevision >= 0L))) {
                 try {
                     val loaded = store.calendarItems()
-                    if (pendingWrites == 0) {
+                    if (edits.idle) {
                         lastLoadedRevision = s.calendarRevision
-                        publishRecords(loaded)
+                        edits = CalendarEditState(loaded)
+                        records = loaded
+                        cachedRecords?.value = loaded
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) {
-                    error = e.message
+                    error = e.message ?: "事项读取失败，请稍后重试"
                 }
             }
         }
@@ -198,36 +222,52 @@ fun NativeCalendarItemsScreen(
 
     fun persistCalendar(write: suspend (String) -> Unit) {
         if (s.preview) return
-        if (pendingWrites == 0) error = null
-        pendingWrites++
-        try {
-            store.queueCalendarWrite(
-                onFinished = { failure ->
-                    if (failure != null) error = failure.message ?: "事项未能保存"
-                    pendingWrites--
-                },
-                write = write,
-            )
-        } catch (e: Exception) {
-            pendingWrites--
-            error = e.message ?: "事项未能保存"
+        if (edits.idle && pendingTasks.isEmpty()) error = null
+        edits = edits.begin()
+        store.queueCalendarWrite(
+            onFinished = { failure ->
+                if (failure != null) error = failure.message ?: "事项未能保存"
+                edits = edits.finish(failed = failure != null)
+                // A failed write does not advance calendarRevision. Roll back even
+                // if the subsequent vault re-read cannot complete (e.g. storage unavailable).
+                edits.rollback(cachedRecords?.value)?.let { records = it }
+            },
+            write = write,
+        )
+    }
+
+    fun persistTask(id: String, done: Boolean) {
+        if (edits.idle && pendingTasks.isEmpty()) error = null
+        val edit = PendingTaskEdit(done)
+        pendingTasks[id] = edit
+        store.queueTaskDone(id, done) { failure ->
+            if (pendingTasks[id] === edit) {
+                pendingTasks.remove(id)
+                if (failure != null) error = failure.message ?: "作业状态未能保存"
+            }
         }
+    }
+
+    val visibleState = if (pendingTasks.isEmpty()) s else {
+        val done = s.done.toMutableSet()
+        pendingTasks.forEach { (id, edit) ->
+            if (edit.done) done.add(id) else done.remove(id)
+        }
+        s.copy(done = done)
     }
 
     key(s.preview) {
         NativeItemsPage(
-            s = s,
+            s = visibleState,
             records = records,
             initialRoute = route,
             error = error,
             onRouteChange = onRouteChange,
             onOpenAiComposer = { draft -> if (s.preview) onConnect() else openAiComposer(draft) },
             onSetRecordDone = { id, done ->
-                publishRecords(
-                    records.map { r ->
-                        if (r.optString("id") == id) JSONObject(r.toString()).put("done", done) else r
-                    },
-                )
+                records = records.map { r ->
+                    if (r.optString("id") == id) JSONObject(r.toString()).put("done", done) else r
+                }
                 persistCalendar { account -> store.setCalendarDone(id, done, account) }
             },
             onTogglePlan = { plan ->
@@ -245,10 +285,10 @@ fun NativeCalendarItemsScreen(
                     }
                 }
             },
-            onSetCourseDone = store::setTaskDone,
+            onSetCourseDone = ::persistTask,
             busyPlanIds = busyPlans,
             onDeleteRecord = { id ->
-                publishRecords(records.filterNot { it.optString("id") == id })
+                records = records.filterNot { it.optString("id") == id }
                 persistCalendar { account -> store.removeCalendar(id, account) }
             },
             onDeletePlan = { plan ->
@@ -267,11 +307,9 @@ fun NativeCalendarItemsScreen(
                 }
             },
             onUpdateRecordDraft = { id, draft ->
-                publishRecords(
-                    records.map { r ->
-                        if (r.optString("id") == id) JSONObject(r.toString()).put("draft", JSONObject(draft.toString())) else r
-                    },
-                )
+                records = records.map { r ->
+                    if (r.optString("id") == id) JSONObject(r.toString()).put("draft", JSONObject(draft.toString())) else r
+                }
                 persistCalendar { account -> store.updateCalendarDraft(id, draft, account) }
             },
             onUpsertRecord = { record, index ->
@@ -281,7 +319,7 @@ fun NativeCalendarItemsScreen(
                 if (idx >= 0) list[idx] = record
                 else if (index != null) list.add(index.coerceIn(0, list.size), record)
                 else list.add(record)
-                publishRecords(list)
+                records = list
                 persistCalendar { account -> store.upsertCalendarRecord(record, index, account) }
             },
         )
@@ -330,13 +368,17 @@ internal fun NativeItemsPage(
     }
 
     val routeSuffix = initialRoute.substringAfter(':', "")
+    val todayLink = routeSuffix == "today" || routeSuffix.startsWith("today:")
+    val targetRecord = routeSuffix.substringAfter("today:", "").takeIf { todayLink && it.isNotBlank() }
+    val command = if (todayLink) "today" else routeSuffix
     val initialScope = when (routeSuffix) {
         "school" -> "school"
         "inbox" -> "inbox"
         else -> "schedule"
     }
 
-    val initialDate = s.calendarFocusDate ?: now.date
+    val initialDate = if (todayLink) now.date else s.calendarFocusDate ?: now.date
+    var editingId by remember { mutableStateOf(initialEditingId) }
     var earliestDate by rememberSaveable { mutableStateOf(initialDate) }
     var latestDate by rememberSaveable { mutableStateOf(initialDate) }
     val dateWindow = remember(now.date, earliestDate, latestDate) {
@@ -345,38 +387,43 @@ internal fun NativeItemsPage(
     var savedScope by rememberSaveable { mutableStateOf(initialScope) }
     var savedIsGrid by rememberSaveable { mutableStateOf(initialGrid) }
     var calCols by rememberSaveable { mutableIntStateOf(3) }
-    var focusedDate by rememberSaveable { mutableStateOf(s.calendarFocusDate ?: now.date) }
+    var focusedDate by rememberSaveable { mutableStateOf(initialDate) }
     var pendingFocus by remember { mutableStateOf<String?>(null) }
     var monthOpen by remember { mutableStateOf(false) }
     var scaleMenuOpen by remember { mutableStateOf(false) }
     var savedAcadOpen by rememberSaveable { mutableStateOf(initialAcadOpen) }
     var handledCalendarBatch by rememberSaveable { mutableStateOf<String?>(null) }
     var lastExternalFocusDate by rememberSaveable { mutableStateOf(s.calendarFocusDate) }
-    var lastAppliedRoute by rememberSaveable { mutableStateOf(initialRoute) }
+    var lastAppliedRoute by rememberSaveable {
+        mutableStateOf(if (todayLink) "items" else initialRoute)
+    }
     var wasPageActive by remember { mutableStateOf(pageActive) }
 
     // Synchronously resolve explicit `items:<subroute>` deep-links on Frame 1 (including warm
     // re-entry when `items` was previously navigated away from), preventing a stale Frame 1 flash
     // or double-layered scope transition while the outer tab is sliding in.
-    val pendingExternalRoute = routeSuffix.isNotEmpty() &&
+    // The home shortcut is a one-shot command. Restoring the tab or dismissing an
+    // overlay must not keep sending the user back to today's date.
+    val openToday = todayLink && pageActive && initialRoute != lastAppliedRoute
+    val pendingExternalRoute = if (todayLink) openToday else routeSuffix.isNotEmpty() &&
         (initialRoute != lastAppliedRoute || (pageActive && !wasPageActive))
     val currentScope = when {
         !pendingExternalRoute -> savedScope
         routeSuffix == "school" -> "school"
         routeSuffix == "inbox" -> "inbox"
-        routeSuffix == "schedule" || routeSuffix == "grid" -> "schedule"
+        routeSuffix == "schedule" || routeSuffix == "grid" || openToday -> "schedule"
         else -> savedScope
     }
     val isGrid = when {
         !pendingExternalRoute -> savedIsGrid
         routeSuffix == "grid" -> true
-        routeSuffix == "schedule" -> false
+        routeSuffix == "schedule" || openToday -> false
         else -> savedIsGrid
     }
     val acadOpen = when {
         !pendingExternalRoute -> savedAcadOpen
         routeSuffix == "academic" -> true
-        routeSuffix in setOf("school", "inbox", "schedule", "grid") -> false
+        command in setOf("school", "inbox", "schedule", "grid", "today") -> false
         else -> savedAcadOpen
     }
 
@@ -401,10 +448,10 @@ internal fun NativeItemsPage(
     }
 
     LaunchedEffect(initialRoute, pageActive) {
-        val reentering = pageActive && !wasPageActive
         wasPageActive = pageActive
-        if (routeSuffix.isNotEmpty() && (initialRoute != lastAppliedRoute || reentering)) {
-            when (routeSuffix) {
+        if (todayLink && !pageActive) return@LaunchedEffect
+        if (pendingExternalRoute) {
+            when (command) {
                 "school" -> {
                     savedScope = "school"
                     savedAcadOpen = false
@@ -413,10 +460,17 @@ internal fun NativeItemsPage(
                     savedScope = "inbox"
                     savedAcadOpen = false
                 }
-                "schedule" -> {
+                "schedule", "today" -> {
                     savedScope = "schedule"
                     savedIsGrid = false
                     savedAcadOpen = false
+                    if (openToday) {
+                        val today = AcademicClock.moment().date
+                        focusedDate = today
+                        pendingFocus = today
+                        editingId = targetRecord
+                        onRouteChange("items")
+                    }
                 }
                 "grid" -> {
                     savedScope = "schedule"
@@ -437,7 +491,7 @@ internal fun NativeItemsPage(
 
     // Working reactive copy synced from external `records`
     var workingRecords by remember { mutableStateOf(records) }
-    LaunchedEffect(records) { workingRecords = records }
+    LaunchedEffect(records, error) { workingRecords = records }
 
     val models = remember(workingRecords) {
         workingRecords.mapNotNull { ItemsDrafts.parseRecord(it) }
@@ -459,15 +513,15 @@ internal fun NativeItemsPage(
     var listScrubOffset by remember(pagerState) { mutableStateOf<Float?>(null) }
     var listScrubbing by remember(pagerState) { mutableStateOf(false) }
     var listNavigation by remember(pagerState) { mutableStateOf<Job?>(null) }
-    val listOffset = listAlignment?.toFloat() ?: listScrubOffset
-        ?: (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+    val listOffset = if (openToday) dateWindow.todayIndex.toFloat() else
+        listAlignment?.toFloat() ?: listScrubOffset ?: (pagerState.currentPage + pagerState.currentPageOffsetFraction)
     val listDateMoving = listScrubbing || pagerState.isScrollInProgress
 
     LaunchedEffect(pagerState.settledPage, listDateMoving, listAlignment, currentScope, isGrid, pendingFocus) {
         val alignment = listAlignment
         if (alignment != null) {
             if (!listDateMoving && pagerState.settledPage == alignment) listAlignment = null
-        } else if (currentScope == "schedule" && !isGrid && pendingFocus == null && !listDateMoving) {
+        } else if (!openToday && currentScope == "schedule" && !isGrid && pendingFocus == null && !listDateMoving) {
             focusedDate = dateWindow.dateAt(pagerState.settledPage)
         }
     }
@@ -484,7 +538,6 @@ internal fun NativeItemsPage(
     val schoolScrollState = rememberLazyListState()
     val dayListStateHolder = rememberSaveableStateHolder()
 
-    var editingId by remember { mutableStateOf(initialEditingId) }
     var editSheetHeightPx by remember { mutableIntStateOf(0) }
     var contextModal by remember { mutableStateOf<ItemsContextModal?>(null) }
     var isGridDragging by remember { mutableStateOf(false) }
@@ -529,6 +582,9 @@ internal fun NativeItemsPage(
     // 5-second countdown Undo Toast state
     var toastSeq by remember { mutableLongStateOf(0L) }
     var activeToast by remember { mutableStateOf<ItemsToastData?>(null) }
+    LaunchedEffect(error) {
+        if (!error.isNullOrBlank()) activeToast = null
+    }
 
     fun showToast(message: String, onUndo: (() -> Unit)? = null) {
         toastSeq += 1L
@@ -708,6 +764,7 @@ internal fun NativeItemsPage(
         val date = pendingFocus ?: return@LaunchedEffect
         val idx = dateWindow.indexOf(date)
         if (idx < 0) return@LaunchedEffect
+        focusedDate = date
         alignListToDay(idx)
         cancelGridNavigation()
         calColsF = calCols.toFloat()
@@ -717,7 +774,10 @@ internal fun NativeItemsPage(
     LaunchedEffect(s.calendarLastBatch, s.calendarFocusDate) {
         val batch = s.calendarLastBatch
         val extDate = s.calendarFocusDate
-        if (batch != null && batch != handledCalendarBatch) {
+        if (openToday) {
+            handledCalendarBatch = batch
+            lastExternalFocusDate = extDate
+        } else if (batch != null && batch != handledCalendarBatch) {
             handledCalendarBatch = batch
             lastExternalFocusDate = extDate
             extDate?.let { jumpToDate(it) }
@@ -887,13 +947,14 @@ internal fun NativeItemsPage(
         quickAddOpen = true
     }
 
-    // Content top = ItemsTopHeader's fixed rows (status + 4 + 44 titlebar + 12 + 38 scope), plus the animated week strip
+    // Content top = status + 4 + responsive title/date rows + 12 + scope, plus the animated week strip
     // and grid column labels. The month drawer overlays content and never shifts it, so open/close cannot jump.
     val statusTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val stripTargetDp = if (currentScope == "schedule") 60.dp else 0.dp
+    val headerMetrics = remember(density.fontScale) { ItemsHeaderMetrics(density.fontScale) }
+    val stripTargetDp = if (currentScope == "schedule") headerMetrics.weekHeight + 12.dp else 0.dp
     val subTargetDp = when {
         currentScope != "schedule" || !isGrid -> 0.dp
-        calColsF in 1.4f..6.4f -> 28.75.dp
+        calColsF in 1.4f..6.4f -> headerMetrics.columnHeight + 6.75.dp
         else -> 6.75.dp
     }
     val stripHeightDp by animateDpAsState(
@@ -906,7 +967,6 @@ internal fun NativeItemsPage(
         if (reduced) snap() else if (subTargetDp > 7.dp) spring(0.86f, 480f) else tween(150),
         label = "items-sub-h",
     )
-    val headerHeightDp = statusTopDp + 98.dp + stripHeightDp + subHeightDp
     val navBottomInsetDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     // Per-day urgency & course helpers for Week Strip / Month Drawer
@@ -934,9 +994,10 @@ internal fun NativeItemsPage(
     // Academic push layer animation (0f = main Items, 1f = Academic layer pushed on top)
     val acadProgress = remember { Animatable(if (acadOpen) 1f else 0f) }
     var acadDragProgress by remember { mutableStateOf<Float?>(null) }
-    val academicProgress = (acadDragProgress ?: acadProgress.value).coerceIn(0f, 1f)
-    LaunchedEffect(acadOpen, reduced) {
-        if (reduced) acadProgress.snapTo(if (acadOpen) 1f else 0f)
+    val academicProgress = if (openToday) 0f else (acadDragProgress ?: acadProgress.value).coerceIn(0f, 1f)
+    LaunchedEffect(acadOpen, reduced, openToday) {
+        if (openToday) acadDragProgress = null
+        if (reduced || openToday) acadProgress.snapTo(if (acadOpen) 1f else 0f)
         else acadProgress.animateTo(if (acadOpen) 1f else 0f, spring(dampingRatio = 1.0f, stiffness = 460f, visibilityThreshold = 0.001f))
     }
 
@@ -966,6 +1027,12 @@ internal fun NativeItemsPage(
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screenWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+        // Reserve the return-to-today control even when hidden, so swiping to another
+        // date never changes the header height. Keep the viewport and header in sync.
+        val dateRowHeight = headerMetrics.dateRowHeight(maxWidth)
+        val scopeHeight = headerMetrics.scopeHeight(maxWidth)
+        val headerHeightDp = statusTopDp + 16.dp + scopeHeight + headerMetrics.titleHeight +
+            dateRowHeight + stripHeightDp + subHeightDp
 
         // MAIN LAYER (`日程 / 待安排 / 作业`)
         Box(
@@ -1192,10 +1259,22 @@ internal fun NativeItemsPage(
             // 3) Sticky Refractive Top Header
             ItemsTopHeader(
                 backdrop = itemsChromeBackdrop,
+                metrics = headerMetrics,
+                scopeHeight = scopeHeight,
+                dateRowHeight = dateRowHeight,
+                showAdd = !isGridDragging && editingItem == null && contextModal == null && !quickAddOpen && !acadOpen,
+                hasQuickDraft = hasQuickDraft,
+                onAdd = {
+                    if (onAdd != null) onAdd()
+                    else {
+                        prepareQuickDraft()
+                        quickAddOpen = true
+                    }
+                },
                 dateWindow = dateWindow,
                 scope = currentScope,
                 isGrid = isGrid,
-                focusedDate = focusedDate,
+                focusedDate = if (openToday) dateWindow.today else focusedDate,
                 listOffset = listOffset,
                 dateMoving = if (isGrid) gridDateMoving || isGridDragging else listDateMoving,
                 calOffset = calOffset,
@@ -1333,24 +1412,6 @@ internal fun NativeItemsPage(
                 anchorBounds = scaleAnchorBounds,
             )
 
-            // 6) Floating `+` FAB (tucks away during drag or sheet open)
-            ItemsFloatingAddButton(
-                visible = !isGridDragging && editingItem == null && contextModal == null && !quickAddOpen && !acadOpen,
-                hasDraft = hasQuickDraft,
-                backdrop = itemsChromeBackdrop,
-                onClick = {
-                    if (onAdd != null) onAdd()
-                    else {
-                        prepareQuickDraft()
-                        quickAddOpen = true
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 86.dp)
-                    .navigationBarsPadding(),
-            )
-
             // 7) Floating 5-second circular countdown Undo Toast
             ItemsUndoToast(
                 toast = activeToast,
@@ -1364,7 +1425,7 @@ internal fun NativeItemsPage(
                 },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(start = 16.dp, end = 82.dp, bottom = 89.dp)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 89.dp)
                     .navigationBarsPadding(),
             )
 
@@ -1568,6 +1629,18 @@ private fun itemsPaneTransition(from: Int, to: Int, reduced: Boolean, pxPerDp: F
     }
 }
 
+@Composable
+private fun compactItemsList(): Boolean =
+    LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.15f
+
+/** Keep roughly seven CJK glyphs available beside a time column and a checkbox. */
+internal fun itemsTimeAboveTitle(widthDp: Int, fontScale: Float): Boolean =
+    widthDp < 100f + 148f * fontScale
+
+@Composable
+private fun stackItemsTime() =
+    itemsTimeAboveTitle(LocalConfiguration.current.screenWidthDp, LocalDensity.current.fontScale)
+
 /** The single chip geometry of the Items lists: room, priority and inline actions share it. */
 @Composable
 private fun ItemsPill(
@@ -1583,40 +1656,49 @@ private fun ItemsPill(
     val shape = remember { RoundedRectangle(8.dp) }
     Row(
         modifier
-            .height(24.dp)
+            .heightIn(min = if (onClick != null) 40.dp else 24.dp)
             .widthIn(min = 60.dp)
             .clip(shape)
             .background(fill ?: tone.copy(alpha = if (dark) 0.20f else 0.12f))
             .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
     ) {
         if (icon != null) NativeIcon(icon, ink, size = 12.dp)
         BasicText(
             text,
-            maxLines = 1,
-            softWrap = false,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             style = nativeTextStyle(ink, 12f, 15f, FontWeight.SemiBold),
         )
     }
 }
 
-/** Fixed 42dp lead column: `start / end`, or a two-line label such as `18:00 / 截止`. */
+/** Tabular time column, also used for two-line labels such as `18:00 / 截止`. */
 @Composable
 private fun ItemsLead(top: String, bottom: String? = null, topColor: Color? = null) {
     val c = LocalNativeColors.current
+    if (stackItemsTime()) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            BasicText(top, style = nativeTextStyle(topColor ?: c.ink, 13f, 17f, FontWeight.SemiBold, tabularNums = true))
+            if (bottom != null) BasicText(
+                if (':' in bottom) "– $bottom" else bottom,
+                style = nativeTextStyle(c.muted, 12f, 15f, tabularNums = true),
+            )
+        }
+        return
+    }
     Column {
         BasicText(top, maxLines = 1, softWrap = false, style = nativeTextStyle(topColor ?: c.ink, 13f, 17f, FontWeight.SemiBold, tabularNums = true))
-        if (bottom != null) BasicText(bottom, maxLines = 1, softWrap = false, style = nativeTextStyle(c.muted, 12f, 15f, tabularNums = true))
+        if (bottom != null) BasicText(bottom, maxLines = 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.muted, 12f, 15f, tabularNums = true))
     }
 }
 
 @Composable
-private fun itemsLeadWidth() = (42f * LocalDensity.current.fontScale.coerceIn(1f, 1.8f)).dp
+private fun itemsLeadWidth() = (43f * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp
 
-/** A 22dp ring inside the 24dp node column; the 48dp touch target overflows the column without widening the row. */
+/** A 22dp ring with its own 48dp touch column, separate from the title's action. */
 @Composable
 private fun ItemsRowCheck(done: Boolean, accent: Color, title: String, enabled: Boolean = true, onToggle: () -> Unit) {
     Box(Modifier.requiredSize(48.dp)) {
@@ -1630,7 +1712,7 @@ private fun ItemsRowDot(color: Color) {
 }
 
 /**
- * The one row of every Items list: `lead 42 | node 24 | title + sub | pill`, on the app's glass card.
+ * Shared list geometry: time, 48dp action, title, optional tags.
  * Hue only lives in the node and the pill, so courses, exams, homework and personal items read as one family.
  */
 @Composable
@@ -1652,6 +1734,8 @@ private fun ItemsRowCard(
     val reduced = LocalLiquidGlassReducedMotion.current
     val titleColor by animateColorAsState(if (done) c.muted else c.ink, if (reduced) snap() else tween(200), label = "row-title")
     val ring by animateFloatAsState(if (highlighted) 1f else 0f, if (reduced) snap() else tween(180), label = "row-ring")
+    val compact = compactItemsList()
+    val stacked = stackItemsTime()
     Row(
         modifier
             .fillMaxWidth()
@@ -1659,16 +1743,16 @@ private fun ItemsRowCard(
             .nativeCardAction(onClick, shape = ItemsRowShape)
             .nativeGlassCard(18)
             .border(1.25.dp, c.brand.copy(alpha = 0.72f * ring), ItemsRowShape)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (lead != null) Box(Modifier.width(itemsLeadWidth())) { lead() }
-        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) { node() }
+        if (!stacked && lead != null) Box(Modifier.width(itemsLeadWidth())) { lead() }
+        Box(Modifier.width(48.dp).height(24.dp), contentAlignment = Alignment.Center) { node() }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            if (stacked) lead?.invoke()
             BasicText(
                 title,
-                maxLines = 2,
+                maxLines = if (compact) 3 else 2,
                 overflow = TextOverflow.Ellipsis,
                 style = nativeTextStyle(
                     color = titleColor,
@@ -1676,32 +1760,42 @@ private fun ItemsRowCard(
                     lineHeightSp = 20f,
                     weight = FontWeight.SemiBold,
                     decoration = if (done) TextDecoration.LineThrough else TextDecoration.None,
-                ),
+                ).copy(lineBreak = LineBreak.Heading),
             )
-            if (sub.isNotBlank() || subAccent.isNotBlank()) {
+            if (sub.isNotBlank() || (!compact && subAccent.isNotBlank())) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (subIcon != null) NativeIcon(subIcon, c.muted, size = 11.dp)
                     if (sub.isNotBlank()) {
                         BasicText(
                             sub,
                             modifier = Modifier.weight(1f, fill = false),
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             style = nativeTextStyle(c.muted, 12.5f, 16f),
                         )
                     }
-                    if (subAccent.isNotBlank()) {
+                    if (!compact && subAccent.isNotBlank()) {
                         BasicText(
                             if (sub.isNotBlank()) "· $subAccent" else subAccent,
-                            maxLines = 1,
-                            softWrap = false,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             style = nativeTextStyle(subAccentColor ?: c.muted, 12.5f, 16f),
                         )
                     }
                 }
             }
+            if (compact && subAccent.isNotBlank()) {
+                BasicText(
+                    subAccent,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = nativeTextStyle(subAccentColor ?: c.muted, 12.5f, 16f),
+                )
+            }
+            // Room and scheduling chips should not squeeze the title down to a single glyph.
+            if (compact) trailing?.invoke()
         }
-        trailing?.invoke()
+        if (!compact && trailing != null) Box(Modifier.padding(start = 12.dp)) { trailing() }
     }
 }
 
@@ -1732,7 +1826,11 @@ private fun ItemsTaskRow(
         lead = lead,
         node = { ItemsRowCheck(item.done, tones.accent, item.title, onToggle = onToggleDone) },
         trailing = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                itemVerticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 AnimatedVisibility(
                     visible = item.priority != ItemsPriority.NORMAL && !item.done,
                     enter = if (reduced) EnterTransition.None else expandHorizontally(tween(160)) + fadeIn(tween(160)),
@@ -1762,7 +1860,8 @@ private fun ItemsListScroller(
             .padding(top = topPaddingDp)
             .nativeTopSoftEdge(scrollState, depth = 26.dp),
         state = scrollState,
-        contentPadding = PaddingValues(top = 12.dp, start = 16.dp, end = 16.dp, bottom = bottomNavInsetDp + 128.dp),
+        // Leave the final card clear of the 89dp dock offset and the Undo action above it.
+        contentPadding = PaddingValues(top = 12.dp, start = 16.dp, end = 16.dp, bottom = bottomNavInsetDp + 156.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         content = content,
     )
@@ -1909,11 +2008,15 @@ private fun ItemsDayListPane(
             if (blocksTime && gapStart != null && gapEnd - gapStart >= 75) {
                 animatedItem("gap-${row.key}", reduced) {
                     Row(
-                        Modifier.fillMaxWidth().height(24.dp).padding(horizontal = 14.dp),
+                        Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        BasicText("空闲 ${AcademicClock.span(gapEnd - gapStart)}", style = nativeTextStyle(c.muted, 12.5f, 16f))
+                        BasicText(
+                            "空闲 ${AcademicClock.span(gapEnd - gapStart)}",
+                            modifier = Modifier.weight(1f).padding(end = 6.dp),
+                            style = nativeTextStyle(c.muted, 12.5f, 16f),
+                        )
                         ItemsPill("+ 安排", c.brand) { onTapGapAdd(gapStart + 15, gapStart + 75) }
                     }
                 }
@@ -2003,6 +2106,8 @@ private fun ItemsDayListPane(
 private fun ItemsNextDayPreview(date: String, preview: List<ItemsPreviewLine>, onClick: () -> Unit) {
     val c = LocalNativeColors.current
     val leadWidth = itemsLeadWidth()
+    val compact = compactItemsList()
+    val stacked = stackItemsTime()
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -2023,14 +2128,14 @@ private fun ItemsNextDayPreview(date: String, preview: List<ItemsPreviewLine>, o
         ) {
             preview.forEachIndexed { index, line ->
                 if (index > 0) {
-                    Box(Modifier.fillMaxWidth().padding(start = leadWidth + 48.dp).height(0.75.dp).background(c.border.copy(alpha = 0.55f)))
+                    Box(Modifier.fillMaxWidth().padding(start = if (stacked) 36.dp else leadWidth + 48.dp).height(0.75.dp).background(c.border.copy(alpha = 0.55f)))
                 }
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 38.dp).padding(vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    BasicText(
+                    if (!stacked) BasicText(
                         line.lead,
                         modifier = Modifier.width(leadWidth),
                         maxLines = 1,
@@ -2041,15 +2146,26 @@ private fun ItemsNextDayPreview(date: String, preview: List<ItemsPreviewLine>, o
                         if (line.dot != null) Box(Modifier.size(7.dp).clip(CircleShape).background(line.dot))
                         else Box(Modifier.size(13.dp).border(1.5.dp, c.muted.copy(alpha = 0.7f), CircleShape))
                     }
-                    BasicText(
-                        line.title,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = nativeTextStyle(c.ink.copy(alpha = 0.86f), 13.5f, 18f, FontWeight.Medium),
-                    )
-                    if (line.tail.isNotBlank()) {
-                        BasicText(line.tail, maxLines = 1, softWrap = false, style = nativeTextStyle(c.muted, 12f, 15f))
+                    Column(Modifier.weight(1f)) {
+                        if (stacked) ItemsLead(line.lead, topColor = line.leadColor)
+                        BasicText(
+                            line.title,
+                            maxLines = if (compact) 3 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = nativeTextStyle(c.ink.copy(alpha = 0.86f), 13.5f, 18f, FontWeight.Medium),
+                        )
+                        if (compact && line.tail.isNotBlank()) {
+                            BasicText(line.tail, maxLines = 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.muted, 12f, 15f))
+                        }
+                    }
+                    if (!compact && line.tail.isNotBlank()) {
+                        BasicText(
+                            line.tail,
+                            modifier = Modifier.widthIn(max = 112.dp),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = nativeTextStyle(c.muted, 12f, 15f),
+                        )
                     }
                 }
             }
@@ -2284,7 +2400,7 @@ private fun ItemsAcademicPushOverlay(
                 }
             } else {
                 sortedExams.forEach { ex ->
-                    val leftDays = ex.date?.let { AcademicClock.daysUntil(it, now.ms).coerceAtLeast(0) }
+                    val leftDays = ex.date?.let { AcademicClock.daysUntil(it, now.ms) }
                     val warnColor = nativeSemanticTones(dark, palette).amber
                     Row(
                         Modifier
@@ -2319,12 +2435,18 @@ private fun ItemsAcademicPushOverlay(
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    BasicText("$leftDays 天", style = nativeTextStyle(warnColor, 15f, 18f, FontWeight.Bold, tabularNums = true))
+                                    val countdown = when {
+                                        leftDays < 0 -> "已过"
+                                        leftDays == 0 -> "今天"
+                                        leftDays == 1 -> "明天"
+                                        else -> "$leftDays 天"
+                                    }
+                                    BasicText(countdown, style = nativeTextStyle(warnColor, 15f, 18f, FontWeight.Bold, tabularNums = true))
                                 }
                             }
                             Box(
                                 Modifier
-                                    .height(28.dp)
+                                    .heightIn(min = 40.dp)
                                     .clip(RoundedRectangle(9.dp))
                                     .background(c.brand.copy(alpha = 0.13f))
                                     .clickable(role = Role.Button) { onScheduleExamReview(ex) }
@@ -2339,10 +2461,10 @@ private fun ItemsAcademicPushOverlay(
             }
 
             Spacer(Modifier.height(6.dp))
-            Row(
+            FlowRow(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicText(
                     "课程成绩 · GPA ${summary.weightedGpa?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"}",
@@ -2382,17 +2504,29 @@ private fun ItemsAcademicPushOverlay(
                     NText("同步教务成绩后会在这里统计加权绩点与分数。", 13, muted = true)
                 }
             } else {
-                Row(
+                val metrics = listOf(
+                    "加权均分" to (summary.weightedScore?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"),
+                    "加权绩点" to (summary.weightedGpa?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"),
+                    "总学分" to AcademicRecords.creditText(summary.credits),
+                )
+                if (screenWidthPx / density.density < 76f + 193f * density.fontScale) {
+                    Column(Modifier.fillMaxWidth().nativeGlassCard(20).padding(horizontal = 14.dp, vertical = 8.dp)) {
+                        metrics.forEach { (label, number) ->
+                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically) {
+                                NText(label, 12, muted = true)
+                                BasicText(number, style = nativeTextStyle(c.ink, 17f, 22f, FontWeight.Bold, tabularNums = true))
+                            }
+                        }
+                    }
+                } else Row(
                     Modifier
                         .fillMaxWidth()
                         .height(IntrinsicSize.Min)
                         .nativeGlassCard(20),
                 ) {
-                    listOf(
-                        "加权均分" to (summary.weightedScore?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"),
-                        "加权绩点" to (summary.weightedGpa?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"),
-                        "总学分" to AcademicRecords.creditText(summary.credits),
-                    ).forEachIndexed { idx, (lbl, valStr) ->
+                    metrics.forEachIndexed { idx, (lbl, valStr) ->
                         if (idx > 0) Box(Modifier.width(0.75.dp).fillMaxHeight().padding(vertical = 12.dp).background(c.border))
                         Column(
                             Modifier.weight(1f).padding(vertical = 12.dp, horizontal = 8.dp),
@@ -2490,7 +2624,7 @@ private fun DrawerMiniButton(label: String, muted: Boolean = false, onClick: () 
     val c = LocalNativeColors.current
     Box(
         Modifier
-            .height(28.dp)
+            .heightIn(min = 40.dp)
             .clip(RoundedRectangle(9.dp))
             .background(if (muted) c.ink.copy(alpha = 0.06f) else c.brand.copy(alpha = 0.14f))
             .clickable(role = Role.Button, onClick = onClick)

@@ -89,6 +89,21 @@ import kotlin.math.sign
 
 /** True while composing the hidden offscreen tabsBackdrop pass revealed through the moving lens. */
 internal val LocalLiquidBottomTabAccentPass = staticCompositionLocalOf { false }
+private val LocalAccentLens = staticCompositionLocalOf<DampedDragAnimation?> { null }
+
+/** Reuse LiquidBottomTab's graphics layer so tracking the lens never recomposes the icon row. */
+@Composable
+internal fun LiquidTabMagnification(index: Int, content: @Composable () -> Unit) {
+    val lens = LocalAccentLens.current
+    if (lens == null || lens.reducedMotion) {
+        content()
+        return
+    }
+    val scale = remember(lens, index) {
+        { TabDragMath.accentScale(index, lens.value, lens.pressProgress) }
+    }
+    CompositionLocalProvider(LocalLiquidBottomTabScale provides scale, content = content)
+}
 
 internal fun performTabScrubHapticTick(view: View, hapticStrength: Int, reducedMotion: Boolean) {
     if (reducedMotion || hapticStrength <= 0) return
@@ -168,13 +183,17 @@ half4 main(float2 coord) {
         val tabWidth = (contentWidthPx / safeTabsCount).coerceAtLeast(1f)
 
         var rawPanelOffsetPx by remember { mutableFloatStateOf(0f) }
+        var returningPanelOffsetPx by remember { mutableFloatStateOf(0f) }
         var offsetReturnJob by remember { mutableStateOf<Job?>(null) }
         val panelOffset by remember(density, maxWidthPx, reducedMotion) {
             derivedStateOf {
-                if (reducedMotion || rawPanelOffsetPx == 0f) {
+                // A new scrub may begin before the old displacement has settled.
+                // Let the residual fade independently instead of resetting the whole row.
+                val displacement = rawPanelOffsetPx + returningPanelOffsetPx
+                if (reducedMotion || displacement == 0f) {
                     0f
                 } else {
-                    val fraction = (rawPanelOffsetPx / maxWidthPx).fastCoerceIn(-1f, 1f)
+                    val fraction = (displacement / maxWidthPx).fastCoerceIn(-1f, 1f)
                     with(density) {
                         4f.dp.toPx() * fraction.sign * EaseOut.transform(abs(fraction))
                     }
@@ -191,21 +210,22 @@ half4 main(float2 coord) {
 
         fun animatePanelOffsetToZero() {
             offsetReturnJob?.cancel()
-            if (reducedMotion || rawPanelOffsetPx == 0f) {
-                rawPanelOffsetPx = 0f
+            val initial = (rawPanelOffsetPx + returningPanelOffsetPx).coerceIn(-maxWidthPx, maxWidthPx)
+            rawPanelOffsetPx = 0f
+            returningPanelOffsetPx = if (reducedMotion) 0f else initial
+            if (returningPanelOffsetPx == 0f) {
                 offsetReturnJob = null
                 return
             }
-            val initial = rawPanelOffsetPx
             offsetReturnJob = animationScope.launch {
                 animate(
                     initialValue = initial,
                     targetValue = 0f,
                     animationSpec = spring(1f, 300f, 0.5f),
                 ) { value, _ ->
-                    rawPanelOffsetPx = value
+                    returningPanelOffsetPx = value
                 }
-                rawPanelOffsetPx = 0f
+                returningPanelOffsetPx = 0f
             }
         }
 
@@ -223,6 +243,7 @@ half4 main(float2 coord) {
                 onDragCancelled = {},
                 onDrag = { _, _ -> },
                 lockHorizontalAxis = true,
+                preventSettleOvershoot = true,
             )
         }
 
@@ -330,15 +351,15 @@ half4 main(float2 coord) {
                         val startSelected = (pendingCommittedIndex ?: latestSelectedTabIndex())
                             .coerceIn(0, safeTabsCount - 1)
                         pendingCommittedIndex = null
-                        val downTab = TabDragMath.tabIndexForX(
+                        val origin = TabDragOrigin(
                             pointerX = downX,
+                            startSelectedIndex = startSelected,
                             paddingStartPx = paddingPx,
                             contentWidthPx = contentWidthPx,
                             tabsCount = safeTabsCount,
                             isLtr = isLtr,
                         )
-                        val startedOnSelected = downTab == startSelected
-                        var dragPos = startSelected.toFloat()
+                        val startedOnSelected = origin.startedOnSelected
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPosition(down.uptimeMillis, Offset(downX, 0f))
 
@@ -378,20 +399,17 @@ half4 main(float2 coord) {
                                         change.consume()
                                         dwellJob?.cancel()
                                         dwellJob = null
-                                        val velocityX = velocityTracker.calculateVelocity().x
-                                        val targetIndex = TabDragMath.resolveDragTargetIndex(
-                                            dragPosition = dragPos,
-                                            velocityPxPerSec = velocityX,
-                                            totalDx = totalDx,
-                                            tabWidthPx = tabWidth,
-                                            tabsCount = safeTabsCount,
-                                            isLtr = isLtr,
-                                        )
-                                        val releaseVelocityTabs = TabDragMath.logicalVelocityTabsPerSec(
-                                            velocityPxPerSec = velocityX,
+                                        val releaseDx = (change.position.x - downX).takeIf { it.isFinite() } ?: totalDx
+                                        val release = scrubSession.release(
+                                            uptimeMillis = change.uptimeMillis,
+                                            dragPosition = origin.positionAt(releaseDx),
+                                            velocityPxPerSec = velocityTracker.calculateVelocity().x,
+                                            totalDx = releaseDx,
                                             tabWidthPx = tabWidth,
                                             isLtr = isLtr,
+                                            reducedMotion = reducedMotion,
                                         )
+                                        val targetIndex = release.index
                                         val effectiveCommitted = (pendingCommittedIndex ?: latestSelectedTabIndex())
                                             .coerceIn(0, safeTabsCount - 1)
                                         if (targetIndex != effectiveCommitted) {
@@ -399,7 +417,7 @@ half4 main(float2 coord) {
                                         }
                                         dampedDragAnimation.settleToValue(
                                             value = targetIndex.toFloat(),
-                                            initialVelocity = releaseVelocityTabs,
+                                            initialVelocity = release.velocityTabsPerSec,
                                         )
                                         isDragging = false
                                         if (pressedVisual) {
@@ -487,26 +505,15 @@ half4 main(float2 coord) {
                                         DragLockDecision.LOCK_HORIZONTAL -> {
                                             lockedHorizontal = true
                                             isDragging = true
-                                            offsetReturnJob?.cancel()
-                                            offsetReturnJob = null
                                             change.consume()
                                             if (!pressedVisual) {
                                                 dampedDragAnimation.press()
                                                 pressedVisual = true
                                             }
-                                            dragPos = TabDragMath.dragPositionForTabBar(
-                                                startedOnSelected = startedOnSelected,
-                                                startSelectedIndex = startSelected,
-                                                totalDx = totalDx,
-                                                pointerX = change.position.x,
-                                                paddingStartPx = paddingPx,
-                                                contentWidthPx = contentWidthPx,
-                                                tabsCount = safeTabsCount,
-                                                isLtr = isLtr,
-                                            )
+                                            val dragPos = origin.positionAt(totalDx)
                                             dampedDragAnimation.beginDrag(
                                                 initialDragValue = dragPos,
-                                                immediateLock = startedOnSelected,
+                                                immediateLock = origin.canTrackImmediately(dampedDragAnimation.value),
                                             )
                                             if (!reducedMotion) {
                                                 rawPanelOffsetPx = totalDx
@@ -541,16 +548,7 @@ half4 main(float2 coord) {
                                     }
                                 } else {
                                     change.consume()
-                                    dragPos = TabDragMath.dragPositionForTabBar(
-                                        startedOnSelected = startedOnSelected,
-                                        startSelectedIndex = startSelected,
-                                        totalDx = totalDx,
-                                        pointerX = change.position.x,
-                                        paddingStartPx = paddingPx,
-                                        contentWidthPx = contentWidthPx,
-                                        tabsCount = safeTabsCount,
-                                        isLtr = isLtr,
-                                    )
+                                    val dragPos = origin.positionAt(totalDx)
                                     dampedDragAnimation.updateValue(dragPos)
                                     if (!reducedMotion) {
                                         rawPanelOffsetPx = totalDx
@@ -600,6 +598,7 @@ half4 main(float2 coord) {
                         if (reducedMotion) 1f else lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
                     },
                     LocalLiquidBottomTabAccentPass provides true,
+                    LocalAccentLens provides dampedDragAnimation,
                 ) {
                     Row(
                         Modifier
@@ -725,11 +724,9 @@ half4 main(float2 coord) {
                                 null
                             },
                             layerBlock = {
-                                scaleX = dampedDragAnimation.scaleX
-                                scaleY = dampedDragAnimation.scaleY
-                                val velocity = if (reducedMotion) 0f else dampedDragAnimation.velocity / 10f
-                                scaleX /= 1f - (velocity * 0.75f).fastCoerceIn(-0.2f, 0.2f)
-                                scaleY *= 1f - (velocity * 0.25f).fastCoerceIn(-0.2f, 0.2f)
+                                val stretch = if (reducedMotion) 1f else TabDragMath.lensStretch(dampedDragAnimation.velocity)
+                                scaleX = dampedDragAnimation.scaleX * stretch
+                                scaleY = dampedDragAnimation.scaleY / stretch
                             },
                             onDrawSurface = {
                                 val progress = dampedDragAnimation.pressProgress

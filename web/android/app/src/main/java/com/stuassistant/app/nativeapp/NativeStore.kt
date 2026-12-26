@@ -2,6 +2,7 @@ package com.stuassistant.app.nativeapp
 
 import android.content.Context
 import android.util.Base64
+import com.stuassistant.app.BuildConfig
 import com.stuassistant.app.nativeapp.local.AndroidCampusRouteObserver
 import com.stuassistant.app.nativeapp.local.CampusEnvironment
 import com.stuassistant.app.nativeapp.local.CampusFailureKind
@@ -34,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -63,6 +65,35 @@ data class LocalCampusBindResult(
 )
 
 /**
+ * Serialize item edits and their acknowledgements in tap order, even across suspensions.
+ * Start in the callback context so withContext(io) really dispatches the first write.
+ * Starting an IO coroutine UNDISPATCHED on the UI thread can otherwise run IO inline.
+ */
+internal class ItemEditQueue(
+    private val scope: CoroutineScope,
+    private val callbacks: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val order = Mutex()
+
+    fun submit(onFinished: (Exception?) -> Unit, write: suspend () -> Unit) {
+        scope.launch(callbacks) {
+            order.withLock {
+                val failure = try {
+                    withContext(io) { write() }
+                    null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    error
+                }
+                onFinished(failure)
+            }
+        }
+    }
+}
+
+/**
  * Pure-local store:
  * - All personal credentials, sessions, timetables, tasks, exams, grades, plans and calendar items
  *   are stored exclusively in Android Keystore AES-256-GCM encrypted local storage.
@@ -89,6 +120,13 @@ class NativeStore internal constructor(
 ) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("stu.native.settings.v1", Context.MODE_PRIVATE)
+    // Both synthetic documents share one origin even if only one is edited.
+    // A relaunch after midnight must not move deadlines or duplicate appointments.
+    private val previewAnchorDate by lazy {
+        val key = "preview.fixture.origin"
+        prefs.getString(key, null)?.takeIf { AcademicClock.parseTime(it) != null }
+            ?: AcademicClock.moment(clockMs()).date.also { prefs.edit().putString(key, it).apply() }
+    }
     private val secure = NativeSecureStorage(app)
     private val reloginBreaker = CampusAutoReloginBreaker(
         persistence = guardedPersistence(CampusAutoReloginBreaker.STORAGE_KEY),
@@ -103,7 +141,8 @@ class NativeStore internal constructor(
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
     private val planMutex = Mutex()
-    private val calendarWriteMutex = Mutex()
+    private val itemEdits = ItemEditQueue(jobs)
+    @Volatile
     private var generation = 0L
     @Volatile
     private var closed = false
@@ -144,6 +183,7 @@ class NativeStore internal constructor(
 
     /** Starts observing OS default network transitions while the UI is in the foreground. */
     fun startRouteMonitoring() {
+        if (BuildConfig.LOCAL_PREVIEW) return
         backgroundCatchUpJob.getAndSet(null)?.cancel()
         synchronized(routeLock) {
             if (closed) return
@@ -255,7 +295,7 @@ class NativeStore internal constructor(
      * or cancels any pending job when everything is already up-to-date.
      */
     fun onAppBackgrounded() {
-        if (closed) return
+        if (BuildConfig.LOCAL_PREVIEW || closed) return
         val previewSnapshot = state.value.preview
         jobs.launch(Dispatchers.IO) {
             if (closed || inForeground) return@launch
@@ -283,6 +323,7 @@ class NativeStore internal constructor(
         targets: Set<String> = CampusNetworkProbe.ALL_SOURCES,
         expectedRevision: Long? = null,
     ): Deferred<CampusProbeReport?>? {
+        if (BuildConfig.LOCAL_PREVIEW) return null
         val launched: Deferred<CampusProbeReport?> = synchronized(routeLock) {
             if (closed || state.value.preview) return null
             val currentRev = expectedRevision
@@ -799,6 +840,7 @@ class NativeStore internal constructor(
 
     /** Generate a 5-minute single-use export code for `today` from a strictly PII-free local timetable snapshot. */
     suspend fun exportTodayTimetable(semester: String? = null): NativeTodayExportTicket = withContext(Dispatchers.IO) {
+        requireOnlineBuild()
         val owner = session()
         val current = state.value
         if (current.preview || current.sample) {
@@ -841,21 +883,39 @@ class NativeStore internal constructor(
     // Local Calendar Items (100% on-device encrypted, no login required)
     // -------------------------------------------------------------------------
 
-    private fun calendarKey(): String {
+    // Keep the disk key stable, but invalidate even already-dispatched edits on a
+    // data reset. Every write validates this token under the same lock as the save.
+    private fun calendarToken(): String = "$LOCAL_CALENDAR_KEY@$generation"
+
+    private fun calendarKey(expectedAccount: String? = null): String {
         if (state.value.preview) throw NativeApiError("preview", 0, "体验模式不能保存真实事项")
+        if (closed || (expectedAccount != null && expectedAccount != calendarToken())) {
+            throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
+        }
         return LOCAL_CALENDAR_KEY
     }
 
+    // Viewing sample data should never require a keystore write. Use a fresh copy of
+    // the same fixture for each read until the first real edit persists the document.
+    // A saved empty list is a deliberate edit and should never get reseeded.
+    private val previewCalendar by lazy {
+        LocalPreviewData.calendar(previewAnchorDate).toString()
+    }
+    private fun calendarDocument(key: String): JSONObject? {
+        val document = secure.readCache(key)
+        if (document != null || !BuildConfig.LOCAL_PREVIEW) return document
+        return JSONObject(previewCalendar)
+    }
+
     suspend fun calendarItems(): List<JSONObject> = withContext(Dispatchers.IO) {
-        synchronized(lock) { academicObjects(secure.readCache(calendarKey())?.optJSONArray("items")).map(::copy) }
+        synchronized(lock) { academicObjects(calendarDocument(calendarKey())?.optJSONArray("items")).map(::copy) }
     }
 
     /** One encrypted atomic batch; stable batch IDs prevent double-confirm duplicates. */
     suspend fun saveCalendar(batchId: String, drafts: List<JSONObject>, expectedAccount: String) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val key = calendarKey()
-            if (key != expectedAccount) throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
-            val document = secure.readCache(key) ?: JSONObject().put("items", JSONArray())
+            val key = calendarKey(expectedAccount)
+            val document = calendarDocument(key) ?: JSONObject().put("items", JSONArray())
             val items = academicObjects(document.optJSONArray("items"))
             if (items.any { it.optString("batch") == batchId }) return@synchronized
             require(drafts.isNotEmpty() && drafts.size <= 8)
@@ -873,21 +933,18 @@ class NativeStore internal constructor(
         }
     }
 
-    fun calendarAccount(): String = synchronized(lock) { calendarKey() }
+    fun calendarAccount(): String = synchronized(lock) {
+        calendarKey()
+        calendarToken()
+    }
 
     internal fun queueCalendarWrite(onFinished: (Exception?) -> Unit, write: suspend (String) -> Unit) {
-        val account = calendarAccount()
-        jobs.launch(start = CoroutineStart.UNDISPATCHED) {
-            val failure = try {
-                calendarWriteMutex.withLock { write(account) }
-                null
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                error
-            }
-            withContext(Dispatchers.Main.immediate) { onFinished(failure) }
-        }
+        val account = calendarToken()
+        itemEdits.submit(onFinished) { write(account) }
+    }
+
+    private fun checkEditGeneration(expected: Long) {
+        if (closed || generation != expected) throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
     }
 
     suspend fun toggleCalendar(id: String, expectedAccount: String) =
@@ -898,9 +955,8 @@ class NativeStore internal constructor(
 
     private suspend fun updateCalendarDone(id: String, expectedAccount: String, change: (Boolean) -> Boolean) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val key = calendarKey()
-            if (key != expectedAccount) throw NativeApiError("account_changed")
-            val document = secure.readCache(key) ?: return@synchronized
+            val key = calendarKey(expectedAccount)
+            val document = calendarDocument(key) ?: return@synchronized
             val record = academicObjects(document.optJSONArray("items"))
                 .firstOrNull { it.optString("id") == id } ?: return@synchronized
             val old = record.optBoolean("done")
@@ -914,9 +970,8 @@ class NativeStore internal constructor(
 
     suspend fun removeCalendar(id: String, expectedAccount: String) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val key = calendarKey()
-            if (key != expectedAccount) throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
-            val document = secure.readCache(key) ?: return@synchronized
+            val key = calendarKey(expectedAccount)
+            val document = calendarDocument(key) ?: return@synchronized
             if (!removeCalendarRecordFromDocument(document, id)) return@synchronized
             secure.writeCache(key, document)
             mutableState.value = state.value.copy(calendarRevision = state.value.calendarRevision + 1)
@@ -925,10 +980,9 @@ class NativeStore internal constructor(
 
     suspend fun updateCalendarDraft(id: String, draft: JSONObject, expectedAccount: String) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val key = calendarKey()
-            if (key != expectedAccount) throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
+            val key = calendarKey(expectedAccount)
             require(id.isNotBlank() && draft.optString("title").isNotBlank())
-            val document = secure.readCache(key) ?: return@synchronized
+            val document = calendarDocument(key) ?: return@synchronized
             val items = academicObjects(document.optJSONArray("items"))
             var updated = false
             val next = items.map { row ->
@@ -945,11 +999,10 @@ class NativeStore internal constructor(
 
     suspend fun upsertCalendarRecord(record: JSONObject, index: Int? = null, expectedAccount: String) = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            val key = calendarKey()
-            if (key != expectedAccount) throw NativeApiError("account_changed", 0, "状态已切换，请重新打开")
+            val key = calendarKey(expectedAccount)
             val id = record.optString("id")
             require(id.isNotBlank() && (record.optJSONObject("draft")?.optString("title")?.isNotBlank() == true))
-            val document = secure.readCache(key) ?: JSONObject().put("items", JSONArray())
+            val document = calendarDocument(key) ?: JSONObject().put("items", JSONArray())
             val items = academicObjects(document.optJSONArray("items")).toMutableList()
             val existingIdx = items.indexOfFirst { it.optString("id") == id }
             val clean = copy(record)
@@ -980,7 +1033,7 @@ class NativeStore internal constructor(
                 reconcileFromDiskLockedIfNeeded()
                 val all = rows(raw, "plans")
                 val summary = computeLocalPlanSummary(all)
-                if (raw.optJSONObject("planSummary")?.toString() != summary.toString()) {
+                if (!BuildConfig.LOCAL_PREVIEW && raw.optJSONObject("planSummary")?.toString() != summary.toString()) {
                     val next = copyRawLocked().put("planSummary", summary)
                     commit(session(), next)
                 }
@@ -1126,6 +1179,7 @@ class NativeStore internal constructor(
         services: List<String> = listOf("jw", "mystu"),
         onChallenge: SchoolChallengeHandler? = null,
     ): LocalCampusBindResult = withContext(Dispatchers.IO) {
+        requireOnlineBuild()
         val cleanId = studentId.trim()
         if (cleanId.length < 3 || password.isEmpty()) {
             throw NativeApiError("invalid_authentication_input", 400, "请填写校园账号和学校统一认证密码。")
@@ -1244,6 +1298,7 @@ class NativeStore internal constructor(
     // -------------------------------------------------------------------------
 
     fun medStatusLocal(): JSONObject = synchronized(lock) {
+        if (BuildConfig.LOCAL_PREVIEW) return@synchronized JSONObject().put("linked", false)
         val saved = runCatching { secure.read(LOCAL_MED_SESSION_KEY) }.getOrNull()
         val token = saved?.optString("token")?.takeIf { it.isNotBlank() }
         if (token == null) {
@@ -1258,6 +1313,7 @@ class NativeStore internal constructor(
     }
 
     suspend fun fetchMedCaptchaLocal(): MedCaptcha = withContext(Dispatchers.IO) {
+        requireOnlineBuild()
         try {
             medJwClient.fetchCaptcha()
         } catch (err: CancellationException) {
@@ -1275,6 +1331,7 @@ class NativeStore internal constructor(
         yzmCode: String = "",
         semester: String = "",
     ): JSONObject = withContext(Dispatchers.IO) {
+        requireOnlineBuild()
         if (state.value.preview) exitPreview()
         awaitBackgroundCatchUpAndReload()
         refreshMutex.withLock {
@@ -1321,6 +1378,7 @@ class NativeStore internal constructor(
     }
 
     suspend fun syncMedLocal(semester: String = ""): JSONObject {
+        requireOnlineBuild()
         awaitBackgroundCatchUpAndReload()
         return refreshMutex.withLock {
             syncMedLocalInternal(semester = semester, route = null, routeGuard = null)
@@ -1571,6 +1629,9 @@ class NativeStore internal constructor(
     }
 
     fun enterPreview() {
+        // The standalone preview uses a writable, app-private vault. The in-app demo
+        // below intentionally remains read-only and must never replace that vault.
+        if (BuildConfig.LOCAL_PREVIEW) return
         synchronized(lock) {
             if (closed) return
             synchronized(routeLock) {
@@ -1618,6 +1679,7 @@ class NativeStore internal constructor(
 
     /** Fixture-only seam. Product instances always use the packaged service configuration. */
     internal fun setServer(server: String) {
+        requireOnlineBuild()
         if (configuredServerForTests == null || !allowServerChangesForTests) {
             throw NativeApiError("server_fixed", 0, "服务地址由应用统一配置")
         }
@@ -1672,6 +1734,7 @@ class NativeStore internal constructor(
     }
 
     fun rememberSchool(id: String, password: String, remember: Boolean) {
+        if (BuildConfig.LOCAL_PREVIEW) return
         synchronized(lock) {
             try {
                 if (state.value.preview) throw NativeApiError("preview", 0, "体验模式不能保存凭据")
@@ -1711,7 +1774,7 @@ class NativeStore internal constructor(
 
     fun savedSchoolPassword(): String? = synchronized(lock) {
         val current = state.value
-        if (current.preview || !current.rememberSchool) return@synchronized null
+        if (BuildConfig.LOCAL_PREVIEW || current.preview || !current.rememberSchool) return@synchronized null
         try {
             secure.read(LOCAL_SCHOOL_KEY)?.optString("password")?.takeIf { it.isNotEmpty() }
         } catch (error: Exception) {
@@ -1834,7 +1897,10 @@ class NativeStore internal constructor(
                     generation++
                     lastFailureCheckedRevision.clear()
                     raw = JSONObject()
-                    val resetState = appearanceState(server).copy(
+                    val resetState = if (BuildConfig.LOCAL_PREVIEW) {
+                        val reloaded = loadLocalVault("")
+                        reloaded.copy(calendarRevision = state.value.calendarRevision + 1, error = problem ?: reloaded.error)
+                    } else appearanceState(server).copy(
                         user = localUserObject(emptySet()),
                         onboarded = false,
                         error = problem,
@@ -1849,16 +1915,23 @@ class NativeStore internal constructor(
 
     internal fun setTaskDone(id: String, done: Boolean) = updateTaskDone(id) { done }
 
-    private fun updateTaskDone(id: String, change: (Boolean) -> Boolean) {
+    internal fun queueTaskDone(id: String, done: Boolean, onFinished: (Exception?) -> Unit) {
+        val expected = generation
+        itemEdits.submit(onFinished) { updateTaskDone(id, expected) { done } }
+    }
+
+    private fun updateTaskDone(id: String, queuedGeneration: Long? = null, change: (Boolean) -> Boolean) {
         synchronized(lock) {
+            if (queuedGeneration != null) checkEditGeneration(queuedGeneration)
             if (closed || id.isBlank()) return
+            reconcileFromDiskLockedIfNeeded()
             val wasDone = id in state.value.done
             val isDone = change(wasDone)
             if (isDone == wasDone) return
             val owner = session()
             val done = if (isDone) state.value.done + id else state.value.done - id
             val next = copyRawLocked().put("done", JSONArray(done.toList()))
-            commit(owner, next)
+            commit(owner, next, requirePersistence = queuedGeneration != null)
         }
     }
 
@@ -1890,6 +1963,7 @@ class NativeStore internal constructor(
         how: String,
         expectedRouteRevision: Long? = null,
     ) {
+        if (BuildConfig.LOCAL_PREVIEW) return
         withContext(Dispatchers.IO) {
             if (how !in setOf("read", "auto", "sync", "force")) {
                 throw NativeApiError("invalid_input", 400, "未知刷新方式")
@@ -2249,7 +2323,7 @@ class NativeStore internal constructor(
     // Legacy Storage Migration (v1.1.11 + Capacitor WebView)
     // -------------------------------------------------------------------------
 
-    fun legacyMigrationDone(): Boolean = prefs.getInt("legacyMigrationVersion", 0) >= 1
+    fun legacyMigrationDone(): Boolean = BuildConfig.LOCAL_PREVIEW || prefs.getInt("legacyMigrationVersion", 0) >= 1
 
     /**
      * Imports settings, local task completion, and encrypted school password from the
@@ -2463,12 +2537,19 @@ class NativeStore internal constructor(
     // Internal State & Persistence Helpers
     // -------------------------------------------------------------------------
 
+    private fun requireOnlineBuild() {
+        if (BuildConfig.LOCAL_PREVIEW) {
+            throw NativeApiError("preview_offline", 0, "本地预览版不连接校园账号或在线服务。")
+        }
+    }
+
     private suspend fun requestPublic(
         owner: NativeSession,
         path: String,
         method: String = "GET",
         body: JSONObject? = null,
     ): JSONObject {
+        requireOnlineBuild()
         ensureCurrent(owner)
         return api.request(owner, path, method, body).also { ensureCurrent(owner) }
     }
@@ -2484,6 +2565,8 @@ class NativeStore internal constructor(
     } catch (_: Exception) { "" }
 
     private fun initialState(): NativeState {
+        // Keep the preview off the live update channel and skip all account migrations.
+        if (BuildConfig.LOCAL_PREVIEW) return loadLocalVault("")
         val configured = try {
             NativeApi.normalizeServer(configuredServer()).takeIf { it.isNotBlank() }
                 ?: throw NativeApiError("server_required")
@@ -2511,10 +2594,13 @@ class NativeStore internal constructor(
             ),
         )
         return try {
-            raw = secure.readCache(LOCAL_DATA_SCOPE) ?: JSONObject()
+            val saved = secure.readCache(LOCAL_DATA_SCOPE)
+            raw = if (BuildConfig.LOCAL_PREVIEW) {
+                LocalPreviewData.document(saved, previewAnchorDate, ::readPreviewTemplate)
+            } else saved ?: JSONObject()
             withLocalCredentials(present(base, raw))
         } catch (error: Exception) {
-            base.copy(user = localUserObject(emptySet()), error = message(error))
+            base.copy(user = localUserObject(emptySet()), error = message(error), onboarded = BuildConfig.LOCAL_PREVIEW)
         }
     }
 
@@ -2528,6 +2614,7 @@ class NativeStore internal constructor(
     )
 
     private fun withLocalCredentials(base: NativeState): NativeState {
+        if (BuildConfig.LOCAL_PREVIEW) return base
         val savedSchool = runCatching { secure.read(LOCAL_SCHOOL_KEY) }.getOrNull()
         val savedMed = runCatching { secure.read(LOCAL_MED_SESSION_KEY) }.getOrNull()
         val medToken = savedMed?.optString("token")?.takeIf { it.isNotBlank() }
@@ -2591,12 +2678,14 @@ class NativeStore internal constructor(
         )
     }
 
+    private fun readPreviewTemplate(): JSONObject = try {
+        app.assets.open("native-preview.json").bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+    } catch (_: Exception) {
+        throw NativeApiError("preview_unavailable", 0, "示例数据未能读取，请重新打开应用后再试。")
+    }
+
     private fun previewData(): JSONObject {
-        val data = try {
-            app.assets.open("native-preview.json").bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
-        } catch (_: Exception) {
-            throw NativeApiError("preview_unavailable", 0, "示例数据未能读取，请重新打开应用后再试。")
-        }
+        val data = readPreviewTemplate()
         val zone = ZoneId.of("Asia/Shanghai")
         val generated = data.optLong("generatedAt", System.currentTimeMillis())
         val shift = ChronoUnit.DAYS.between(Instant.ofEpochMilli(generated).atZone(zone).toLocalDate(), LocalDate.now(zone))
@@ -2623,6 +2712,7 @@ class NativeStore internal constructor(
         next: JSONObject,
         error: String? = state.value.error,
         mode: String = state.value.mode,
+        requirePersistence: Boolean = false,
     ) {
         ensureCurrent(owner)
         if (next.toString() == raw.toString() && error == state.value.error && mode == state.value.mode) return
@@ -2633,6 +2723,9 @@ class NativeStore internal constructor(
                 secure.writeCache(LOCAL_DATA_SCOPE, next)
                 markBackgroundStorageMutation()
             } catch (failure: Exception) {
+                // A queued edit has a visible failure callback. Keep the last durable
+                // state so a retry is not mistaken for an already completed task.
+                if (requirePersistence) throw failure
                 problem = "本机加密数据未能保存：${message(failure)}"
             }
         }
@@ -2911,7 +3004,7 @@ class NativeStore internal constructor(
          * resume cancels in-flight background work and reloads any persisted mutations before writing.
          */
         suspend fun runBackgroundCatchUp(context: Context): Boolean = withContext(Dispatchers.IO) {
-            if (activeForegroundCount.get() > 0) return@withContext false
+            if (BuildConfig.LOCAL_PREVIEW || activeForegroundCount.get() > 0) return@withContext false
             val currentJob = currentCoroutineContext()[Job]
             backgroundSyncLock.withLock {
                 if (activeForegroundCount.get() > 0) return@withLock false

@@ -1,16 +1,6 @@
 package com.stuassistant.app.nativeapp
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterExitState
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
@@ -46,7 +36,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
@@ -85,11 +74,10 @@ import com.kyant.backdrop.Backdrop
 import com.kyant.shapes.RoundedRectangle
 import com.kyant.shapes.RoundedCornerStyle
 import com.kyant.shapes.UnevenRoundedRectangle
-import com.stuassistant.app.glass.LiquidDialogSurface
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 
 /** The interaction contract follows web/src/components/Sheet.tsx, in the same Compose window. */
-private class NativeSheetEntry(
+internal class NativeSheetEntry(
     val title: MutableState<String>,
     val dismiss: MutableState<() -> Unit>,
     val content: MutableState<@Composable ColumnScope.() -> Unit>,
@@ -101,48 +89,58 @@ private class NativeSheetEntry(
     var containsFocus = false
     var hasBeenPresented = false
     var requested by mutableStateOf(true)
+    var initialScrim = 0f
     var scrimProgress: State<Float>? by mutableStateOf(null)
+    val visibleScrim get() = (scrimProgress?.value ?: initialScrim).coerceIn(0f, 1f)
 }
 
 class NativeSheetController {
     // Activity observes this list to suppress page and navigation accessibility/focus.
-    internal val entries = mutableStateListOf<Any>()
+    internal val entries = mutableStateListOf<NativeSheetEntry>()
     internal val backgroundFocus = mutableListOf<FocusRequester>()
     private var focusToRestore: FocusRequester? = null
 
-    internal fun add(entry: Any) {
-        val sheet = entry as NativeSheetEntry
+    internal fun add(entry: NativeSheetEntry) {
         // A retained exiting parent's content cannot open a new live child modal.
-        if (sheet.parent?.requested == false) return
+        if (entry.parent?.requested == false) return
         if (entries.isEmpty()) {
-            focusToRestore = backgroundFocus.firstOrNull { it.saveFocusedChild() }
+            // A replacement may arrive before the previous frame's focus restoration.
+            focusToRestore = backgroundFocus.firstOrNull { it.saveFocusedChild() } ?: focusToRestore
         } else {
-            (entries.lastOrNull() as? NativeSheetEntry)?.focus?.saveFocusedChild()
+            entries.last().takeIf { it.containsFocus }?.focus?.saveFocusedChild()
+            // Sample once, at the handoff. Waiting for a new panel's glass capture
+            // must not expose the bright page underneath the outgoing one.
+            entry.initialScrim = entries.maxOf { it.visibleScrim }
         }
         entries.add(entry)
     }
 
-    internal fun release(entry: Any) {
-        val sheet = entry as NativeSheetEntry
-        entries.filterIsInstance<NativeSheetEntry>().forEach { candidate ->
+    internal fun release(entry: NativeSheetEntry) {
+        entries.forEach { candidate ->
             var ancestor: NativeSheetEntry? = candidate
             while (ancestor != null) {
-                if (ancestor === sheet) { candidate.requested = false; break }
+                if (ancestor === entry) { candidate.requested = false; break }
                 ancestor = ancestor.parent
             }
         }
     }
 
-    internal fun requestDismiss(entry: Any) {
-        val sheet = entry as NativeSheetEntry
-        if (!sheet.requested || sheet !in entries) return
-        release(sheet)
-        sheet.dismiss.value()
+    internal fun isActive(entry: NativeSheetEntry): Boolean =
+        entry.requested && entries.lastOrNull() === entry
+
+    internal fun requestDismiss(entry: NativeSheetEntry): Boolean {
+        if (!isActive(entry)) return false
+        release(entry)
+        entry.dismiss.value()
+        return true
     }
 
-    internal fun finishRemoval(entry: Any) { entries.remove(entry) }
+    internal fun finishRemoval(entry: NativeSheetEntry) {
+        if (!entry.requested && entries.remove(entry)) entry.exited.value()
+    }
 
     internal fun restoreBackgroundFocus() {
+        if (entries.isNotEmpty()) return
         val target = focusToRestore
         focusToRestore = null
         if (target != null && target in backgroundFocus) target.restoreFocusedChild()
@@ -172,7 +170,7 @@ fun Modifier.nativeSheetBackground(controller: NativeSheetController): Modifier 
         onDispose { controller.backgroundFocus.remove(requester) }
     }
     return this
-        .focusProperties { onEnter = { if (modal) cancelFocusChange() } }
+        .focusProperties { onEnter = { if (controller.entries.isNotEmpty()) cancelFocusChange() } }
         .focusRequester(requester)
         .focusRestorer()
         .focusGroup()
@@ -231,48 +229,119 @@ fun NDialog(
 
 @Composable
 fun NativeSheetHost(controller: NativeSheetController, backdrop: Backdrop) {
-    val entries = controller.entries.filterIsInstance<NativeSheetEntry>()
+    val entries = controller.entries.toList()
     val top = entries.lastOrNull()
-    val latestTop by rememberUpdatedState(top)
     val topRequested = top?.requested == true
     val focusManager = LocalFocusManager.current
-    BackHandler(enabled = top != null) { latestTop?.let(controller::requestDismiss) }
+    BackHandler(enabled = top != null) { top?.let(controller::requestDismiss) }
 
-    LaunchedEffect(top, topRequested) {
-        // Wait until requesters and the background onEnter guards reflect the new stack.
-        withFrameNanos { }
-        if (latestTop !== top) return@LaunchedEffect
+    LaunchedEffect(controller, top, topRequested) {
         if (top == null) {
+            // Wait for the background focus group to attach and check the live stack again.
+            withFrameNanos { }
             controller.restoreBackgroundFocus()
-        } else if (top.requested) {
-            if (!top.containsFocus) {
-                val restored = top.hasBeenPresented && top.focus.restoreFocusedChild()
-                // The requester points to a nonfocusable focusGroup. Enter selects a
-                // descendant; Next/Previous are only valid for sequential moveFocus.
-                if (!restored) top.focus.requestFocus(FocusDirection.Enter)
-            }
-            top.hasBeenPresented = true
-        } else if (top.containsFocus) {
+        } else if (!top.requested && top.containsFocus && controller.entries.lastOrNull() === top) {
             // No background or underlying-sheet focus until the top's exit completes.
             focusManager.clearFocus(force = true)
         }
     }
 
     if (entries.isNotEmpty()) {
-        Box(Modifier.fillMaxSize().drawBehind {
+        Box(Modifier.fillMaxSize().blockSheetPointers().drawBehind {
             // The stack covers the page once. Nested sheets keep the same backdrop brightness.
-            val progress = entries.maxOf { it.scrimProgress?.value ?: 0f }.coerceIn(0f, 1f)
+            val progress = entries.maxOf { it.visibleScrim }
             drawRect(Color.Black.copy(alpha = 0.32f * progress))
         })
     }
     // Keep underlying content composed: it may itself register the next NSheet in the stack.
     entries.forEach { entry ->
         key(entry) {
-            if (entry.centered) NativeDialogLayer(entry, entry === top && entry.requested, backdrop, controller)
-            else NativeSheetLayer(entry, entry === top && entry.requested, backdrop,
-                { controller.requestDismiss(entry) }, { controller.finishRemoval(entry) })
+            val reduced = LocalLiquidGlassReducedMotion.current
+            val requested = entry.requested
+            val motion = remember(entry) {
+                NativeDialogMotion(entry.centered, entry.initialScrim, visibleImmediately = reduced && requested)
+            }
+            LaunchedEffect(requested, reduced) {
+                if (requested) {
+                    motion.enter(reduced)
+                } else {
+                    motion.exit(reduced, covered = controller.entries.any { it.requested })
+                    controller.finishRemoval(entry)
+                }
+            }
+            val active = entry === top && requested
+            if (entry.centered) NativeDialogLayer(entry, active, backdrop, controller, motion)
+            else NativeSheetLayer(entry, active, backdrop, controller, motion)
         }
     }
+}
+
+/** The actual focus group is subcomposed during layout. A host-level frame may
+ * arrive before it is attached, especially when opening the first sheet. */
+@Composable
+private fun SheetFocusEffect(controller: NativeSheetController, entry: NativeSheetEntry, active: Boolean) {
+    LaunchedEffect(controller, entry, active) {
+        if (!active) return@LaunchedEffect
+        withFrameNanos { }
+        if (!controller.isActive(entry)) return@LaunchedEffect
+        if (!entry.containsFocus) {
+            val restored = entry.hasBeenPresented && entry.focus.restoreFocusedChild()
+            if (!restored) entry.focus.requestFocus(FocusDirection.Enter)
+        }
+        entry.hasBeenPresented = true
+    }
+}
+
+/** A sibling can take over between DOWN and UP, before the old layer recomposes. */
+private fun Modifier.modalInput(controller: NativeSheetController, entry: NativeSheetEntry, active: Boolean) =
+    then(if (active) Modifier else Modifier.clearAndSetSemantics {})
+        .pointerInput(controller, entry) {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (!controller.isActive(entry)) event.changes.forEach { it.consume() }
+                }
+            }
+        }
+
+@Composable
+private fun Modifier.modalFocus(controller: NativeSheetController, entry: NativeSheetEntry): Modifier {
+    val focusManager = LocalFocusManager.current
+    return this
+        .focusProperties {
+            onEnter = { if (!controller.isActive(entry)) cancelFocusChange() }
+            onExit = { if (controller.isActive(entry)) cancelFocusChange() }
+        }
+        .focusRequester(entry.focus)
+        .onFocusChanged { entry.containsFocus = it.hasFocus }
+        .focusRestorer()
+        .onPreviewKeyEvent { event ->
+            if (!controller.isActive(entry)) true else when (event.key) {
+                Key.Escape -> {
+                    if (event.type == KeyEventType.KeyDown) controller.requestDismiss(entry)
+                    true
+                }
+                Key.Tab -> {
+                    if (event.type == KeyEventType.KeyDown) {
+                        val direction = if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
+                        if (!focusManager.moveFocus(direction) && controller.isActive(entry)) {
+                            // Wrap within this modal without visiting a background node.
+                            focusManager.clearFocus(force = true)
+                            entry.focus.requestFocus(if (event.isShiftPressed) FocusDirection.Up else FocusDirection.Down)
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        .focusGroup()
+        .semantics {
+            dialog()
+            paneTitle = entry.title.value
+            isTraversalGroup = true
+            dismiss { controller.requestDismiss(entry) }
+        }
 }
 
 @Composable
@@ -281,43 +350,33 @@ private fun NativeDialogLayer(
     active: Boolean,
     backdrop: Backdrop,
     controller: NativeSheetController,
+    motion: NativeDialogMotion,
 ) {
-    val focusManager = LocalFocusManager.current
     val reducedMotion = LocalLiquidGlassReducedMotion.current
-    val onDismiss by rememberUpdatedState { controller.requestDismiss(entry) }
-    val motion = remember { NativeDialogMotion() }
+    // Keep the scrim and system Back responsive during capture, but don't allow a
+    // second tap to activate an as-yet invisible button at the same coordinates.
+    val revealed by remember(motion) { derivedStateOf { motion.opacity.value > 0f } }
     SideEffect { entry.scrimProgress = motion.scrim.asState() }
-    LaunchedEffect(entry.requested, reducedMotion) {
-        if (!entry.requested) {
-            motion.exit(reducedMotion)
-            controller.finishRemoval(entry)
-            entry.exited.value()
-        } else motion.enter(reducedMotion)
-    }
     Box(
-        Modifier.fillMaxSize().then(if (active) Modifier else Modifier.clearAndSetSemantics {})
-            .preferredFrameRate(if (motion.isRunning) FrameRateCategory.High else FrameRateCategory.Default)
-            .pointerInput(active) {
-                if (!active) awaitPointerEventScope {
-                    while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
-                }
-            },
+        Modifier.fillMaxSize().modalInput(controller, entry, active)
+            .preferredFrameRate(if (motion.isRunning) FrameRateCategory.High else FrameRateCategory.Default),
     ) {
         Box(
             Modifier.fillMaxSize()
                 .focusProperties { canFocus = false }
                 .clearAndSetSemantics {}
                 .clickable(
-                    enabled = true,
+                    enabled = active,
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
-                    onClick = { if (active) onDismiss() },
+                    onClick = { controller.requestDismiss(entry) },
                 ),
         )
         BoxWithConstraints(
             Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 24.dp, vertical = 20.dp),
             contentAlignment = Alignment.Center,
         ) {
+            SheetFocusEffect(controller, entry, active && revealed)
             CompositionLocalProvider(LocalNativeBackdrop provides backdrop, LocalNativeSheetParent provides entry,
                 LocalNativeDialogStart provides motion.startedAtNanos) {
                 NativeStyledDialogSurface(
@@ -329,41 +388,8 @@ private fun NativeDialogLayer(
                             scaleY = scaleX
                             translationY = if (reducedMotion) 0f else (28f * (1f - motion.arrival.value) + 12f * motion.departure.value).dp.toPx()
                         }
-                        .focusProperties {
-                            onEnter = { if (!active) cancelFocusChange() }
-                            onExit = { if (active) cancelFocusChange() }
-                        }
-                        .focusRequester(entry.focus)
-                        .onFocusChanged { entry.containsFocus = it.hasFocus }
-                        .focusRestorer()
-                        .onPreviewKeyEvent { event ->
-                            if (!active) false else when (event.key) {
-                                Key.Escape -> {
-                                    if (event.type == KeyEventType.KeyDown) onDismiss()
-                                    true
-                                }
-                                Key.Tab -> {
-                                    if (event.type == KeyEventType.KeyDown) {
-                                        val direction = if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
-                                        if (!focusManager.moveFocus(direction)) {
-                                            focusManager.clearFocus(force = true)
-                                            // Group entry uses 2-D child search. Down starts at its top edge,
-                                            // Up at its bottom edge, preserving forward/reverse wrapping without Next/Previous.
-                                            entry.focus.requestFocus(if (event.isShiftPressed) FocusDirection.Up else FocusDirection.Down)
-                                        }
-                                    }
-                                    true
-                                }
-                                else -> false
-                            }
-                        }
-                        .focusGroup()
-                        .semantics {
-                            dialog()
-                            paneTitle = entry.title.value
-                            isTraversalGroup = true
-                            dismiss { if (active) { onDismiss(); true } else false }
-                        }
+                        .then(if (revealed) Modifier else Modifier.clearAndSetSemantics {}.blockSheetPointers())
+                        .modalFocus(controller, entry)
                         .pointerInput(active) { detectTapGestures(onTap = {}) },
                     shape = RoundedRectangle(36.dp),
                     frosted = true,
@@ -382,50 +408,29 @@ private fun NativeDialogLayer(
 }
 
 @Composable
-private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop: Backdrop, requestDismiss: () -> Unit, onHidden: () -> Unit) {
+private fun NativeSheetLayer(
+    entry: NativeSheetEntry,
+    active: Boolean,
+    backdrop: Backdrop,
+    controller: NativeSheetController,
+    motion: NativeDialogMotion,
+) {
     val colors = LocalNativeColors.current
-    val focusManager = LocalFocusManager.current
-    val reducedMotion = LocalLiquidGlassReducedMotion.current
-    val onDismiss by rememberUpdatedState(requestDismiss)
-    val requested = entry.requested
-    val drag = rememberNativeSheetDrag(active = active, open = requested, onDismiss = onDismiss)
-    val visibility = remember { MutableTransitionState(false).apply { targetState = requested } }
-    SideEffect { visibility.targetState = requested }
-    LaunchedEffect(requested, visibility.isIdle, visibility.currentState) {
-        if (!requested && visibility.isIdle && !visibility.currentState) onHidden()
-    }
-
-    AnimatedVisibility(visibleState = visibility, enter = EnterTransition.None, exit = ExitTransition.None, label = "native sheet") {
-    // These values belong to AnimatedVisibility's Transition, so it retains the
-    // content through both animations; independent animateAsState would not do so.
-    val panelProgress by transition.animateFloat(
-        transitionSpec = {
-            when {
-                reducedMotion -> snap()
-                targetState == EnterExitState.Visible -> spring(
-                    dampingRatio = 1.0f,
-                    stiffness = 480f,
-                    visibilityThreshold = 0.0005f,
-                )
-                else -> tween(durationMillis = 190, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))
-            }
-        },
-        label = "sheet slide",
-    ) { if (it == EnterExitState.Visible) 1f else 0f }
-    val scrimProgress = transition.animateFloat(
-        transitionSpec = { if (reducedMotion) snap() else tween(190) }, label = "sheet scrim",
-    ) { if (it == EnterExitState.Visible) 1f else 0f }
-    val displayedScrim = remember(scrimProgress, drag) {
-        derivedStateOf { scrimProgress.value * drag.scrimFraction }
+    val onDismiss: () -> Unit = { controller.requestDismiss(entry) }
+    val drag = rememberNativeSheetDrag(active = active, open = entry.requested, onDismiss = onDismiss)
+    val displayedScrim = remember(motion, drag) {
+        derivedStateOf { motion.scrim.value * drag.scrimFraction }
     }
     SideEffect { entry.scrimProgress = displayedScrim }
-    val sheetAnimating = !visibility.isIdle || drag.offsetPx > 0.5f
+    val dragging by remember(drag) { derivedStateOf { drag.offsetPx > .5f } }
+    val sheetAnimating = motion.isRunning || dragging
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .preferredFrameRate(if (sheetAnimating) FrameRateCategory.High else FrameRateCategory.Default)
-            .then(if (active) Modifier else Modifier.clearAndSetSemantics {}.blockSheetPointers()),
+            .modalInput(controller, entry, active),
     ) {
+        SheetFocusEffect(controller, entry, active)
         Box(
             Modifier.fillMaxSize()
                 .focusProperties { canFocus = false }
@@ -443,50 +448,13 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
                 modifier = Modifier.align(Alignment.BottomCenter)
                     // Include IME padding in the layer's own-height exit distance.
                     .graphicsLayer {
-                        val y = (1f - panelProgress.coerceIn(0f, 1f)) * size.height + drag.offsetPx
+                        val y = (1f - motion.arrival.value.coerceIn(0f, 1f)) * size.height + drag.offsetPx
                         translationY = if (kotlin.math.abs(y) < 0.05f) 0f else y
                         compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Auto
                     }
                     .imePadding()
                     .widthIn(max = 600.dp).fillMaxWidth().heightIn(max = maxHeight * .88f)
-                    .focusProperties {
-                        onEnter = { if (!active) cancelFocusChange() }
-                        onExit = { if (active) cancelFocusChange() }
-                    }
-                    .focusRequester(entry.focus)
-                    .onFocusChanged { entry.containsFocus = it.hasFocus }
-                    .focusRestorer()
-                    .onPreviewKeyEvent { event ->
-                        if (!active) false else when (event.key) {
-                            Key.Escape -> {
-                                if (event.type == KeyEventType.KeyDown) onDismiss()
-                                true
-                            }
-                            Key.Tab -> {
-                                if (event.type == KeyEventType.KeyDown) {
-                                    val direction = if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
-                                    if (!focusManager.moveFocus(direction)) {
-                                        // onExit cancels traversal beyond the modal. Restart at its
-                                        // first/last descendant, without visiting a background node.
-                                        focusManager.clearFocus(force = true)
-                                        // Group entry uses 2-D child search. Down starts at
-                                        // its top edge, Up at its bottom edge, preserving
-                                        // forward/reverse wrapping without Next/Previous.
-                                        entry.focus.requestFocus(if (event.isShiftPressed) FocusDirection.Up else FocusDirection.Down)
-                                    }
-                                }
-                                true
-                            }
-                            else -> false
-                        }
-                    }
-                    .focusGroup()
-                    .semantics {
-                        dialog()
-                        paneTitle = entry.title.value
-                        isTraversalGroup = true
-                        dismiss { onDismiss(); true }
-                    }
+                    .modalFocus(controller, entry)
                     // Consume taps on otherwise empty panel space instead of hitting its scrim.
                     .pointerInput(Unit) { detectTapGestures(onTap = {}) },
                 shape = UnevenRoundedRectangle(
@@ -523,6 +491,5 @@ private fun NativeSheetLayer(entry: NativeSheetEntry, active: Boolean, backdrop:
                 }
             }
         }
-    }
     }
 }

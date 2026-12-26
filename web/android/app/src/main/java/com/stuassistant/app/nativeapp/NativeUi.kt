@@ -571,19 +571,18 @@ fun <T : Any> NPage(
             if (ex != null && nextExitingAnim != null) {
                 launch {
                     kotlinx.coroutines.coroutineScope {
-                        launch {
+                        val slide = launch {
                             nextExitingAnim.txDp.animateTo(
                                 targetValue = ex.endTxDp,
                                 animationSpec = spring(dampingRatio = 1.0f, stiffness = 700f, visibilityThreshold = 0.10f),
                                 initialVelocity = ex.initialVelTxDp,
                             )
                         }
-                        launch {
-                            nextExitingAnim.alpha.animateTo(
-                                targetValue = 0f,
-                                animationSpec = tween(durationMillis = 155, easing = SubPaneExitEase),
-                            )
-                        }
+                        nextExitingAnim.alpha.animateTo(
+                            targetValue = 0f,
+                            animationSpec = tween(durationMillis = 155, easing = SubPaneExitEase),
+                        )
+                        slide.cancel()
                     }
                     if (holder.plan.generation == gen && holder.plan.exiting != null) {
                         holder.plan = holder.plan.copy(exiting = null, exitingOnTop = false)
@@ -731,7 +730,8 @@ private fun NPageShell(
                                     .clip(Capsule())
                                     .background(c.brand.copy(alpha = 0.78f)),
                             )
-                            NText(eyebrow, 13, bold = true, muted = true, maxLines = 1, softWrap = false)
+                            NText(eyebrow, 13, bold = true, muted = true, maxLines = 2,
+                                modifier = Modifier.weight(1f))
                         }
                     }
                     Row(
@@ -816,7 +816,16 @@ fun NButton(
         haptic = haptic,
         surfaceColor = surfaceColor,
     ) {
-        BasicText(
+        // Symbols must fit a 48 dp capsule even at 200% text size. The caller supplies
+        // the full accessible action name, independent of the icon geometry.
+        val directionalIcon = when (label) {
+            "↑" -> "arrow-up"
+            "‹" -> "chevron-left"
+            "›" -> "chevron-right"
+            else -> null
+        }
+        if (directionalIcon != null) NativeIcon(directionalIcon, textColor, size = 16.dp, strokeWidth = 2.2f)
+        else BasicText(
             text = label,
             maxLines = 1,
             softWrap = false,
@@ -902,30 +911,35 @@ internal fun Modifier.nativeCardAction(
     var tapPulse by remember { mutableStateOf(false) }
     val pulseJob = remember { arrayOfNulls<Job>(1) }
     val reduced = LocalLiquidGlassReducedMotion.current
-    val tint = LocalNativeColors.current.ink
-    val commitRelease = NativePressFeedback(source, enabled, haptic)
+    val colors = LocalNativeColors.current
+    val origin = remember(source) { mutableStateOf(Offset.Unspecified) }
+    val commitRelease = NativePressFeedback(source, enabled, haptic, origin)
+    val held = enabled && (pressed || tapPulse)
     val scale by animateFloatAsState(
-        if ((pressed || tapPulse) && !reduced) .982f else 1f,
-        animationSpec = if (reduced) snap() else spring(dampingRatio = .76f, stiffness = 760f),
+        if (held && !reduced) .984f else 1f,
+        animationSpec = when {
+            reduced -> snap()
+            held -> spring(dampingRatio = 1f, stiffness = 1160f, visibilityThreshold = .00035f)
+            else -> spring(dampingRatio = .84f, stiffness = 580f, visibilityThreshold = .00035f)
+        },
         label = "card press",
     )
-    val highlight by animateFloatAsState(
-        if (pressed || tapPulse) 1f else 0f,
-        animationSpec = if (reduced) snap() else tween(85),
+    val highlight = animateFloatAsState(
+        if (held) 1f else 0f,
+        animationSpec = if (reduced) snap() else tween(if (held) 72 else 190),
         label = "card highlight",
     )
     return this
         .graphicsLayer { scaleX = scale; scaleY = scale }
         .clip(shape)
-        .drawWithContent {
-            drawContent()
-            if (highlight > 0f) drawRect(tint.copy(alpha = .05f * highlight))
-        }
+        .campusPressLight(origin, highlight, colors.ink, colors.brand, liquidGlassThemeProgress(),
+            glass = !isModernStyle(LocalNativeStyle.current) && !reduced)
         .clickable(enabled = enabled, role = Role.Button, interactionSource = source, indication = null) {
             commitRelease()
             pulseJob[0]?.cancel()
-            tapPulse = true
-            pulseJob[0] = scope.launch { delay(80); tapPulse = false }
+            // Preserve a short tap but do not keep the card depressed after a long hold.
+            tapPulse = !pressed
+            if (tapPulse) pulseJob[0] = scope.launch { delay(72); tapPulse = false }
             onClick()
         }
 }
@@ -942,6 +956,7 @@ internal fun NativePressFeedback(
     source: MutableInteractionSource,
     enabled: Boolean = true,
     haptic: NativeButtonHaptic = NativeButtonHaptic.Submit,
+    pressOrigin: MutableState<Offset>? = null,
 ): () -> Unit {
     val engine = LocalNativeFeedback.current
     val strength by rememberUpdatedState(LocalNativeStrength.current)
@@ -956,8 +971,9 @@ internal fun NativePressFeedback(
         }
     }
     DisposableEffect(pressed) { onDispose { pressed[0] = null } }
-    LaunchedEffect(source, engine) {
+    LaunchedEffect(source, engine, pressOrigin) {
         source.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Press && latestEnabled) pressOrigin?.value = interaction.pressPosition
             when (interaction) {
                 is PressInteraction.Press -> if (latestEnabled && strength > 0 && pressed[0] == null) {
                     pressed[0] = NativeAcceptedPress(interaction, profile, strength)
@@ -1032,45 +1048,13 @@ private fun Modifier.nativeTranslucentCard(
     val c = LocalNativeColors.current
     val progress = liquidGlassThemeProgress()
     val shape = RoundedRectangle(radiusDp.dp)
-    val baseSurface = tint ?: c.surface
-    val hasCustomTint = tint != null
-    val fillBrush = remember(baseSurface, c.brand, hasCustomTint, progress) {
-        if (hasCustomTint) {
-            val topTone = lerp(baseSurface, Color.White, 0.28f - 0.18f * progress)
-                .copy(alpha = 0.85f - 0.05f * progress)
-            val bottomTone = baseSurface.copy(alpha = 0.76f - 0.04f * progress)
-            Brush.verticalGradient(listOf(topTone, bottomTone))
-        } else {
-            Brush.linearGradient(
-                colors = listOf(
-                    lerp(Color.White.copy(alpha = 0.82f),
-                        lerp(baseSurface, Color.White, 0.13f).copy(alpha = 0.70f), progress),
-                    baseSurface.copy(alpha = 0.64f - 0.06f * progress),
-                    lerp(Color.White.copy(alpha = 0.74f),
-                        lerp(baseSurface, c.brand, 0.06f).copy(alpha = 0.65f), progress),
-                ),
-                start = Offset.Zero,
-                end = Offset(620f, 540f),
-            )
-        }
-    }
-    val rimBrush = remember(c.border, c.brand, progress) {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.96f - 0.68f * progress),
-                c.border.copy(alpha = 0.52f - 0.06f * progress),
-                lerp(Color.White.copy(alpha = 0.84f), c.brand.copy(alpha = 0.22f), progress),
-            ),
-            start = Offset.Zero,
-            end = Offset(520f, 520f),
-        )
-    }
-    val shadowTint = c.brand.copy(alpha = 0.055f + 0.105f * progress)
+    val shadowTint = lerp(c.brand, Color(0xFF080F24), .58f + .32f * progress)
+        .copy(alpha = .14f + .18f * progress)
     return this
         .then(
             if (elevated) {
                 Modifier.shadow(
-                    elevation = (2f + progress).dp,
+                    elevation = (3f + 2f * progress).dp,
                     shape = shape,
                     ambientColor = shadowTint,
                     spotColor = shadowTint,
@@ -1080,8 +1064,7 @@ private fun Modifier.nativeTranslucentCard(
             },
         )
         .clip(shape)
-        .background(fillBrush)
-        .border(1.dp, rimBrush, shape)
+        .campusGlassFinish(shape, tint ?: c.surface, c.brand, progress, elevated, tinted = tint != null)
 }
 
 @Composable
@@ -1513,6 +1496,7 @@ private fun NativeStepIconButton(
 }
 
 fun nativeOpenLink(context: android.content.Context, url: String) {
+    if (com.stuassistant.app.BuildConfig.LOCAL_PREVIEW) return
     runCatching {
         val uri = Uri.parse(url)
         if (uri.scheme in listOf("https", "http")) {
@@ -1523,6 +1507,10 @@ fun nativeOpenLink(context: android.content.Context, url: String) {
 
 @Composable
 fun NOpenLink(label: String, url: String, trailing: String = "") {
+    if (com.stuassistant.app.BuildConfig.LOCAL_PREVIEW) {
+        NText(label, 14, muted = true)
+        return
+    }
     val context = LocalContext.current
     NRow(label, trailing = trailing, trailingIcon = "external", onClick = { nativeOpenLink(context, url) })
 }

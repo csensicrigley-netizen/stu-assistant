@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.snap
@@ -55,6 +56,8 @@ class NativeActivity:ComponentActivity() {
     private var ready by mutableStateOf(false)
     private var playLaunchReveal by mutableStateOf(false)
     private var resumeEpoch by mutableIntStateOf(0)
+    private var trimInactiveTabs by mutableStateOf(false)
+    private var warmRecovery: Job? = null
     override fun onCreate(savedInstanceState:Bundle?) {
         val splash=installSplashScreen()
         playLaunchReveal=savedInstanceState==null
@@ -62,32 +65,64 @@ class NativeActivity:ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        store=NativeStore(applicationContext,autoStartInitRefresh=false);feedback=NativeFeedback(this)
-        LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
         val previewRequested = applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
             intent.getBooleanExtra("preview", false)
         if(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE !=0) {
             AcademicClock.setPreviewTime(intent.getStringExtra("now"))
         }
-        setContent {NativeApplication(store,feedback,ready,playLaunchReveal,{playLaunchReveal=false},{mode->LauncherThemeSync.syncSplashThemeImmediate(this,mode)},resumeEpoch)}
-        migrateLegacyStorage(this,store) {
+        store=NativeStore(
+            applicationContext,
+            clockMs = if (BuildConfig.LOCAL_PREVIEW) AcademicClock::nowMillis else System::currentTimeMillis,
+            autoStartInitRefresh=false,
+        )
+        feedback=NativeFeedback(this)
+        LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
+        setContent {
+            NativeApplication(store,feedback,ready,playLaunchReveal,{playLaunchReveal=false},
+                {mode->LauncherThemeSync.syncSplashThemeImmediate(this,mode)},resumeEpoch,trimInactiveTabs)
+        }
+        if (BuildConfig.LOCAL_PREVIEW) {
+            ready = true
+        } else migrateLegacyStorage(this,store) {
             if(previewRequested) store.enterPreview()
             ready=true
             refresh("read")
         }
     }
     private fun refresh(how:String) {
-        if(store.state.value.preview)return
+        if(BuildConfig.LOCAL_PREVIEW || store.state.value.preview)return
         work.launch {try{store.refresh(how)}catch(e:CancellationException){throw e}catch(_:Exception){}}
     }
     override fun onStart() {
         super.onStart()
-        if (::store.isInitialized) {
+        if (!BuildConfig.LOCAL_PREVIEW && ::store.isInitialized) {
             store.startRouteMonitoring()
         }
     }
-    override fun onResume() {super.onResume();resumeEpoch++;if(ready)refresh("auto")}
-    override fun onPause() {feedback.cancel();super.onPause()}
+    override fun onTrimMemory(level:Int) {
+        super.onTrimMemory(level)
+        // Older releases also report running-low while the UI is still visible.
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            warmRecovery?.cancel()
+            trimInactiveTabs = true
+        }
+    }
+    override fun onResume() {
+        super.onResume()
+        resumeEpoch++
+        if (ready) refresh("auto")
+        if (trimInactiveTabs) {
+            warmRecovery = work.launch {
+                // Give the visible screen priority on return. Query once, never poll.
+                delay(1800L)
+                val manager = getSystemService(android.app.ActivityManager::class.java) ?: return@launch
+                val info = android.app.ActivityManager.MemoryInfo()
+                manager.getMemoryInfo(info)
+                if (!info.lowMemory) trimInactiveTabs = false
+            }
+        }
+    }
+    override fun onPause() {warmRecovery?.cancel();feedback.cancel();super.onPause()}
     override fun onStop() {
         if(::store.isInitialized) {
             store.stopRouteMonitoring()
@@ -122,7 +157,7 @@ class NativeActivity:ComponentActivity() {
     )
 }
 
-@Composable private fun NativeApplication(store:NativeStore,feedback:NativeFeedback,ready:Boolean,playLaunchReveal:Boolean,onLaunchRevealFinished:()->Unit,onThemeModeObserved:(String)->Unit,resumeEpoch:Int) {
+@Composable private fun NativeApplication(store:NativeStore,feedback:NativeFeedback,ready:Boolean,playLaunchReveal:Boolean,onLaunchRevealFinished:()->Unit,onThemeModeObserved:(String)->Unit,resumeEpoch:Int,trimInactiveTabs:Boolean) {
     val s by store.state.collectAsState()
     val systemDark=isSystemInDarkTheme()
     val dark=s.theme=="dark" || (s.theme=="system"&&systemDark)
@@ -164,7 +199,7 @@ class NativeActivity:ComponentActivity() {
     var connect by rememberSaveable {mutableStateOf(false)}
     var gateStart by rememberSaveable {mutableStateOf("hello")}
     var gateCancelable by rememberSaveable {mutableStateOf(false)}
-    val needsWelcome=!s.onboarded&&!s.preview
+    val needsWelcome=!BuildConfig.LOCAL_PREVIEW&&!s.onboarded&&!s.preview
     var prevNeedsWelcome by rememberSaveable {mutableStateOf(needsWelcome)}
     LaunchedEffect(ready,needsWelcome) {
         if(ready&&needsWelcome) {
@@ -176,9 +211,17 @@ class NativeActivity:ComponentActivity() {
         }
         if(ready) prevNeedsWelcome=needsWelcome
     }
-    val onConnect:()->Unit=remember {{gateStart="bind";gateCancelable=true;connect=true}}
+    val onConnect:()->Unit=remember {{
+        if (BuildConfig.LOCAL_PREVIEW) {
+            lastMeRoute = "me"
+            route = "me"
+        } else {
+            gateStart="bind";gateCancelable=true;connect=true
+        }
+    }}
     val navigate:(String)->Unit=remember {{ target ->
         when {
+            BuildConfig.LOCAL_PREVIEW && (target == "medical" || target == "import") -> route = "me"
             target.startsWith("campus:") -> {
                 campusView = normalizeCampusSection(target.substringAfter(':'))
                 route = target
@@ -222,18 +265,22 @@ class NativeActivity:ComponentActivity() {
     }
     val density=LocalDensity.current
     val bottom=with(density){WindowInsets.navigationBars.getBottom(this).toDp().value}
-    val ime=WindowInsets.ime.getBottom(density)>0
+    val imeInsets = WindowInsets.ime
+    val ime by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
+    val lowRam = remember(activity) {
+        activity.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+    }
     val showBottomNavigation = ready && !needsWelcome
-    val retractBottomNavigation = barSuppressor.suppressed || connect || (ime && !calendarOpen)
+    val retractBottomNavigation = barSuppressor.suppressed || connect || ime || calendarOpen
     LaunchedEffect(s.hapticStrength) {if(s.hapticStrength==0)feedback.cancel()}
     BackHandler {activity.moveTaskToBack(true)}
     BackHandler(enabled=!needsWelcome&&!connect&&!calendarOpen&&route!="today"&&sheets.entries.isEmpty()) {route=if(route=="import"||route=="medical")lastMeRoute else"today"}
     CompositionLocalProvider(LocalCalendarComposer provides openCalendarComposer,LocalNativeColors provides colors,LocalNativeTimetableDoc provides cachedTimetable,LocalNativePalette provides s.palette,LocalNativeStyle provides s.style,LocalNativeForegroundEpoch provides resumeEpoch,LocalNativeBackdrop provides base,LocalNativeFeedback provides feedback,LocalNativeStrength provides s.hapticStrength,LocalNativeConnect provides onConnect,LocalNativeSheets provides sheets,LocalNativeBottomBarSuppressor provides barSuppressor,LocalLiquidGlassDarkTheme provides dark,LocalLiquidGlassAccentColor provides colors.brand,LocalLiquidGlassReducedMotion provides reduced,LocalLiquidGlassThemeProgress provides themeProgress) {
         Box(Modifier.fillMaxSize().background(if(launchState.active) launchStageColor(dark) else colors.bg)) {
             Box(Modifier.fillMaxSize().background(colors.bg).launchIrisRevealEffect(launchState,dark=dark)) {
-                val orbPrimary = colors.brand.copy(alpha = 0.15f + 0.07f * themeProgress)
-                val orbWarm = lerp(colors.brand, colors.danger, 0.42f).copy(alpha = 0.10f + 0.04f * themeProgress)
-                val orbBreeze = lerp(colors.brand, Color(0xFF38A89D), 0.38f).copy(alpha = 0.085f + 0.035f * themeProgress)
+                val orbPrimary = colors.brand.copy(alpha = 0.095f + 0.045f * themeProgress)
+                val orbWarm = lerp(colors.brand, Color(0xFFFFB672), 0.78f).copy(alpha = 0.065f)
+                val orbBreeze = lerp(colors.brand, Color(0xFF38A89D), 0.48f).copy(alpha = 0.055f)
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -277,7 +324,7 @@ class NativeActivity:ComponentActivity() {
                         },
                     )
                     else {
-                        val prewarmPrimaryTabs = ready && !needsWelcome && mainShellActive && !launchState.active
+                        val prewarmPrimaryTabs = !lowRam && !trimInactiveTabs && !ime && mainShellActive && !launchState.active
                         Box(
                             Modifier
                                 .fillMaxSize()
@@ -289,10 +336,11 @@ class NativeActivity:ComponentActivity() {
                                     reducedMotion = reduced,
                                     resetKey = s.preview to shellResetEpoch,
                                     prewarmEnabled = prewarmPrimaryTabs,
+                                    trimInactive = lowRam || trimInactiveTabs,
                                 ) { snapshot ->
                                     when {
                                         snapshot.route=="today"->tabStateHolder.SaveableStateProvider("today") {
-                                            NativeTodayScreen(store,s,navigate,onConnect)
+                                            NativeTodayScreen(store,s,navigate,onConnect,cachedCalendarRecords)
                                         }
                                         snapshot.route=="week"->tabStateHolder.SaveableStateProvider("week") {
                                             NativeWeekScreen(store,s,navigate,onConnect)
@@ -342,7 +390,7 @@ class NativeActivity:ComponentActivity() {
                                         snapshot.route=="medical"->NativeMedicalScreen(store,s,navigate)
                                         snapshot.route=="import"->NativeImportScreen(store,s,navigate)
                                         else->tabStateHolder.SaveableStateProvider("today") {
-                                            NativeTodayScreen(store,s,navigate,onConnect)
+                                            NativeTodayScreen(store,s,navigate,onConnect,cachedCalendarRecords)
                                         }
                                     }
                                 }
@@ -398,7 +446,7 @@ class NativeActivity:ComponentActivity() {
                 }
                 // Keep one dock through sheet, connect, and IME transitions so it always returns
                 // from its previous animated position without bounce overshoot.
-                val navRetract by animateFloatAsState(
+                val navRetract = animateFloatAsState(
                     targetValue = if (retractBottomNavigation) 1f else 0f,
                     animationSpec = when {
                         reduced -> snap()
@@ -419,11 +467,11 @@ class NativeActivity:ComponentActivity() {
                     val tabs=remember(urgent, reconnect) {
                         listOf(GlassNavigationTab("today","今天"),GlassNavigationTab("week","课表"),GlassNavigationTab("items","事项",urgent),GlassNavigationTab("campus","校园"),GlassNavigationTab("me","我的",reconnect))
                     }
-                    val dockHidden = navRetract >= 0.999f
+                    val dockHidden by remember(navRetract) { derivedStateOf { navRetract.value >= 0.999f } }
                     Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height((104+bottom).dp)
                         .skipPlacementWhenHidden(dockHidden)
                         .graphicsLayer {
-                            val progress = navRetract.coerceIn(0f, 1f)
+                            val progress = navRetract.value.coerceIn(0f, 1f)
                             if (progress <= 0.0001f) {
                                 translationY = 0f
                                 alpha = 1f
@@ -432,6 +480,18 @@ class NativeActivity:ComponentActivity() {
                                 alpha = 1f - progress
                             }
                             compositingStrategy = CompositingStrategy.Auto
+                        }
+                        // Subdue text at the window edge without flattening the actual dock backdrop.
+                        .drawWithCache {
+                            val paper = colors.bg
+                            val floor = Brush.verticalGradient(
+                                0f to paper.copy(alpha = 0f),
+                                .31f to paper.copy(alpha = .16f),
+                                .74f to paper.copy(alpha = .64f),
+                                1f to paper,
+                                endY = (104.dp.toPx()).coerceAtLeast(1f),
+                            )
+                            onDrawBehind { drawRect(floor) }
                         }
                         .nativeSheetBackground(sheets)
                         .then(if(calendarOpen||retractBottomNavigation) Modifier.clearAndSetSemantics {} else Modifier)) {
@@ -457,7 +517,7 @@ class NativeActivity:ComponentActivity() {
                         }
                     }
                 }
-                if(ready) {
+                if(ready && !BuildConfig.LOCAL_PREVIEW) {
                     val onMeTab = route=="me" || route.startsWith("me:") || route=="import" || route=="medical"
                     NativeUpdatePrompt(
                         store = store,
@@ -466,26 +526,39 @@ class NativeActivity:ComponentActivity() {
                             !barSuppressor.suppressed && !onMeTab,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .offset { IntOffset(0, (88.dp.toPx() * navRetract.coerceIn(0f, 1f)).roundToInt()) }
+                            .offset { IntOffset(0, (88.dp.toPx() * navRetract.value.coerceIn(0f, 1f)).roundToInt()) }
                             .padding(start = 12.dp, end = 12.dp, bottom = (104 + bottom).dp)
                             .nativeSheetBackground(sheets),
                     )
                 }
-                NativeHomeAnnouncement(store,ready&&!needsWelcome&&!connect&&route=="today"&&!ime&&!calendarOpen,sheets.entries.isEmpty())
+                if (!BuildConfig.LOCAL_PREVIEW) {
+                    NativeHomeAnnouncement(store,ready&&!needsWelcome&&!connect&&route=="today"&&!ime&&!calendarOpen,sheets.entries.isEmpty())
+                }
                 // Keep calendar composer BEFORE NativeSheetHost so system sheets/dialogs always
                 // stay above it in z-order and BackHandler priority.
                 AnimatedVisibility(
                     calendarOpen&&!s.preview,
-                    enter=if(reduced) EnterTransition.None else slideInVertically(tween(320, easing = FastOutSlowInEasing)){ -it/12 }+fadeIn(tween(180)),
-                    exit=if(reduced) ExitTransition.None else slideOutVertically(tween(220, easing = FastOutSlowInEasing)){ -it/12 }+fadeOut(tween(180)),
+                    enter=EnterTransition.None,
+                    exit=ExitTransition.None,
+                    label="calendar-composer",
                 ) {
+                    // The scrim covers the window throughout. Only the form moves.
+                    val presence = transition.animateFloat(transitionSpec = {
+                        when {
+                            reduced -> snap()
+                            targetState == EnterExitState.Visible ->
+                                tween(236, easing = CubicBezierEasing(.18f,.80f,.26f,1f))
+                            else -> tween(170, easing = CubicBezierEasing(.35f,0f,.6f,1f))
+                        }
+                    }, label = "calendar-presence") { if (it == EnterExitState.Visible) 1f else 0f }
                     Box(Modifier.fillMaxSize().blockInactiveLayer(inactive = !calendarOpen)) {
                         CompositionLocalProvider(LocalNativeBackdrop provides base) {
                             key(calendarDraft) {
                                 NativeCalendarComposer(
                                     store = store,
                                     s = s,
-                                    inputBackdrop = combined,
+                                    inputBackdrop = base,
+                                    presence = presence,
                                     initialDraft = calendarDraft,
                                     active = calendarOpen && sheets.entries.isEmpty(),
                                 ) {

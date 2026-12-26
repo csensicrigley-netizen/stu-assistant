@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.Capsule
+import com.stuassistant.app.BuildConfig
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.liquidGlassThemeProgress
@@ -89,6 +90,10 @@ fun NativeMeScreen(
     initialPanel: String = "main",
     rootResetTick: Int = 0,
 ) {
+    if (BuildConfig.LOCAL_PREVIEW) {
+        PreviewPersonalScreen(store, s, onNavigate)
+        return
+    }
     val c = LocalNativeColors.current
     val tones = currentNativeSemanticTones()
     val reduced = LocalLiquidGlassReducedMotion.current
@@ -1166,8 +1171,14 @@ internal fun NativeFeedbackSettings(store: NativeStore, s: NativeState) {
 }
 
 @Composable
-private fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
+internal fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
+    if (BuildConfig.LOCAL_PREVIEW) {
+        PreviewPaletteSwatches(selectedKey, onSelect)
+        return
+    }
     val c = LocalNativeColors.current
+    val compact = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f ||
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
     val progress = liquidGlassThemeProgress()
     val reduced = LocalLiquidGlassReducedMotion.current
     Column(
@@ -1207,9 +1218,9 @@ private fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
                                 selected = active
                                 contentDescription = "${option.label}（${option.subtitle}）"
                             }
-                            .padding(horizontal = 11.dp, vertical = 10.dp),
+                            .padding(horizontal = if (compact) 8.dp else 11.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp),
                     ) {
                         Box(
                             Modifier
@@ -1229,7 +1240,7 @@ private fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             NText(option.label, 14, bold = true, maxLines = 1, softWrap = false)
-                            NText(option.subtitle, 11, muted = true, maxLines = 1, softWrap = false)
+                            if (!compact) NText(option.subtitle, 11, muted = true, maxLines = 1, softWrap = false)
                         }
                         Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
                             if (active) {

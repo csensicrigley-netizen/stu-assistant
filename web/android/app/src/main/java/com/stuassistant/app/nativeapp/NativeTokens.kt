@@ -103,7 +103,7 @@ fun nativeColors(dark: Boolean, palette: String): NativeColors {
             brand = accent.dark,
             danger = ok(.72, .16, 28),
             border = ok(.305, .020, 265),
-            onBrand = Color.White,
+            onBrand = ok(.16, .022, 265),
         )
     } else {
         NativeColors(

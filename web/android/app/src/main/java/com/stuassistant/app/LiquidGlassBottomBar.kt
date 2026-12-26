@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -36,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.stuassistant.app.glass.LiquidBottomTab
+import com.stuassistant.app.glass.LiquidTabMagnification
 import com.stuassistant.app.glass.LocalLiquidBottomTabAccentPass
 import com.stuassistant.app.glass.LocalLiquidGlassAccentColor
 import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
@@ -94,6 +96,11 @@ fun LiquidGlassBottomBar(
         { index -> latestState.tabs.getOrNull(index)?.let { latestOnSelect(it.key) } }
     }
     val sharedProgress = LocalLiquidGlassThemeProgress.current
+    // Preserve the full two-character labels in the fixed-height five-way dock.
+    // Only the dock's small labels are constrained, never the destination content.
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val navTextSize = minOf(11.5f, 16.5f / fontScale)
+    val badgeTextSize = minOf(9.5f, 12f / fontScale)
     val progress = sharedProgress ?: if (state.dark) 1f else 0f
     val targetTokens = remember(state.dark, state.palette) { nativeColors(state.dark, state.palette) }
     val tokens = if (sharedProgress != null) LocalNativeColors.current else targetTokens
@@ -150,8 +157,8 @@ fun LiquidGlassBottomBar(
                             style = TextStyle(
                                 color = tabColor,
                                 fontFamily = NativeFontFamily,
-                                fontSize = 11.5.sp,
-                                lineHeight = 14.sp,
+                                fontSize = navTextSize.sp,
+                                lineHeight = (navTextSize * 1.22f).sp,
                                 fontWeight = if (activeGlyph) FontWeight.SemiBold else FontWeight.Medium,
                                 platformStyle = PlatformTextStyle(includeFontPadding = false),
                                 lineHeightStyle = LineHeightStyle(
@@ -169,11 +176,13 @@ fun LiquidGlassBottomBar(
                             content = tabContent,
                         )
                     } else {
-                        LiquidBottomTab(
-                            onClick = { latestOnSelect(tab.key) },
-                            modifier = tabModifier,
-                            content = tabContent,
-                        )
+                        LiquidTabMagnification(index) {
+                            LiquidBottomTab(
+                                onClick = { latestOnSelect(tab.key) },
+                                modifier = tabModifier,
+                                content = tabContent,
+                            )
+                        }
                     }
                 }
             }
@@ -210,8 +219,8 @@ fun LiquidGlassBottomBar(
                                         style = TextStyle(
                                             color = Color.White,
                                             fontFamily = NativeFontFamily,
-                                            fontSize = 9.5.sp,
-                                            lineHeight = 11.sp,
+                                            fontSize = badgeTextSize.sp,
+                                            lineHeight = (badgeTextSize * 1.22f).sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFeatureSettings = "tnum",
                                             platformStyle = PlatformTextStyle(includeFontPadding = false),

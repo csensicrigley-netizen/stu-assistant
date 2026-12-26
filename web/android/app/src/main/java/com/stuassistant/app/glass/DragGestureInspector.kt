@@ -29,6 +29,32 @@ internal enum class DragLockDecision {
     ABORT_VERTICAL,
 }
 
+internal data class TabRelease(val index: Int, val velocityTabsPerSec: Float)
+
+/** Keep one coordinate system for DOWN, MOVE and UP even if a second pointer takes over. */
+internal class TabDragOrigin(
+    private val pointerX: Float,
+    private val startSelectedIndex: Int,
+    private val paddingStartPx: Float,
+    private val contentWidthPx: Float,
+    private val tabsCount: Int,
+    private val isLtr: Boolean,
+) {
+    val startedOnSelected = TabDragMath.tabIndexForX(
+        pointerX, paddingStartPx, contentWidthPx, tabsCount, isLtr,
+    ) == startSelectedIndex
+
+    // A prior tap may have changed the route while the lens is still several tabs away.
+    // Keep the normal direct grab, including large first MOVE samples, once it arrives.
+    fun canTrackImmediately(lensPosition: Float): Boolean =
+        startedOnSelected && abs(lensPosition - startSelectedIndex) <= TabDragMath.DWELL_JITTER_TOLERANCE_TABS
+
+    fun positionAt(totalDx: Float): Float = TabDragMath.dragPositionForTabBar(
+        startedOnSelected, startSelectedIndex, totalDx, pointerX + totalDx,
+        paddingStartPx, contentWidthPx, tabsCount, isLtr,
+    )
+}
+
 /**
  * Hysteretic tab-crossing detent + stationary dwell-commit state machine shared by Liquid Glass
  * and Modern tab bars. Kept pure Kotlin so 120–240 Hz sweeps and micro-jitter dwells can be
@@ -51,6 +77,8 @@ internal class TabScrubSession(
         private set
 
     private var anchorDragPos: Float = clampedStart.toFloat()
+    private var lastDragPos: Float = anchorDragPos
+    private var lastMotionDelta: Float = 0f
     private var anchorTabIndex: Int = clampedStart
     private var anchorTimeMs: Long = 0L
     private var active: Boolean = false
@@ -67,6 +95,8 @@ internal class TabScrubSession(
         active = true
         val clamped = clampPos(initialDragPos)
         val rounded = clamped.roundToInt().coerceIn(0, maxIndex)
+        lastDragPos = clamped
+        lastMotionDelta = 0f
         anchorDragPos = clamped
         anchorTabIndex = rounded
         anchorTimeMs = uptimeMillis
@@ -86,7 +116,10 @@ internal class TabScrubSession(
         if (!active || tabsCount <= 1) return false
         val clamped = clampPos(dragPos)
         val rounded = clamped.roundToInt().coerceIn(0, maxIndex)
-        if (rounded != anchorTabIndex || abs(clamped - anchorDragPos) > dwellJitterToleranceTabs) {
+        lastDragPos = clamped
+        val delta = clamped - anchorDragPos
+        if (abs(delta) > dwellJitterToleranceTabs) lastMotionDelta = delta
+        if (rounded != anchorTabIndex || abs(delta) > dwellJitterToleranceTabs) {
             anchorDragPos = clamped
             anchorTabIndex = rounded
             anchorTimeMs = uptimeMillis
@@ -122,6 +155,39 @@ internal class TabScrubSession(
         lastCommittedIndex = committed
         return committed
     }
+
+    /**
+     * VelocityTracker has no clock while the finger is still. Use the same meaningful-motion
+     * anchor as dwell, so vertical drift and sub-threshold jitter cannot revive a stale flick.
+     * UP can carry a final displacement; use it for hit testing without refreshing that clock.
+     */
+    fun release(
+        uptimeMillis: Long,
+        dragPosition: Float,
+        velocityPxPerSec: Float,
+        totalDx: Float,
+        tabWidthPx: Float,
+        isLtr: Boolean,
+        reducedMotion: Boolean,
+    ): TabRelease {
+        val position = if (dragPosition.isFinite()) clampPos(dragPosition) else lastDragPos
+        val velocity = TabDragMath.logicalVelocityTabsPerSec(velocityPxPerSec, tabWidthPx, isLtr)
+        val finalDelta = position - lastDragPos
+        // A very recent reversal can still have a tracker estimate pointing the old way.
+        val motion = if (abs(finalDelta) > dwellJitterToleranceTabs) finalDelta else lastMotionDelta
+        val reversed = motion * velocity < 0f
+        val outward = (position == 0f && velocity < 0f) || (position == maxIndex.toFloat() && velocity > 0f)
+        val fresh = active && (uptimeMillis - anchorTimeMs) in 0L until TabDragMath.RELEASE_IDLE_MILLIS
+        active = false
+        if (!fresh || reversed || outward || !velocity.isFinite() || !totalDx.isFinite() || !dragPosition.isFinite()) {
+            return TabRelease(position.roundToInt(), 0f)
+        }
+        val index = TabDragMath.resolveDragTargetIndex(
+            position, velocityPxPerSec, totalDx, tabWidthPx, tabsCount, isLtr,
+        )
+        // Reduced motion changes the spring only. A deliberate flick selects the same tab.
+        return TabRelease(index, if (reducedMotion) 0f else velocity)
+    }
 }
 
 /**
@@ -131,10 +197,26 @@ internal class TabScrubSession(
 internal object TabDragMath {
     const val FLICK_VELOCITY_TABS_PER_SEC: Float = 2.0f
     const val VELOCITY_PROJECTION_SECONDS: Float = 0.085f
+    const val RELEASE_IDLE_MILLIS: Long = 50L
     const val DWELL_COMMIT_MILLIS: Long = 115L
     const val DWELL_JITTER_TOLERANCE_TABS: Float = 0.04f
     const val DWELL_COMMIT_ZONE_HALF_WIDTH: Float = 0.38f
     const val SCRUB_TICK_HYSTERESIS_TABS: Float = 0.055f
+
+    /** A horizontal lens stretches in the direction of travel equally in LTR and RTL. */
+    fun lensStretch(velocityInSpans: Float): Float {
+        if (!velocityInSpans.isFinite()) return 1f
+        val speed = velocityInSpans.coerceIn(-20f, 20f)
+        val squared = speed * speed
+        return 1f + 0.2f * squared / (squared + 9f)
+    }
+
+    /** Lift the glyph under the moving lens. At the rim it meets the regular icon scale. */
+    fun accentScale(index: Int, lensPosition: Float, pressProgress: Float): Float {
+        if (!lensPosition.isFinite() || !pressProgress.isFinite()) return 1f
+        val t = (1f - abs(lensPosition - index) / 0.65f).coerceIn(0f, 1f)
+        return 1f + 0.2f * pressProgress.coerceIn(0f, 1f) * t * t * (3f - 2f * t)
+    }
 
     fun evaluateHorizontalLock(
         totalDx: Float,

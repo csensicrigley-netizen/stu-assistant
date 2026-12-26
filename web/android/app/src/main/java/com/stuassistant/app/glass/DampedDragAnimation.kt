@@ -27,6 +27,26 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.sqrt
+
+private const val VALUE_SPRING_STIFFNESS = 1000f
+private val valueSpringOmega = sqrt(VALUE_SPRING_STIFFNESS)
+
+/**
+ * For a critically damped spring the error is (x + (v + omega*x)*t) * exp(-omega*t).
+ * Keep incoming momentum toward the destination, up to the speed that reaches it
+ * without crossing it. Retargeting right at a tab centre must leave the lens there.
+ */
+internal fun monotonicSpringVelocity(
+    current: Float,
+    target: Float,
+    velocity: Float,
+    omega: Float = valueSpringOmega,
+): Float {
+    val limit = (target - current) * omega
+    if (!limit.isFinite() || !velocity.isFinite()) return 0f
+    return velocity.coerceIn(minOf(0f, limit), maxOf(0f, limit))
+}
 
 /**
  * Pure, deterministic continuous drag integrator shared by Liquid Glass and Modern tab/slider kernels.
@@ -94,7 +114,7 @@ internal class ContinuousDragKernel(
             catchUpOffsetVel = 0f
         } else {
             catchUpOffset = initialOffset
-            catchUpOffsetVel = 0f
+            catchUpOffsetVel = monotonicSpringVelocity(currentValue, targetValue, safeVel, catchUpOmega)
         }
     }
 
@@ -123,8 +143,13 @@ internal class ContinuousDragKernel(
         if (lockedOneToOne) {
             next = target
         } else {
-            val x0 = catchUpOffset
-            val v0 = catchUpOffsetVel
+            // When the finger doubles back during catch-up, the old offset can be larger
+            // than the remaining gap. Shorten both terms together to keep the decay phase
+            // without projecting the lens backwards, away from the finger.
+            val remaining = abs(prev - target)
+            val shrink = if (remaining < abs(catchUpOffset)) remaining / abs(catchUpOffset) else 1f
+            val x0 = catchUpOffset * shrink
+            val v0 = catchUpOffsetVel * shrink
             val w = catchUpOmega
             val decay = exp((-w * dt).toDouble()).toFloat()
             val term = v0 + w * x0
@@ -174,10 +199,11 @@ class DampedDragAnimation(
     val onDragCancelled: DampedDragAnimation.() -> Unit,
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
     val lockHorizontalAxis: Boolean = true,
+    private val preventSettleOvershoot: Boolean = false,
 ) {
 
     private val valueAnimationSpec =
-        if (reducedMotion) snap<Float>() else spring(1f, 1000f, visibilityThreshold)
+        if (reducedMotion) snap<Float>() else spring(1f, VALUE_SPRING_STIFFNESS, visibilityThreshold)
     private val pressProgressAnimationSpec =
         if (reducedMotion) snap<Float>() else spring(1f, 1000f, 0.001f)
     private val scaleXAnimationSpec =
@@ -250,7 +276,9 @@ class DampedDragAnimation(
     fun press() {
         releaseJob?.cancel()
         releaseJob = null
-        pressJob?.cancel()
+        // A second tap can interrupt the wait for the travelling lens. Keep the
+        // ongoing lift and its velocity until release() actually starts lowering it.
+        if (pressJob != null) return
         pressJob = animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
             launch { scaleXAnimation.animateTo(pressedScale, scaleXAnimationSpec) }
@@ -290,9 +318,9 @@ class DampedDragAnimation(
     ) {
         val target = initialDragValue.coerceIn(valueRange)
         _targetValue = target
+        val liveVel = if (dragActive) dragKernel.valueVelocityPerSec else valueAnimation.velocity
         valueJob?.cancel()
         valueJob = null
-        val liveVel = if (dragActive) dragKernel.valueVelocityPerSec else valueAnimation.velocity
         dragKernel.beginDrag(
             currentAnimatedValue = valueAnimation.value,
             initialTarget = target,
@@ -393,7 +421,12 @@ class DampedDragAnimation(
             dragActive -> dragKernel.valueVelocityPerSec
             else -> valueAnimation.velocity
         }
-        return if (raw.isFinite()) raw.coerceIn(-maxReleaseVelocity, maxReleaseVelocity) else 0f
+        val bounded = if (raw.isFinite()) raw.coerceIn(-maxReleaseVelocity, maxReleaseVelocity) else 0f
+        return if (preventSettleOvershoot) {
+            monotonicSpringVelocity(valueAnimation.value, _targetValue, bounded)
+        } else {
+            bounded
+        }
     }
 
     private fun stopDragLoop() {

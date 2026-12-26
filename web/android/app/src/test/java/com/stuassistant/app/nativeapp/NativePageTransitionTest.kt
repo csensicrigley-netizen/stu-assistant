@@ -10,6 +10,35 @@ import org.junit.Test
 
 class NativePageTransitionTest {
 
+    @Test fun memoryPressureDropsOnlyDormantTabsWhileMotionKeepsItsLayers() {
+        var host = initialWarmTabHostState(NativePageRoute("today", "home"))
+        for (name in listOf("week", "items", "campus", "me")) {
+            host = prewarmPrimaryTab(host, NativePageRoute(name, "home"))
+        }
+        assertEquals(5, host.slots.size)
+        val moving = reduceWarmTabHost(host, NativePageRoute("items:school", "home"),
+            reducedMotion = false, activeVisual = PageVisual.Rest, exitingVisual = null)
+        val trimmed = trimWarmTabs(moving)
+        assertTrue(trimmed.transitionPlan === moving.transitionPlan)
+        assertEquals(setOf("today", "items"), trimmed.slots.map { it.screenKey }.toSet())
+        val resting = trimWarmTabs(settleWarmTabHostAll(trimmed))
+        assertEquals("items:school", resting.slots.single().route.route)
+        assertTrue(trimWarmTabs(resting) === resting)
+    }
+
+    @Test fun constrainedNavigationNeverRetainsAnUnusedTab() {
+        var host = initialWarmTabHostState(NativePageRoute("today", "home"))
+        val names = listOf("week", "items:inbox", "campus:calendar", "me", "import", "today")
+        repeat(300) { index ->
+            val target = NativePageRoute(names[index % names.size], "calendar")
+            host = trimWarmTabs(reduceWarmTabHost(host, target, reducedMotion = index % 3 == 1,
+                activeVisual = PageVisual.Rest, exitingVisual = null))
+            assertTrue(host.slots.size <= 2)
+            host = trimWarmTabs(settleWarmTabHostAll(host))
+            assertEquals(target.screenKey, host.slots.single().screenKey)
+        }
+    }
+
     private fun idlePlan(route: String, campusView: String = "home"): PageTransitionPlan =
         PageTransitionPlan(
             active = PageSlotDescriptor(
@@ -367,14 +396,14 @@ class NativePageTransitionTest {
     @Test
     fun staggeredPrewarm_prioritizesNearestNeighborsAndPausesDuringTransitions() {
         var host = initialWarmTabHostState(NativePageRoute("items", "home"))
-        // Starting from `items` (index 2), nearest neighbors are `week` (1) & `campus` (3), then `today` (0) & `me` (4).
+        // Entering items should warm its two neighbors, not eagerly instantiate every tab.
         val order = mutableListOf<String>()
         while (true) {
             val next = nextPrewarmPrimaryRoute(host, defaultCampusView = "notices") ?: break
             order += next.screenKey
             host = prewarmPrimaryTab(host, next)
         }
-        assertEquals(listOf("week", "campus", "today", "me"), order)
+        assertEquals(listOf("week", "campus"), order)
         assertEquals("notices", host.warmPrimaryRoutes.getValue("campus").campusView)
         assertNull(nextPrewarmPrimaryRoute(host))
 
@@ -395,6 +424,24 @@ class NativePageTransitionTest {
             NativePageRoute("medical", "home"),
         )
         assertFalse("medical" in unchanged.warmPrimaryRoutes)
+    }
+
+    @Test
+    fun prewarm_stopsAtOneNeighborOnLaunchAndResumesAfterNavigation() {
+        val launch = initialWarmTabHostState(NativePageRoute("today", "home"))
+        val warm = prewarmPrimaryTab(launch, requireNotNull(nextPrewarmPrimaryRoute(launch)))
+        assertEquals(setOf("today", "week"), warm.warmPrimaryRoutes.keys)
+        assertNull(nextPrewarmPrimaryRoute(warm))
+        val week = reduceWarmTabHost(
+            previous = warm,
+            target = NativePageRoute("week", "home"),
+            reducedMotion = true,
+            activeVisual = PageVisual.Rest,
+            exitingVisual = null,
+        )
+        assertEquals("items", nextPrewarmPrimaryRoute(week)?.screenKey)
+        assertTrue("today" in week.warmPrimaryRoutes)
+        assertNull(nextPrewarmPrimaryRoute(initialWarmTabHostState(NativePageRoute("import", "home"))))
     }
 
     @Test

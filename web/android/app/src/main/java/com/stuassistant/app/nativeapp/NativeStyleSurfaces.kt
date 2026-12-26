@@ -86,6 +86,7 @@ import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.glass.SliderDragValue
 import com.stuassistant.app.glass.TabDragMath
+import com.stuassistant.app.glass.TabDragOrigin
 import com.stuassistant.app.glass.TabScrubSession
 import com.stuassistant.app.glass.liquidGlassThemeProgress
 import com.stuassistant.app.glass.performTabScrubHapticTick
@@ -260,15 +261,15 @@ internal fun NativeStyledTabs(
                         val startSelected = (pendingCommittedIndex ?: latestSelected)
                             .coerceIn(0, count - 1)
                         pendingCommittedIndex = null
-                        val downTab = TabDragMath.tabIndexForX(
+                        val origin = TabDragOrigin(
                             pointerX = downX,
+                            startSelectedIndex = startSelected,
                             paddingStartPx = paddingPx,
                             contentWidthPx = contentWidthPx,
                             tabsCount = count,
                             isLtr = isLtr,
                         )
-                        val startedOnSelected = downTab == startSelected
-                        var dragPos = startSelected.toFloat()
+                        val startedOnSelected = origin.startedOnSelected
                         val velocityTracker = VelocityTracker()
                         velocityTracker.addPosition(down.uptimeMillis, Offset(downX, 0f))
 
@@ -302,27 +303,18 @@ internal fun NativeStyledTabs(
                                         change.consume()
                                         dwellJob?.cancel()
                                         dwellJob = null
-                                        val velocityX = velocityTracker.calculateVelocity().x
-                                        val target = TabDragMath.resolveDragTargetIndex(
-                                            dragPosition = dragPos,
-                                            velocityPxPerSec = velocityX,
-                                            totalDx = totalDx,
-                                            tabWidthPx = tabWidthPx,
-                                            tabsCount = count,
-                                            isLtr = isLtr,
-                                        )
-                                        val pointerVelTabs = TabDragMath.logicalVelocityTabsPerSec(
-                                            velocityPxPerSec = velocityX,
+                                        val releaseDx = (change.position.x - downX).takeIf { it.isFinite() } ?: totalDx
+                                        val release = scrubSession.release(
+                                            uptimeMillis = change.uptimeMillis,
+                                            dragPosition = origin.positionAt(releaseDx),
+                                            velocityPxPerSec = velocityTracker.calculateVelocity().x,
+                                            totalDx = releaseDx,
                                             tabWidthPx = tabWidthPx,
                                             isLtr = isLtr,
+                                            reducedMotion = reduced,
                                         )
-                                        val handoffVel = if (reduced) {
-                                            0f
-                                        } else if (pointerVelTabs.isFinite() && abs(pointerVelTabs) > 0.05f) {
-                                            pointerVelTabs.coerceIn(-maxReleaseVel, maxReleaseVel)
-                                        } else {
-                                            dragKernel.valueVelocityPerSec.coerceIn(-maxReleaseVel, maxReleaseVel)
-                                        }
+                                        val target = release.index
+                                        val handoffVel = release.velocityTabsPerSec.coerceIn(-maxReleaseVel, maxReleaseVel)
                                         val targetFloat = target.toFloat()
                                         val effectiveCommitted = (pendingCommittedIndex ?: latestSelected)
                                             .coerceIn(0, count - 1)
@@ -436,16 +428,7 @@ internal fun NativeStyledTabs(
                                         }
                                         DragLockDecision.LOCK_HORIZONTAL -> {
                                             lockedHorizontal = true
-                                            dragPos = TabDragMath.dragPositionForTabBar(
-                                                startedOnSelected = startedOnSelected,
-                                                startSelectedIndex = startSelected,
-                                                totalDx = totalDx,
-                                                pointerX = change.position.x,
-                                                paddingStartPx = paddingPx,
-                                                contentWidthPx = contentWidthPx,
-                                                tabsCount = count,
-                                                isLtr = isLtr,
-                                            )
+                                            val dragPos = origin.positionAt(totalDx)
                                             indicatorJob?.cancel()
                                             dragKernel.beginDrag(
                                                 currentAnimatedValue = indicatorAnim.value,
@@ -534,16 +517,7 @@ internal fun NativeStyledTabs(
                                     }
                                 } else {
                                     change.consume()
-                                    dragPos = TabDragMath.dragPositionForTabBar(
-                                        startedOnSelected = startedOnSelected,
-                                        startSelectedIndex = startSelected,
-                                        totalDx = totalDx,
-                                        pointerX = change.position.x,
-                                        paddingStartPx = paddingPx,
-                                        contentWidthPx = contentWidthPx,
-                                        tabsCount = count,
-                                        isLtr = isLtr,
-                                    )
+                                    val dragPos = origin.positionAt(totalDx)
                                     indicatorTarget = dragPos
                                     dragKernel.updateTarget(dragPos)
                                     dragWakeChannel.trySend(Unit)

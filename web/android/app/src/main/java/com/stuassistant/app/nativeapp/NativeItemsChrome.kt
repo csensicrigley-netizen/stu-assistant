@@ -268,10 +268,27 @@ internal fun ItemsLiquidPillButton(
     )
 }
 
-/** Compact 3-segment Kyant Liquid Glass scope control (`日程 / 待安排 N / 作业 N`) matching V4.8 proportions. */
+/** The sticky controls and their scrolling viewport must reserve the same line boxes. */
+internal class ItemsHeaderMetrics(fontScale: Float) {
+    private val scale = fontScale.coerceAtLeast(1f)
+    val titleHeight = maxOf(48f, 28f * scale + 4f).dp
+    val actionHeight = maxOf(42f, 16f * scale + 12f).dp
+    // Reserve room even for a three-digit badge, independent of changing counts.
+    fun scopeHeight(width: Dp) = if (width < (74f + 189f * scale).dp) {
+        (30f * scale + 12f).dp
+    } else maxOf(42f, 16f * scale + 16f).dp
+    // Weekday, day of month, 5dp status dots and clear space inside the rounded ends.
+    val weekHeight = maxOf(48f, ceil(32f * scale) + 12f).dp
+    val columnHeight = maxOf(24f, ceil(14f * scale) + 8f).dp
+    fun dateRowHeight(width: Dp): Dp =
+        if (width < (224f + 164f * scale).dp) maxOf(38f, 16f * scale + 10f).dp else 0.dp
+}
+
+/** Compact 3-segment Kyant Liquid Glass scope control (`日程 / 待安排 N / 作业 N`). */
 @Composable
 internal fun ItemsLiquidScopeBar(
     backdrop: Backdrop,
+    railHeight: Dp,
     currentScope: String,
     inboxCount: Int,
     schoolCount: Int,
@@ -348,7 +365,7 @@ internal fun ItemsLiquidScopeBar(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(38.dp)
+                .height(railHeight)
                 .then(highlight.gestureModifier)
                 .then(damped.modifier),
         ) {
@@ -410,7 +427,10 @@ internal fun ItemsLiquidScopeBar(
             ) {
                 labels.forEach { (key, label, count) ->
                     val on = key == currentScope
-                    Row(
+                    val countText = if (count > 99) "99+" else count.toString()
+                    val stackCount = railHeight >= (30f * density.fontScale.coerceAtLeast(1f) + 12f).dp &&
+                        segWidthPx < with(density) { (63f * fontScale + 12f).dp.toPx() }
+                    Box(
                         Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -431,34 +451,20 @@ internal fun ItemsLiquidScopeBar(
                                 selected = on
                                 contentDescription = if (count > 0) "$label $count" else label
                             },
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
+                        contentAlignment = Alignment.Center,
                     ) {
-                        BasicText(
-                            label,
-                            maxLines = 1,
-                            softWrap = false,
-                            style = nativeTextStyle(
-                                color = if (on) c.ink else c.muted,
-                                sizeSp = 13f,
-                                lineHeightSp = 16f,
-                                weight = FontWeight.Bold,
-                            ),
-                        )
-                        if (count > 0) {
-                            BasicText(
-                                count.toString(),
-                                maxLines = 1,
-                                softWrap = false,
-                                style = nativeTextStyle(
-                                    color = if (on) c.brand else c.muted.copy(alpha = 0.78f),
-                                    sizeSp = 11.5f,
-                                    lineHeightSp = 14f,
-                                    weight = FontWeight.Bold,
-                                    tabularNums = true,
-                                ),
+                        val contents: @Composable () -> Unit = {
+                            BasicText(label, maxLines = 1, softWrap = false,
+                                style = nativeTextStyle(if (on) c.ink else c.muted, 13f, 16f, FontWeight.Bold))
+                            if (count > 0) BasicText(
+                                countText, maxLines = 1, softWrap = false,
+                                style = nativeTextStyle(if (on) c.brand else c.muted.copy(alpha = .78f),
+                                    11.5f, 14f, FontWeight.Bold, tabularNums = true),
                             )
                         }
+                        if (stackCount) Column(horizontalAlignment = Alignment.CenterHorizontally) { contents() }
+                        else Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically) { contents() }
                     }
                 }
             }
@@ -662,8 +668,9 @@ internal fun ItemsMonthDrawer(
                 ) {
                     BasicText(
                         "${centerYear}年 ${centerMonth ?: ""}月" + (pos?.let { " · 第${it.week}周" } ?: ""),
-                        maxLines = 1,
-                        softWrap = false,
+                        modifier = Modifier.weight(1f).padding(end = 4.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         style = nativeTextStyle(c.ink, 12.5f, 16f, FontWeight.Bold, tabularNums = true),
                     )
                     Box(
@@ -681,7 +688,7 @@ internal fun ItemsMonthDrawer(
                     }
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.width(28.dp), contentAlignment = Alignment.Center) {
+                    Box(Modifier.width(34.dp), contentAlignment = Alignment.Center) {
                         BasicText("周", style = nativeTextStyle(c.muted, 10.5f, 14f, FontWeight.Bold))
                     }
                     listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
@@ -697,14 +704,14 @@ internal fun ItemsMonthDrawer(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier
-                                .width(28.dp)
-                                .height(32.dp)
+                                .width(34.dp)
+                                .heightIn(min = 36.dp)
                                 .clip(RoundedRectangle(8.dp))
                                 .clickable { tick(); onPickDay(wDays.first()) },
                             contentAlignment = Alignment.Center,
                         ) {
                             BasicText(
-                                wkPos?.let { "${it.week}周" } ?: "${wkIdx + 1}",
+                                wkPos?.week?.toString() ?: "${wkIdx + 1}",
                                 maxLines = 1,
                                 softWrap = false,
                                 style = nativeTextStyle(
@@ -732,7 +739,7 @@ internal fun ItemsMonthDrawer(
                             Column(
                                 Modifier
                                     .weight(1f)
-                                    .height(33.dp)
+                                    .heightIn(min = 36.dp)
                                     .padding(1.dp)
                                     .clip(RoundedRectangle(10.dp))
                                     .background(cellBg)
@@ -786,6 +793,7 @@ internal fun ItemsMonthDrawer(
 /** Shared date strip with a single mode transition and a separate settled-date fill. */
 @Composable
 internal fun ItemsWeekStrip(
+    cellHeight: Dp,
     dateWindow: ItemsDateWindow,
     displayWeek: Int,
     isGrid: Boolean,
@@ -842,7 +850,7 @@ internal fun ItemsWeekStrip(
         Modifier
             .fillMaxWidth()
             .padding(top = 12.dp)
-            .height(48.dp)
+            .height(cellHeight)
             .padding(horizontal = lerpFloat(16f, 10f, gridBlend).dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -853,14 +861,14 @@ internal fun ItemsWeekStrip(
                 label = "scale-chev",
             )
             Box(
-                Modifier.width((38f * gridBlend).dp).height(48.dp).clipToBounds(),
+                Modifier.width((44f * gridBlend).dp).height(cellHeight).clipToBounds(),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Column(
                     Modifier
                         .wrapContentWidth(Alignment.Start, unbounded = true)
-                        .width(34.dp)
-                        .height(46.dp)
+                        .width(40.dp)
+                        .height(cellHeight - 2.dp)
                         .graphicsLayer { alpha = gridBlend }
                         .clip(RoundedRectangle(14.dp))
                         .background(c.brand.copy(alpha = if (dark) 0.20f else 0.13f))
@@ -900,7 +908,7 @@ internal fun ItemsWeekStrip(
         BoxWithConstraints(
             Modifier
                 .weight(1f)
-                .height(48.dp)
+                .height(cellHeight)
                 .pointerInput(dateWindow.dates.first(), isGrid) {
                     val slop = viewConfiguration.touchSlop
                     awaitEachGesture {
@@ -971,7 +979,7 @@ internal fun ItemsWeekStrip(
                 Modifier
                     .offset { IntOffset(indLeft.roundToInt(), 0) }
                     .width(with(density) { indWidth.toDp() })
-                    .height(48.dp)
+                    .height(cellHeight)
                     .shadow((6f * solidFill).dp, indShape, ambientColor = c.brand.copy(0.45f), spotColor = c.brand.copy(0.45f))
                     .clip(indShape)
                     .background(indBg)
@@ -1062,6 +1070,7 @@ internal fun ItemsWeekStrip(
 /** Synchronized 22dp sticky column date headers (`周一 16 / 周二 17`) shown in 3D/5D calendar views. */
 @Composable
 internal fun ItemsGridColumnSubHeader(
+    rowHeight: Dp,
     dateWindow: ItemsDateWindow,
     calOffset: Float,
     calColsF: Float,
@@ -1071,12 +1080,11 @@ internal fun ItemsGridColumnSubHeader(
     val c = LocalNativeColors.current
     val tick = nSelectionFeedback()
     val density = LocalDensity.current
-    val compact = calColsF >= 4f
 
     Row(
         Modifier
             .fillMaxWidth()
-            .height(22.dp)
+            .height(rowHeight)
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1102,10 +1110,11 @@ internal fun ItemsGridColumnSubHeader(
                 val parsed = runCatching { LocalDate.parse(date) }.getOrNull()
                 val wd = (parsed?.dayOfWeek?.value ?: ((idx % 7) + 1)) - 1
                 val dom = parsed?.dayOfMonth ?: 1
-                val label = if (compact) {
-                    "${listOf("一", "二", "三", "四", "五", "六", "日")[wd]} $dom"
-                } else {
-                    "${listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")[wd]} $dom"
+                val weekday = "一二三四五六日"[wd]
+                val label = when {
+                    colWidthDp < (29f * density.fontScale).dp -> dom.toString()
+                    colWidthDp < (40f * density.fontScale).dp -> "$weekday $dom"
+                    else -> "周$weekday $dom"
                 }
                 val active = date == focusedDate
                 val xPx = (idx - calOffset) * stridePx
@@ -1114,6 +1123,7 @@ internal fun ItemsGridColumnSubHeader(
                         .graphicsLayer { translationX = xPx }
                         .width(colWidthDp)
                         .fillMaxHeight()
+                        .semantics { contentDescription = "${AcademicClock.monthDay(date)} 周$weekday" }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -1197,7 +1207,7 @@ internal fun ItemsUndoToast(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(48.dp)
+                .height(maxOf(48f, 16f * LocalDensity.current.fontScale + 20f).dp)
                 .shadow(10.dp, shape, ambientColor = Color.Black.copy(alpha = 0.22f))
                 .drawBackdrop(
                     backdrop = backdrop,
@@ -1251,14 +1261,14 @@ internal fun ItemsUndoToast(
                 if (current.hasUndo && current.onUndo != null) {
                     Box(
                         Modifier
-                            .height(32.dp)
+                            .heightIn(min = 38.dp)
                             .clip(RoundedRectangle(11.dp))
                             .background(c.brand.copy(alpha = if (dark) 0.24f else 0.14f))
                             .clickable(role = Role.Button) {
                                 utilHaptic()
                                 onUndoClicked(current)
                             }
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         BasicText(
@@ -1308,37 +1318,37 @@ private fun slideInToastEnter() =
 private fun slideOutToastExit() =
     androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 } + scaleOut(tween(160), targetScale = 0.97f)
 
-/** Floating circular Kyant Liquid Glass `+` FAB with optional unsaved-draft dot. */
+/** Keep the add action in the toolbar, outside the scrolling cards and grid hit targets. */
 @Composable
-internal fun ItemsFloatingAddButton(
+private fun ItemsAddButton(
     visible: Boolean,
     hasDraft: Boolean,
     backdrop: Backdrop,
+    diameter: Dp,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val c = LocalNativeColors.current
     val reduced = LocalLiquidGlassReducedMotion.current
     AnimatedVisibility(
         visible = visible,
-        modifier = modifier,
+        modifier = Modifier.size(diameter),
         enter = if (reduced) EnterTransition.None else scaleIn(spring(0.62f, 520f), initialScale = 0.72f) + fadeIn(tween(180)),
         exit = if (reduced) ExitTransition.None else scaleOut(tween(140), targetScale = 0.72f) + fadeOut(tween(140)),
     ) {
-        Box(Modifier.size(54.dp)) {
+        Box(Modifier.size(diameter)) {
             ItemsLiquidIconButton(
                 backdrop = backdrop,
                 contentDescriptionText = "记一件事",
                 onClick = onClick,
-                size = 54.dp,
+                size = diameter,
                 tint = c.brand,
                 surfaceColor = c.brand.copy(alpha = 0.80f),
                 haptic = NativeButtonHaptic.Submit,
                 modifier = Modifier
-                    .shadow(10.dp, CircleShape, ambientColor = c.brand.copy(alpha = 0.35f), spotColor = c.brand.copy(alpha = 0.35f))
+                    .shadow(5.dp, CircleShape, ambientColor = c.brand.copy(alpha = 0.25f), spotColor = c.brand.copy(alpha = 0.25f))
                     .testTag("items-fab"),
             ) {
-                NativeIcon("plus", c.onBrand, size = 24.dp, strokeWidth = 2.4f)
+                NativeIcon("plus", c.onBrand, size = 21.dp, strokeWidth = 2.4f)
             }
             if (hasDraft) {
                 Box(
@@ -1358,12 +1368,18 @@ internal fun ItemsFloatingAddButton(
 /**
  * Sticky Liquid Glass header containing:
  * Titlebar (`事项` + Month/Teaching-Week pill + `今` button + Grid/List toggle + `学业` push pill),
- * 3-segment Scope Bar (`日程 / 待安排 / 作业`), unified 7-day Week Strip, optional 22dp column strip,
+ * 3-segment Scope Bar (`日程 / 待安排 / 作业`), unified 7-day Week Strip, optional column strip,
  * and collapsible Month Teaching-Week drawer.
  */
 @Composable
 internal fun ItemsTopHeader(
     backdrop: Backdrop,
+    metrics: ItemsHeaderMetrics,
+    scopeHeight: Dp,
+    dateRowHeight: Dp,
+    showAdd: Boolean,
+    hasQuickDraft: Boolean,
+    onAdd: () -> Unit,
     dateWindow: ItemsDateWindow,
     scope: String,
     isGrid: Boolean,
@@ -1435,17 +1451,105 @@ internal fun ItemsTopHeader(
                 }
                 .statusBarsPadding(),
         ) {
+            val stackedDate = dateRowHeight > 0.dp
+            val dateActions: @Composable RowScope.() -> Unit = {
+                val chevRot by animateFloatAsState(
+                    if (monthOpen && onSched) 180f else 0f,
+                    if (reduced) snap() else spring(0.65f, 520f),
+                    label = "month-chev",
+                )
+                Row(
+                    Modifier
+                        .heightIn(min = 38.dp)
+                        .clip(Capsule())
+                        .background(
+                            if (monthOpen && onSched) c.brand.copy(alpha = if (dark) 0.24f else 0.14f)
+                            else Color.Transparent,
+                        )
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = when {
+                                !onSched -> "回到今天的日程"
+                                monthOpen -> "收起月历"
+                                else -> "展开月历"
+                            },
+                        ) {
+                            tick()
+                            if (!onSched) {
+                                onSelectScope("schedule")
+                                onGoToday()
+                            } else {
+                                onToggleMonthDrawer()
+                            }
+                        }
+                        .padding(horizontal = if (stackedDate) 8.dp else 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    CalendarCounter(
+                        label = monthLabel,
+                        order = AcademicClock.dayStart(centerDate),
+                        style = nativeTextStyle(
+                            color = if (monthOpen && onSched) c.brand else c.muted,
+                            sizeSp = 12.5f,
+                            lineHeightSp = 16f,
+                            weight = FontWeight.Bold,
+                            tabularNums = true,
+                        ),
+                        duration = 260,
+                    )
+                    if (onSched) {
+                        NativeIcon(
+                            "chevron-down",
+                            color = if (monthOpen) c.brand else c.muted,
+                            size = 12.dp,
+                            strokeWidth = 2.4f,
+                            modifier = Modifier.graphicsLayer { rotationZ = chevRot },
+                        )
+                    }
+                }
+                AnimatedVisibility(
+                    visible = !todayVisible,
+                    enter = if (reduced) EnterTransition.None else expandHorizontally(spring(0.84f, 480f)) + scaleIn(tween(180), initialScale = 0.75f) + fadeIn(tween(160)),
+                    exit = if (reduced) ExitTransition.None else shrinkHorizontally(tween(160)) + scaleOut(tween(140), targetScale = 0.75f) + fadeOut(tween(140)),
+                ) {
+                    Box(
+                        Modifier
+                            .heightIn(min = 34.dp)
+                            .defaultMinSize(minWidth = if (stackedDate) 48.dp else 32.dp)
+                            .clip(RoundedRectangle(8.dp))
+                            .background(c.brand.copy(alpha = if (dark) 0.24f else 0.14f))
+                            .clickable(role = Role.Button) {
+                                tick()
+                                onGoToday()
+                            }
+                            .padding(horizontal = 6.dp)
+                            .testTag("items-today-pill")
+                            .semantics { contentDescription = "回到今天" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            if (stackedDate) "今天" else "今",
+                            maxLines = 1,
+                            softWrap = false,
+                            style = nativeTextStyle(c.brand, 11.5f, 14f, FontWeight.Bold),
+                        )
+                    }
+                }
+            }
+
             // Titlebar row
             Row(
                 Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .height(44.dp)
+                    .height(metrics.titleHeight)
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1456,88 +1560,17 @@ internal fun ItemsTopHeader(
                         modifier = Modifier.semantics { heading() },
                         style = nativeTextStyle(c.ink, 23f, 28f, FontWeight.Bold),
                     )
-                    val chevRot by animateFloatAsState(
-                        if (monthOpen && onSched) 180f else 0f,
-                        if (reduced) snap() else spring(0.65f, 520f),
-                        label = "month-chev",
-                    )
-                    Row(
-                        Modifier
-                            .height(28.dp)
-                            .clip(Capsule())
-                            .background(
-                                if (monthOpen && onSched) c.brand.copy(alpha = if (dark) 0.24f else 0.14f)
-                                else Color.Transparent,
-                            )
-                            .clickable(role = Role.Button) {
-                                tick()
-                                if (!onSched) {
-                                    onSelectScope("schedule")
-                                    onGoToday()
-                                } else {
-                                    onToggleMonthDrawer()
-                                }
-                            }
-                            .padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                    ) {
-                        CalendarCounter(
-                            label = monthLabel,
-                            order = AcademicClock.dayStart(centerDate),
-                            style = nativeTextStyle(
-                                color = if (monthOpen && onSched) c.brand else c.muted,
-                                sizeSp = 12.5f,
-                                lineHeightSp = 16f,
-                                weight = FontWeight.Bold,
-                                tabularNums = true,
-                            ),
-                            duration = 260,
-                        )
-                        if (onSched) {
-                            NativeIcon(
-                                "chevron-down",
-                                color = if (monthOpen) c.brand else c.muted,
-                                size = 12.dp,
-                                strokeWidth = 2.4f,
-                                modifier = Modifier.graphicsLayer { rotationZ = chevRot },
-                            )
-                        }
-                    }
-                    AnimatedVisibility(
-                        visible = !todayVisible,
-                        enter = if (reduced) EnterTransition.None else expandHorizontally(spring(0.84f, 480f)) + scaleIn(tween(180), initialScale = 0.75f) + fadeIn(tween(160)),
-                        exit = if (reduced) ExitTransition.None else shrinkHorizontally(tween(160)) + scaleOut(tween(140), targetScale = 0.75f) + fadeOut(tween(140)),
-                    ) {
-                        Box(
-                            Modifier
-                                .height(24.dp)
-                                .defaultMinSize(minWidth = 26.dp)
-                                .clip(RoundedRectangle(8.dp))
-                                .background(c.brand.copy(alpha = if (dark) 0.24f else 0.14f))
-                                .clickable(role = Role.Button) {
-                                    tick()
-                                    onGoToday()
-                                }
-                                .padding(horizontal = 6.dp)
-                                .testTag("items-today-pill")
-                                .semantics { contentDescription = "回到今天" },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            BasicText(
-                                "今",
-                                maxLines = 1,
-                                softWrap = false,
-                                style = nativeTextStyle(c.brand, 11.5f, 14f, FontWeight.Bold),
-                            )
-                        }
-                    }
+                    if (!stackedDate) dateActions()
                 }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    // Preserve the other buttons' positions as the editor opens and closes.
+                    Box(Modifier.size(metrics.actionHeight)) {
+                        ItemsAddButton(showAdd, hasQuickDraft, backdrop, metrics.actionHeight, onAdd)
+                    }
                     AnimatedVisibility(
                         visible = onSched,
                         enter = if (reduced) EnterTransition.None else expandHorizontally(spring(0.84f, 480f)) + scaleIn(tween(180), initialScale = 0.75f) + fadeIn(tween(160)),
@@ -1547,7 +1580,7 @@ internal fun ItemsTopHeader(
                             backdrop = backdrop,
                             contentDescriptionText = "切换清单与日历",
                             onClick = onToggleView,
-                            size = 38.dp,
+                            size = metrics.actionHeight,
                             surfaceColor = if (isGrid) c.brand.copy(alpha = if (dark) 0.24f else 0.16f) else null,
                             modifier = Modifier.testTag("items-view-toggle"),
                         ) {
@@ -1573,6 +1606,8 @@ internal fun ItemsTopHeader(
                         backdrop = backdrop,
                         contentDescriptionText = "查看考试与成绩",
                         onClick = onOpenAcademic,
+                        height = metrics.actionHeight,
+                        horizontalPadding = 10.dp,
                         modifier = Modifier.testTag("items-academic-btn"),
                     ) {
                         NativeIcon("academic", c.ink, size = 15.dp, strokeWidth = 2.0f)
@@ -1585,11 +1620,20 @@ internal fun ItemsTopHeader(
                     }
                 }
             }
+            if (stackedDate) {
+                Row(
+                    Modifier.fillMaxWidth().height(dateRowHeight).padding(start = 8.dp, end = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    content = dateActions,
+                )
+            }
 
             // 3-Segment Liquid Glass Scope Bar
             Box(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
                 ItemsLiquidScopeBar(
                     backdrop = backdrop,
+                    railHeight = scopeHeight,
                     currentScope = scope,
                     inboxCount = inboxCount,
                     schoolCount = schoolCount,
@@ -1604,6 +1648,7 @@ internal fun ItemsTopHeader(
                 exit = if (reduced) ExitTransition.None else shrinkVertically(tween(160)) + fadeOut(tween(140)),
             ) {
                 ItemsWeekStrip(
+                    cellHeight = metrics.weekHeight,
                     dateWindow = dateWindow,
                     displayWeek = dispWeekIdx,
                     isGrid = isGrid,
@@ -1629,7 +1674,7 @@ internal fun ItemsTopHeader(
                 )
             }
 
-            // Subtle hairline + optional 22dp Column Sub-Header in 3D/5D
+            // Subtle hairline + optional column labels in 3D/5D
             AnimatedVisibility(
                 visible = showColSub,
                 enter = if (reduced) EnterTransition.None else expandVertically(spring(0.86f, 480f)) + fadeIn(tween(160)),
@@ -1637,6 +1682,7 @@ internal fun ItemsTopHeader(
             ) {
                 Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
                     ItemsGridColumnSubHeader(
+                        rowHeight = metrics.columnHeight,
                         dateWindow = dateWindow,
                         calOffset = calOffset,
                         calColsF = calColsF,

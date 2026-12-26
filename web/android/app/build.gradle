@@ -15,6 +15,7 @@ android {
     compileSdk = rootProject.ext.compileSdkVersion
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_21
@@ -36,6 +37,7 @@ android {
         }
     }
     defaultConfig {
+        buildConfigField 'boolean', 'LOCAL_PREVIEW', 'false'
         applicationId "com.stuassistant.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
@@ -62,6 +64,16 @@ android {
             if (signingFile.exists()) {
                 signingConfig signingConfigs.release
             }
+        }
+        // Standalone, offline sandbox. Never uses the product signing configuration or data.
+        preview {
+            initWith release
+            applicationIdSuffix '.preview'
+            versionNameSuffix '-preview.2'
+            buildConfigField 'boolean', 'LOCAL_PREVIEW', 'true'
+            signingConfig signingConfigs.debug
+            debuggable false
+            matchingFallbacks = ['release']
         }
         // Full app for local verification; can coexist with the maintainer's release.
         haptics {
@@ -105,6 +117,38 @@ android {
         }
     }
 }
+
+// AGP source sets are additive. Give the offline variant a filtered source root
+// so both the compiler and lint see the same code, without notification senders.
+def previewSources = layout.buildDirectory.dir("previewSources")
+def preparePreviewSources = tasks.register("preparePreviewSources", Sync) {
+    into(previewSources)
+    from("src/main/assets") {
+        into("assets")
+        include "native-preview.json", "licenses/**"
+    }
+    from("src/main/java") {
+        into("java")
+        exclude "com/stuassistant/app/liveprobe/**",
+                "com/stuassistant/app/LiveWindowPlugin.java",
+                "com/stuassistant/app/MainActivity.java"
+    }
+}
+// Keep the existing internal diagnostic components on builds that support them.
+['release', 'haptics'].each { type ->
+    android.sourceSets.getByName(type).manifest.srcFile('src/notificationComponents/AndroidManifest.xml')
+}
+android.sourceSets.main.assets.setSrcDirs([])
+android.sourceSets.main.java.setSrcDirs([])
+android.sourceSets.main.kotlin.setSrcDirs(['src/main/kotlin'])
+android.buildTypes.each { type ->
+    def sources = android.sourceSets.getByName(type.name)
+    def root = type.name == "preview" ? previewSources.get().dir("java").asFile : "src/main/java"
+    sources.assets.srcDir(type.name == "preview" ? previewSources.get().dir("assets").asFile : "src/main/assets")
+    sources.java.srcDir(root)
+    sources.kotlin.srcDir(root)
+}
+tasks.matching { it.name == "prePreviewBuild" }.configureEach { dependsOn(preparePreviewSources) }
 
 // Probe versions are not product releases and never advance the web/update feed.
 // Preserve delivered probe identities/codes while the product version evolves.

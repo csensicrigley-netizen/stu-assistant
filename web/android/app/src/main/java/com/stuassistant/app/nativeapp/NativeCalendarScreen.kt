@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.Color
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
@@ -34,27 +35,33 @@ internal val LocalCalendarComposer = staticCompositionLocalOf<(CalendarComposerD
  */
 @Composable
 internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List<JSONObject>, selected: Int,
-    existing: List<CalendarMark>, doc: AcademicTimetableDoc?, onEdit: (Int, String, Long, Long?) -> Unit, onSelect: (Int) -> Unit, onPrecise: (CalendarMark) -> Unit) {
+    existing: List<CalendarMark>, doc: AcademicTimetableDoc?, onEdit: (Int, String, Long, Long?) -> Unit,
+    onSelect: (Int) -> Unit, onPrecise: (CalendarMark) -> Unit,
+    onGesture: (Boolean) -> Unit = {}, focusRevision: Int = 0,
+) {
     val colors = LocalNativeColors.current
     val themeProgress = liquidGlassThemeProgress()
     val density = LocalDensity.current
     val reduced = com.stuassistant.app.glass.LocalLiquidGlassReducedMotion.current
     val blockShape = remember { RoundedRectangle(12.dp) }
     val scrollTick = nSelectionFeedback()
-    var windowStart by remember { mutableFloatStateOf(8f*60) }
-    var windowMinutes by remember { mutableFloatStateOf(360f) }
+    val compact = LocalConfiguration.current.screenWidthDp / density.fontScale < 348f
+    val lanes = remember(compact) { CalendarLanes(compact) }
+    val currentMarks = remember(drafts) { calendarMarks(drafts) }
+    // Begin on the relevant hour. Never pan from 08:00 while opening an afternoon draft.
+    val initial = remember { calendarWindow(currentMarks.firstOrNull { it.item == selected }) }
+    var windowStart by remember { mutableFloatStateOf(initial.first) }
+    var windowMinutes by remember { mutableFloatStateOf(initial.second) }
     var gesturing by remember { mutableStateOf(false) }
-    val displayedStart by animateFloatAsState(windowStart, if (gesturing) snap() else tween(220, easing = FastOutSlowInEasing), label = "calendar-hour-window")
+    val displayedStart by animateFloatAsState(windowStart, if (gesturing || reduced) snap() else tween(220, easing = FastOutSlowInEasing), label = "calendar-hour-window")
     var keepWindowForSelection by remember { mutableStateOf<Int?>(null) }
     val currentSelected by rememberUpdatedState(selected)
-    val currentMarks = calendarMarks(drafts)
-    LaunchedEffect(selected) {
+    LaunchedEffect(selected, focusRevision) {
         if (keepWindowForSelection == selected) { keepWindowForSelection = null; return@LaunchedEffect }
         currentMarks.firstOrNull { it.item == selected }?.let { mark ->
-            val duration = ((mark.end ?: mark.start)-mark.start)/60000f
-            windowMinutes = (duration+240).coerceIn(360f,1440f)
-            val center = AcademicClock.moment(mark.start).minutes + duration/2
-            windowStart = (center-windowMinutes/2).coerceIn(0f,1440f-windowMinutes)
+            val window = calendarWindow(mark)
+            windowStart = window.first
+            windowMinutes = window.second
         }
     }
     Column(Modifier.fillMaxSize()) {
@@ -77,17 +84,19 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
         }
         AnimatedContent(day, Modifier.weight(1f).fillMaxWidth().clipToBounds(), transitionSpec = {
             val sign = if (targetState > initialState) 1 else -1
-            (slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { sign*it/3 }+fadeIn(tween(220))) togetherWith
+            if (reduced) EnterTransition.None togetherWith ExitTransition.None
+            else (slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { sign*it/3 }+fadeIn(tween(220))) togetherWith
                 (slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { -sign*it/3 }+fadeOut(tween(220)))
         }, label = "calendar-three-days") { date ->
             val centerDay = AcademicClock.dayStart(date)
             val dates = (-1..1).map { AcademicClock.addDays(date,it) }
-            val all = existing + currentMarks + dates.flatMap { d ->
+            val visibleDates = if (compact) listOf(date) else dates
+            val all = existing + currentMarks + visibleDates.flatMap { d ->
                 val midnight = AcademicClock.dayStart(d)
                 AcademicTimetable.planFor(doc,d).blocks.map { CalendarMark("course-$d-${it.key}",it.course.title,
                     midnight+it.startMin*60000L,midnight+it.endMin*60000L,source="course") }
             }
-            val naturalSlots = dates.flatMap { calendarDaySlots(all, AcademicClock.dayStart(it)) }
+            val naturalSlots = visibleDates.flatMap { calendarDaySlots(all, AcademicClock.dayStart(it)) }
             var heldColumns by remember(date) { mutableStateOf<Map<String,Pair<Int,Int>>>(emptyMap()) }
             val slots = naturalSlots.map { slot -> heldColumns[slot.mark.key]?.let { slot.copy(column=it.first,columns=it.second) } ?: slot }
                 .sortedBy { if(it.mark.item == selected) 2 else if(it.mark.item >= 0) 1 else 0 }
@@ -95,21 +104,22 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .height(42.dp)
+                        .heightIn(min = 48.dp)
                         .ergonomicHorizontalSwipe(
                             onSwipePrevious = { onDay(AcademicClock.addDays(date, -1)) },
                             onSwipeNext = { onDay(AcademicClock.addDays(date, 1)) },
                         )
-                        .padding(start=52.dp,end=12.dp),
+                        .padding(start=if(compact) 12.dp else 52.dp,end=12.dp),
                     verticalAlignment=Alignment.CenterVertically,
                 ) {
                     dates.forEach { d ->
                         val chosen = d == date
-                        Row(Modifier.weight(1f).fillMaxHeight().clickable { if(!chosen) { scrollTick(); onDay(d) } },
+                        Row(Modifier.weight(1f).heightIn(min = 48.dp).clickable { if(!chosen) { scrollTick(); onDay(d) } },
                             horizontalArrangement=Arrangement.Center, verticalAlignment=Alignment.CenterVertically) {
                             NText(AcademicClock.weekdayText(AcademicClock.weekday(d)),11,muted=true)
                             Spacer(Modifier.width(5.dp))
-                            Box(Modifier.size(26.dp).clip(CircleShape).background(if(chosen)colors.brand else Color.Transparent), contentAlignment=Alignment.Center) {
+                            Box(Modifier.size(with(density) { 23.sp.toDp().coerceAtLeast(28.dp) }).clip(CircleShape)
+                                .background(if(chosen)colors.brand else Color.Transparent), contentAlignment=Alignment.Center) {
                                 CalendarCounter(d.takeLast(2).toInt().toString(),AcademicClock.dayStart(d),
                                     TextStyle(color=if(chosen)colors.onBrand else colors.ink,fontSize=14.sp,fontFamily=NativeFontFamily,fontWeight=androidx.compose.ui.text.font.FontWeight.SemiBold))
                             }
@@ -122,23 +132,24 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                     val track = rememberLayerBackdrop()
                     val width = constraints.maxWidth.toFloat()
                     val height = constraints.maxHeight.toFloat()
-                    val gutter = with(density) { 52.dp.toPx() }
-                    val dayWidth = (width-gutter-with(density){12.dp.toPx()})/3
-                    val boxes = calendarBoxes(slots,centerDay,displayedStart,windowMinutes,width,height,density.density)
+                    val gutter = with(density) { lanes.gutterDp.dp.toPx() }
+                    val dayWidth = lanes.width(width, density.density)
+                    val boxes = calendarBoxes(slots,centerDay,displayedStart,windowMinutes,width,height,density.density,lanes)
                     val hourPixels = height*60/windowMinutes
                     val major = when { hourPixels >= with(density){40.dp.toPx()} -> 60; hourPixels >= with(density){20.dp.toPx()} -> 120; else -> 240 }
-                    Box(Modifier.fillMaxSize().calendarGestures(date,slots,
-                        viewport={windowStart to windowMinutes}, updateViewport={start,minutes->windowStart=start;windowMinutes=minutes},
+                    Box(Modifier.fillMaxSize().calendarGestures(date,slots,lanes,
+                        viewport={displayedStart to windowMinutes}, updateViewport={start,minutes->windowStart=start;windowMinutes=minutes},
                         active={isActive->
                             if(isActive)heldColumns=naturalSlots.associate{it.mark.key to (it.column to it.columns)}
                             else heldColumns=emptyMap()
                             gesturing=isActive
+                            onGesture(isActive)
                         },onEdit=onEdit,
                         selectByDrag={index->keepWindowForSelection=index.takeIf{it!=currentSelected};onSelect(index)},
                         onTap={onSelect(it.item);onPrecise(it)},onCreate={onEdit(selected,"schedule",it,null)},onScrollTick=scrollTick)
                         .layerBackdrop(track)) {
                         Canvas(Modifier.fillMaxSize()) {
-                            for(column in 0..3) {
+                            for(column in 0..lanes.count) {
                                 val x=gutter+column*dayWidth
                                 drawLine(colors.ink.copy(alpha=.07f),androidx.compose.ui.geometry.Offset(x,0f),androidx.compose.ui.geometry.Offset(x,height),1.dp.toPx())
                             }
@@ -151,7 +162,7 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                         }
                         for(minute in 0..1440 step major) {
                             val y=(minute-displayedStart)/windowMinutes*height
-                            if(y in -20f..(height+20)) Box(Modifier.offset{IntOffset(0,(y-7.dp.toPx()).roundToInt())}.width(46.dp),contentAlignment=Alignment.CenterEnd) {
+                            if(y in -20f..(height+20)) Box(Modifier.offset{IntOffset(0,(y-6.5.sp.toPx()).roundToInt())}.width((lanes.gutterDp - 5f).dp),contentAlignment=Alignment.CenterEnd) {
                                 BasicText(AcademicClock.clock(minute),maxLines=1,softWrap=false,style=nativeTextStyle(color=colors.muted,sizeSp=10f,lineHeightSp=13f,tabularNums=true))
                             }
                         }
@@ -187,11 +198,15 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                                         .clip(blockShape).background(Brush.verticalGradient(if(editable)listOf(tint.copy(alpha=if(focused).89f else .65f),tint.copy(alpha=if(focused)1f else .80f))
                                             else listOf(tint.copy(alpha=.15f),tint.copy(alpha=.23f))))
                                         .border(1.dp,if(editable)colors.onBrand.copy(alpha=.2f)else tint.copy(alpha=.18f),blockShape)) {
-                                        Column(Modifier.fillMaxSize().padding(horizontal=7.dp,vertical=8.dp),verticalArrangement=Arrangement.Center) {
+                                        val titleLine = with(density) { 15.sp.toPx() }
+                                        val room = rect.height - with(density) { 16.dp.toPx() }
+                                        val showClock = room >= titleLine * 2.9f && rect.width >= with(density) { 43.sp.toPx() + 14.dp.toPx() }
+                                        val lines = if (room >= titleLine * (if (showClock) 3.15f else 2f)) 2 else 1
+                                        Column(Modifier.fillMaxSize().padding(horizontal=7.dp,vertical=if (room >= titleLine) 8.dp else 4.dp),verticalArrangement=Arrangement.Center) {
                                             BasicText(mark.title,style=nativeTextStyle(color=if(editable)colors.onBrand else colors.ink,sizeSp=11f,lineHeightSp=15f,
                                                 weight=if(focused)androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal),
-                                                maxLines=if(rect.height>=with(density){68.dp.toPx()})2 else 1,overflow=TextOverflow.Ellipsis)
-                                            if(rect.height>=with(density){68.dp.toPx()}) {
+                                                maxLines=lines,overflow=TextOverflow.Ellipsis)
+                                            if(showClock) {
                                                 Spacer(Modifier.height(3.dp))
                                                 CalendarCounter(AcademicClock.clockAt(mark.start),mark.start,TextStyle(color=if(editable)colors.onBrand.copy(alpha=.8f)else colors.muted,fontSize=10.sp,fontFamily=NativeFontFamily))
                                             }
@@ -222,7 +237,7 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
     var start by remember(mark.key) { mutableStateOf(AcademicClock.clockAt(mark.start)) }
     var end by remember(mark.key) { mutableStateOf(mark.end?.let(AcademicClock::clockAt).orEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.semantics(mergeDescendants = true) { contentDescription = "精确日期" }) {
             NField("日期", date, { date = it; error = null }, placeholder = "2026-11-02")
         }
