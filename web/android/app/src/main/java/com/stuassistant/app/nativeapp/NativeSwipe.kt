@@ -237,11 +237,13 @@ internal fun <T> NativeDirectionalContent(
         val prev = state.committedOrder as Comparable<Any>
         nextDirection = if (prev.compareTo(targetOrder as Any) <= 0) 1f else -1f
         nextGeneration = state.generation + 1
+        val startOffsetDp: Float
+        val startAlpha: Float
         if (reduced || !pageVisible || !state.wasPageVisible) {
             nextAnimating = false
             nextInitialVelDp = 0f
-            nextOffsetAnim = Animatable(0f)
-            nextAlphaAnim = Animatable(1f)
+            startOffsetDp = 0f
+            startAlpha = 1f
         } else {
             val (liveOffsetDp, liveVelDp, liveAlpha) = Snapshot.withoutReadObservation {
                 if (state.animating) {
@@ -254,8 +256,6 @@ internal fun <T> NativeDirectionalContent(
                     Triple(0f, 0f, 1f)
                 }
             }
-            val startOffsetDp: Float
-            val startAlpha: Float
             if (state.animating) {
                 if (nextDirection == state.lastDirection) {
                     startOffsetDp = nextDirection * maxOf(abs(liveOffsetDp), 9f).coerceAtMost(DIRECTIONAL_STEP_DISTANCE_DP)
@@ -273,9 +273,10 @@ internal fun <T> NativeDirectionalContent(
                 startAlpha = 0.82f
             }
             nextAnimating = true
-            nextOffsetAnim = Animatable(startOffsetDp)
-            nextAlphaAnim = Animatable(startAlpha)
         }
+        // Each transition owns its animatables until SideEffect commits them to state.
+        nextOffsetAnim = remember(nextGeneration) { Animatable(startOffsetDp) }
+        nextAlphaAnim = remember(nextGeneration) { Animatable(startAlpha) }
     } else {
         nextDirection = state.lastDirection
         nextGeneration = state.generation
