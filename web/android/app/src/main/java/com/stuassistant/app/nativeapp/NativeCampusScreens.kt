@@ -38,7 +38,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -108,7 +110,7 @@ fun NativeCampusScreen(
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().selectableGroup(),
-                horizontalArrangement = if (BuildConfig.LOCAL_PREVIEW) Arrangement.Start else Arrangement.spacedBy(24.dp),
+                horizontalArrangement = Arrangement.Start,
             ) {
                 tabs.forEach { (key, label) ->
                     val selected = section == key
@@ -131,7 +133,7 @@ fun NativeCampusScreen(
                         label = "campus-tab-bar-scale",
                     )
                     Column(
-                        (if (BuildConfig.LOCAL_PREVIEW) Modifier.weight(1f) else Modifier)
+                        Modifier.weight(1f)
                             .nativeScale(tabScale)
                             .selectable(
                                 selected = selected,
@@ -144,7 +146,7 @@ fun NativeCampusScreen(
                                     selectSection(key)
                                 }
                             }
-                            .then(if (BuildConfig.LOCAL_PREVIEW) Modifier.heightIn(min = 48.dp) else Modifier)
+                            .heightIn(min = 48.dp)
                             .padding(vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
@@ -207,6 +209,7 @@ fun NativeCampusScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CampusHome(
     s: NativeState,
@@ -217,7 +220,6 @@ private fun CampusHome(
 ) {
     val c = LocalNativeColors.current
     val context = LocalContext.current
-    val reduced = LocalLiquidGlassReducedMotion.current
     if (BuildConfig.LOCAL_PREVIEW) {
         val latest = remember(s.notices) {
             s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs }.take(2)
@@ -225,7 +227,8 @@ private fun CampusHome(
         CampusPreviewOverview(now, latest, onSelectSection)
         return
     }
-    CampusServices(s, now, showAllServices, onToggleAllServices, onSelectSection)
+    CampusOverviewHeader(now, onSelectSection)
+    CampusServices(s, showAllServices, onToggleAllServices, onSelectSection)
 
     val notices = remember(s.notices) { s.notices.map(AcademicRecords::notice).take(3) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -234,7 +237,7 @@ private fun CampusHome(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NText("校园新鲜事", 19, bold = true)
+            NText("校园新鲜事", 17, bold = true, modifier = Modifier.weight(1f))
             NButton(
                 label = "全部通知",
                 onClick = { onSelectSection("notices") },
@@ -267,14 +270,14 @@ private fun CampusHome(
                             .padding(vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
+                        FlowRow(
                             Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            NTag(AcademicRecords.source(notice.source), c.brand)
+                            NTag(AcademicRecords.source(notice.source), c.brand, modifier = Modifier.align(Alignment.CenterVertically))
                             if (notice.publishedRaw.isNotEmpty()) {
-                                NText(notice.publishedRaw, 12, muted = true, tabularNums = true, maxLines = 1, softWrap = false)
+                                NText(notice.publishedRaw, 12, muted = true, tabularNums = true, modifier = Modifier.align(Alignment.CenterVertically))
                             }
                         }
                         NText(notice.title, 15, bold = true, maxLines = 2)
@@ -288,16 +291,15 @@ private fun CampusHome(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CampusServices(
     s: NativeState,
-    now: AcademicMoment,
     showAllServices: Boolean,
     onToggleAllServices: () -> Unit,
     onSelectSection: (String) -> Unit,
 ) {
     val c = LocalNativeColors.current
-    val tones = currentNativeSemanticTones()
     val reduced = LocalLiquidGlassReducedMotion.current
     val context = LocalContext.current
 
@@ -314,7 +316,7 @@ private fun CampusServices(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            NText("常用服务", 19, bold = true)
+            NText("常用服务", 17, bold = true, modifier = Modifier.weight(1f))
             NButton(
                 label = if (showAllServices) "收起" else "全部服务",
                 onClick = onToggleAllServices,
@@ -322,9 +324,12 @@ private fun CampusServices(
             )
         }
         Column(Modifier.fillMaxWidth()) {
-            Row(
+            val fourCellWidth = (LocalConfiguration.current.screenWidthDp.coerceAtMost(600) - 66) / 4f
+            FlowRow(
                 Modifier.fillMaxWidth(),
+                maxItemsInEachRow = if (fourCellWidth >= 56f * LocalDensity.current.fontScale) 4 else 2,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 quickServices.forEach { (label, icon, action) ->
                     val tileInteraction = remember { MutableInteractionSource() }
@@ -353,7 +358,7 @@ private fun CampusServices(
                         ) {
                             NativeIcon(icon, c.brand, size = 24.dp, strokeWidth = 1.95f)
                         }
-                        NText(label, 13, bold = true, maxLines = 1, softWrap = false)
+                        NText(label, 13, bold = true, align = TextAlign.Center)
                     }
                 }
             }
@@ -365,77 +370,6 @@ private fun CampusServices(
                 Box(Modifier.fillMaxWidth().padding(top = 14.dp)) {
                     CampusEntrances(s.campusNetwork)
                 }
-            }
-        }
-    }
-
-    val pos = AcademicCalendar.position(now.date)
-    val term = pos?.term ?: AcademicCalendar.currentOrNext(now.date)
-    val weekText = pos?.week?.let { "第 $it 周" } ?: term.label
-
-    Row(
-        Modifier.fillMaxWidth().height(IntrinsicSize.Min),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        val lifeInteraction = remember { MutableInteractionSource() }
-        val lifePressed by lifeInteraction.collectIsPressedAsState()
-        val lifeScale = rememberPressScale(lifePressed, NativeMotion.PressCard)
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .nativeScale(lifeScale)
-                .nativeGlassCard(20)
-                .clickable(
-                    interactionSource = lifeInteraction,
-                    indication = null,
-                    role = Role.Button,
-                ) { onSelectSection("life") }
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NIconBadge("bus", c.brand, sizeDp = 38, iconDp = 18)
-                NTag("实时", tones.leaf)
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                NText("生活服务", 16, bold = true, maxLines = 1, softWrap = false)
-                NText("充电桩 · 校车 · 常用入口", 12, muted = true, maxLines = 1, softWrap = false)
-            }
-        }
-
-        val calInteraction = remember { MutableInteractionSource() }
-        val calPressed by calInteraction.collectIsPressedAsState()
-        val calScale = rememberPressScale(calPressed, NativeMotion.PressCard)
-        Column(
-            Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .nativeScale(calScale)
-                .nativeGlassCard(20)
-                .clickable(
-                    interactionSource = calInteraction,
-                    indication = null,
-                    role = Role.Button,
-                ) { onSelectSection("calendar") }
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NIconBadge("calendar", c.brand, sizeDp = 38, iconDp = 18)
-                NTag(weekText, c.brand)
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                NText("学年日历", 16, bold = true, maxLines = 1, softWrap = false)
-                NText("${AcademicClock.monthDay(now.date)} · ${AcademicClock.weekdayText(now.weekday)}", 12, muted = true, maxLines = 1, softWrap = false)
             }
         }
     }

@@ -41,6 +41,15 @@ import java.time.temporal.ChronoUnit
 @Composable
 internal fun CampusPreviewOverview(now: AcademicMoment, latest: List<AcademicNotice>, onSection: (String) -> Unit) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        CampusOverviewHeader(now, onSection)
+        LatestCampusNotices(latest) { onSection("notices") }
+    }
+}
+
+/** The production and offline versions share only the local academic calendar and navigation. */
+@Composable
+internal fun CampusOverviewHeader(now: AcademicMoment, onSection: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SemesterCard(now) { onSection("calendar") }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val slot = (maxWidth - 10.dp) / 2
@@ -51,7 +60,6 @@ internal fun CampusPreviewOverview(now: AcademicMoment, latest: List<AcademicNot
                 OverviewEntry("bell", "通知检索", verticalIcon, Modifier.weight(1f)) { onSection("notices") }
             }
         }
-        LatestCampusNotices(latest) { onSection("notices") }
     }
 }
 

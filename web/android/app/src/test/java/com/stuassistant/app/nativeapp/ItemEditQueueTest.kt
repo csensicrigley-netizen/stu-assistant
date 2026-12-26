@@ -19,6 +19,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ItemEditQueueTest {
+    @Test
+    fun quickDraftOnlyClearsAfterItsOwnSuccessfulWrite() {
+        val draft = QuickDraftSubmission()
+        draft.begin("one")
+        assertFalse(draft.saved("one", success = false))
+        assertFalse(draft.saved("one", success = true))
+        draft.begin("retry")
+        assertTrue(draft.saved("retry", success = true))
+        assertFalse(draft.saved("retry", success = true))
+    }
+
+    @Test
+    fun delayedAcknowledgementCannotDiscardNewInputOrASecondSubmission() {
+        val draft = QuickDraftSubmission()
+        draft.begin("one")
+        draft.resumeEditing()
+        assertFalse(draft.saved("one", success = true))
+        draft.begin("two")
+        draft.begin("three")
+        assertFalse(draft.saved("two", success = true))
+        assertTrue(draft.saved("three", success = true))
+    }
+
     private fun CoroutineScope.queue() = ItemEditQueue(
         scope = this,
         callbacks = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher,

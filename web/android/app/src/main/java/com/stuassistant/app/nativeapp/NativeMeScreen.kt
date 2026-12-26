@@ -39,18 +39,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.kyant.shapes.Capsule
 import com.stuassistant.app.BuildConfig
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
-import com.stuassistant.app.glass.liquidGlassThemeProgress
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -99,7 +98,6 @@ fun NativeMeScreen(
     val reduced = LocalLiquidGlassReducedMotion.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val toggleFeedback = nHapticFeedback("toggle")
     val validPanels = setOf("main", "sources", "appearance", "about")
     var busyAction by remember { mutableStateOf<String?>(null) }
     val busy = busyAction != null
@@ -647,35 +645,7 @@ fun NativeMeScreen(
             }
 
             "appearance" -> {
-                MeSectionHeader("外观", "palette")
-                NCard {
-                    NText("深浅模式", 13, bold = true, muted = true)
-                    NChips(
-                        options = listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色"),
-                        value = s.theme,
-                        onSelect = { store.setAppearance(theme = it) },
-                        haptic = "toggle",
-                    )
-                    NDivider()
-                    NText("界面材质", 13, bold = true, muted = true)
-                    NChips(
-                        options = listOf("glass" to "液态玻璃", "modern" to "简约"),
-                        value = s.style,
-                        onSelect = { store.setAppearance(style = it) },
-                        haptic = "toggle",
-                    )
-                    NDivider()
-                    NText("校园色系", 13, bold = true, muted = true)
-                    NativePaletteGrid(
-                        selectedKey = s.palette,
-                        onSelect = {
-                            if (it != s.palette) {
-                                store.setAppearance(palette = it)
-                                toggleFeedback()
-                            }
-                        },
-                    )
-                }
+                NativeAppearancePreferences(store, s)
                 NativeFeedbackSettings(store, s)
             }
 
@@ -875,7 +845,9 @@ private fun NativeMeOverview(
     val profileInteraction = remember { MutableInteractionSource() }
     val profilePressed by profileInteraction.collectIsPressedAsState()
     val profileScale = rememberPressScale(profilePressed, NativeMotion.PressRow)
-    val avatarShape = RoundedCornerShape(22.dp)
+    val compact = LocalDensity.current.fontScale >= 1.2f ||
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
+    val avatarShape = RoundedCornerShape(if (compact) 16.dp else 20.dp)
 
     Row(
         Modifier
@@ -896,11 +868,11 @@ private fun NativeMeOverview(
             }
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 14.dp),
     ) {
         Box(
             Modifier
-                .size(68.dp)
+                .size(if (compact) 46.dp else 58.dp)
                 .shadow(
                     elevation = 8.dp,
                     shape = avatarShape,
@@ -915,15 +887,14 @@ private fun NativeMeOverview(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            NativeIcon(if (s.preview) "person" else "shield", c.onBrand, size = 30.dp, strokeWidth = 2.0f)
+            NativeIcon(if (s.preview) "person" else "shield", c.onBrand, size = if (compact) 23.dp else 28.dp, strokeWidth = 2.0f)
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             NText(
                 text = headline,
-                size = 20,
+                size = if (compact) 17 else 20,
                 bold = true,
-                maxLines = 1,
-                softWrap = false,
+                maxLines = 2,
             )
             NText(statusText, 13, muted = true, maxLines = 2)
         }
@@ -942,18 +913,21 @@ private fun NativeMeOverview(
     }
     val paletteName = NATIVE_PALETTES.firstOrNull { it.key == s.palette }?.label ?: "海蓝"
     val styleName = if (s.style == "modern") "简约" else "液态玻璃"
+    val sourceStatus = when {
+        s.syncedAt != null && connected -> "${AcademicClock.ago(s.syncedAt)}同步"
+        hasCampusBound || hasMedBound -> "已连接"
+        hasManualTimetable -> "已导入"
+        else -> "未连接"
+    }
+    val versionStatus = if (hasUpdate) "有新版本" else if (appVersion.isNotBlank()) "v$appVersion" else ""
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         NText("我的课表", 14, bold = true, muted = true)
         NCard {
             NRow(
                 title = "课表与账号",
-                trailing = when {
-                    s.syncedAt != null && connected -> "${AcademicClock.ago(s.syncedAt)}同步"
-                    hasCampusBound || hasMedBound -> "已连接"
-                    hasManualTimetable -> "已导入"
-                    else -> "未连接"
-                },
+                subtitle = if (compact) sourceStatus else "",
+                trailing = if (compact) "" else sourceStatus,
                 leadingIcon = "refresh",
                 onClick = { onOpenPanel("sources") },
             )
@@ -966,7 +940,8 @@ private fun NativeMeOverview(
             NDivider()
             NRow(
                 title = "医学院教务",
-                trailing = if (hasMedBound) "已连接" else "",
+                subtitle = if (compact && hasMedBound) "已连接" else "",
+                trailing = if (!compact && hasMedBound) "已连接" else "",
                 leadingIcon = "shield",
                 onClick = { onNavigate("medical") },
             )
@@ -995,7 +970,8 @@ private fun NativeMeOverview(
             NDivider()
             NRow(
                 title = "关于 STU 助手",
-                trailing = if (hasUpdate) "有新版本" else if (appVersion.isNotBlank()) "v$appVersion" else "",
+                subtitle = if (compact) versionStatus else "",
+                trailing = if (compact) "" else versionStatus,
                 leadingIcon = "info",
                 onClick = { onOpenPanel("about") },
             )
@@ -1170,81 +1146,120 @@ internal fun NativeFeedbackSettings(store: NativeStore, s: NativeState) {
     }
 }
 
+/** Shared appearance controls only. Account, sync and updater routes stay in the product shell. */
+@Composable
+internal fun NativeAppearancePreferences(store: NativeStore, s: NativeState) {
+    val c = LocalNativeColors.current
+    val feedback = nHapticFeedback("toggle")
+    val selected = remember(s.palette) { NATIVE_PALETTES.first { it.key == normalizeNativePalette(s.palette) } }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            NText("校园色", 17, bold = true)
+            Spacer(Modifier.width(8.dp))
+            NText(
+                "${selected.label} · ${selected.subtitle}", 13, color = c.brand, bold = true,
+                align = TextAlign.End, modifier = Modifier.weight(1f),
+            )
+        }
+        NativePaletteGrid(selected.key) { key ->
+            if (key != selected.key) {
+                store.setAppearance(palette = key)
+                feedback()
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val compactLabel = (maxWidth - 8.dp) / 3 / LocalDensity.current.fontScale < 76.dp
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            NText("深浅模式", 16, bold = true)
+            NChips(
+                listOf("system" to if (compactLabel) "系统" else "跟随系统", "light" to "浅色", "dark" to "深色"),
+                s.theme, { store.setAppearance(theme = it) }, "toggle",
+            )
+            Spacer(Modifier.height(2.dp))
+            NText("界面材质", 16, bold = true)
+            NChips(
+                listOf("glass" to "液态玻璃", "modern" to "简约"),
+                s.style, { store.setAppearance(style = it) }, "toggle",
+            )
+        }
+    }
+}
+
+/** The touch targets stay stationary as the selected swatch animates inside them. */
 @Composable
 internal fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) {
-    if (BuildConfig.LOCAL_PREVIEW) {
-        PreviewPaletteSwatches(selectedKey, onSelect)
-        return
-    }
     val c = LocalNativeColors.current
-    val compact = androidx.compose.ui.platform.LocalDensity.current.fontScale > 1.15f ||
-        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 360
-    val progress = liquidGlassThemeProgress()
     val reduced = LocalLiquidGlassReducedMotion.current
-    Column(
-        Modifier.fillMaxWidth().selectableGroup(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        NATIVE_PALETTES.chunked(2).forEach { pair ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                pair.forEach { option ->
-                    val active = option.key == selectedKey
-                    val itemScale by animateFloatAsState(
-                        targetValue = if (active) 1f else 0.985f,
-                        animationSpec = if (reduced) snap() else NativeMotion.pop(0.001f),
-                        label = "palette-item-scale",
-                    )
-                    val cardShape = RoundedRectangle(16.dp)
-                    val bgColor = if (active) {
-                        c.brand.copy(alpha = 0.11f + 0.07f * progress)
-                    } else {
-                        c.bg.copy(alpha = 0.65f - 0.10f * progress)
-                    }
-                    Row(
-                        Modifier
-                            .weight(1f)
-                            .heightIn(min = 58.dp)
-                            .graphicsLayer { scaleX = itemScale; scaleY = itemScale }
-                            .clip(cardShape)
-                            .background(bgColor)
-                            .border(if (active) 1.5.dp else 1.dp, if (active) c.brand else c.border, cardShape)
-                            .selectable(
-                                selected = active,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.RadioButton,
-                            ) { onSelect(option.key) }
-                            .semantics {
-                                selected = active
-                                contentDescription = "${option.label}（${option.subtitle}）"
+    BoxWithConstraints(Modifier.fillMaxWidth().selectableGroup()) {
+        val scale = LocalDensity.current.fontScale
+        val columns = if (maxWidth >= maxOf(48.dp, 26.dp * scale) * NATIVE_PALETTES.size) 6 else 3
+        val inline = columns == 3 && maxWidth / columns >= 46.dp + 26.dp * scale
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            NATIVE_PALETTES.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth()) {
+                    row.forEach { option ->
+                        val active = option.key == selectedKey
+                        val source = remember(option.key) { MutableInteractionSource() }
+                        val pressed by source.collectIsPressedAsState()
+                        val beadScale by animateFloatAsState(
+                            targetValue = when {
+                                pressed && !reduced -> .85f
+                                active -> 1f
+                                else -> .93f
+                            },
+                            animationSpec = if (reduced) snap() else NativeMotion.pop(.001f),
+                            label = "campus-color",
+                        )
+                        val bead: @Composable () -> Unit = {
+                            val surface = remember(option.key) {
+                                Brush.linearGradient(
+                                    listOf(
+                                        lerp(option.swatchAccent, Color.White, .21f),
+                                        option.swatchBrand,
+                                        lerp(option.swatchBrand, Color.Black, .16f),
+                                    ),
+                                )
                             }
-                            .padding(horizontal = if (compact) 8.dp else 11.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp),
-                    ) {
+                            Box(
+                                Modifier
+                                    .size(38.dp)
+                                    .graphicsLayer { scaleX = beadScale; scaleY = beadScale }
+                                    .then(if (active) Modifier.border(2.dp, c.brand, CircleShape) else Modifier)
+                                    .padding(4.dp)
+                                    .background(surface, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (active) NativeIcon("check", Color.White, size = 19.dp, strokeWidth = 2.5f)
+                            }
+                        }
+                        val label: @Composable () -> Unit = {
+                            NText(option.label, 12, bold = active, color = if (active) c.brand else c.ink)
+                        }
                         Box(
-                            Modifier
-                                .size(30.dp)
-                                .clip(Capsule())
-                                .background(option.swatchPaper)
-                                .border(1.dp, Color.Black.copy(alpha = 0.08f), Capsule()),
+                            Modifier.weight(1f)
+                                .heightIn(min = 48.dp)
+                                .selectable(
+                                    selected = active,
+                                    interactionSource = source,
+                                    indication = null,
+                                    role = Role.RadioButton,
+                                ) { if (!active) onSelect(option.key) }
+                                .semantics { contentDescription = "${option.label}，${option.subtitle}" },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy((-4).dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Box(Modifier.size(13.dp).clip(CircleShape).background(option.swatchBrand))
-                                Box(Modifier.size(11.dp).clip(CircleShape).background(option.swatchAccent))
-                            }
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            NText(option.label, 14, bold = true, maxLines = 1, softWrap = false)
-                            if (!compact) NText(option.subtitle, 11, muted = true, maxLines = 1, softWrap = false)
-                        }
-                        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-                            if (active) {
-                                NativeIcon("check", c.brand, size = 15.dp, strokeWidth = 2.2f)
+                            if (inline) {
+                                Row(
+                                    Modifier.clearAndSetSemantics {},
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) { bead(); label() }
+                            } else {
+                                Column(
+                                    Modifier.clearAndSetSemantics {},
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) { bead(); label() }
                             }
                         }
                     }

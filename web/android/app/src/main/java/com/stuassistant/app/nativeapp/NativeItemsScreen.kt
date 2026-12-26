@@ -135,6 +135,18 @@ import kotlin.math.roundToInt
 // Each tap has a distinct identity, including the third tap in true → false → true.
 private class PendingTaskEdit(val done: Boolean)
 
+/** A late save acknowledgement must never consume a subsequently opened draft. */
+internal class QuickDraftSubmission {
+    private var pendingId: String? = null
+    fun begin(recordId: String) { pendingId = recordId }
+    fun resumeEditing() { pendingId = null }
+    fun saved(recordId: String, success: Boolean): Boolean {
+        if (pendingId != recordId) return false
+        pendingId = null
+        return success
+    }
+}
+
 /** A failure earlier in a burst still needs readback when the final edit succeeds. */
 internal data class CalendarEditState(
     val confirmed: List<JSONObject>,
@@ -220,8 +232,11 @@ fun NativeCalendarItemsScreen(
         }
     }
 
-    fun persistCalendar(write: suspend (String) -> Unit) {
-        if (s.preview) return
+    fun persistCalendar(onResult: (Boolean) -> Unit = {}, write: suspend (String) -> Unit) {
+        if (s.preview) {
+            onResult(true)
+            return
+        }
         if (edits.idle && pendingTasks.isEmpty()) error = null
         edits = edits.begin()
         store.queueCalendarWrite(
@@ -231,9 +246,21 @@ fun NativeCalendarItemsScreen(
                 // A failed write does not advance calendarRevision. Roll back even
                 // if the subsequent vault re-read cannot complete (e.g. storage unavailable).
                 edits.rollback(cachedRecords?.value)?.let { records = it }
+                onResult(failure == null)
             },
             write = write,
         )
+    }
+
+    fun upsertRecord(record: JSONObject, index: Int?, onResult: (Boolean) -> Unit = {}) {
+        val id = record.optString("id")
+        val list = records.toMutableList()
+        val idx = list.indexOfFirst { it.optString("id") == id }
+        if (idx >= 0) list[idx] = record
+        else if (index != null) list.add(index.coerceIn(0, list.size), record)
+        else list.add(record)
+        records = list
+        persistCalendar(onResult) { account -> store.upsertCalendarRecord(record, index, account) }
     }
 
     fun persistTask(id: String, done: Boolean) {
@@ -312,16 +339,8 @@ fun NativeCalendarItemsScreen(
                 }
                 persistCalendar { account -> store.updateCalendarDraft(id, draft, account) }
             },
-            onUpsertRecord = { record, index ->
-                val id = record.optString("id")
-                val list = records.toMutableList()
-                val idx = list.indexOfFirst { it.optString("id") == id }
-                if (idx >= 0) list[idx] = record
-                else if (index != null) list.add(index.coerceIn(0, list.size), record)
-                else list.add(record)
-                records = list
-                persistCalendar { account -> store.upsertCalendarRecord(record, index, account) }
-            },
+            onUpsertRecord = { record, index -> upsertRecord(record, index) },
+            onSaveQuickRecord = { record, onResult -> upsertRecord(record, null, onResult) },
         )
     }
 }
@@ -346,6 +365,10 @@ internal fun NativeItemsPage(
     onDeletePlan: (JSONObject) -> Unit = {},
     onUpdateRecordDraft: (id: String, draft: JSONObject) -> Unit = { _, _ -> },
     onUpsertRecord: (record: JSONObject, index: Int?) -> Unit = { _, _ -> },
+    onSaveQuickRecord: (JSONObject, (Boolean) -> Unit) -> Unit = { record, onResult ->
+        onUpsertRecord(record, null)
+        onResult(true)
+    },
 ) {
     val c = LocalNativeColors.current
     val dark = LocalLiquidGlassDarkTheme.current == true
@@ -562,9 +585,11 @@ internal fun NativeItemsPage(
     var quickManualAllDay by rememberSaveable { mutableStateOf(false) }
     var quickTokenOff by rememberSaveable { mutableStateOf(false) }
     var quickSubmitted by rememberSaveable { mutableStateOf(false) }
+    val quickSubmission = remember { QuickDraftSubmission() }
     val hasQuickDraft = !quickSubmitted && (quickTitle.isNotBlank() || quickNote.isNotBlank())
 
     fun prepareQuickDraft() {
+        quickSubmission.resumeEditing()
         if (!hasQuickDraft) {
             quickTitle = ""
             quickNote = ""
@@ -1550,15 +1575,20 @@ internal fun NativeItemsPage(
                         isAllDay = allDay,
                     )
                     workingRecords = workingRecords + rec
-                    onUpsertRecord(rec, null)
-                    quickSubmitted = true
                     quickAddOpen = false
-                    if (date != null) {
-                        jumpToDate(date)
-                        showToast("已保存到 ${AcademicClock.monthDay(date)}${startMin?.let { " ${AcademicClock.clock(it)}" } ?: " 全天"}")
-                    } else {
-                        updateScopeInternal("inbox", clearSubRoute = false)
-                        showToast("已存入待安排")
+                    if (date != null) jumpToDate(date)
+                    else updateScopeInternal("inbox", clearSubRoute = false)
+                    val recordId = rec.getString("id")
+                    val previousToast = toastSeq
+                    quickSubmission.begin(recordId)
+                    onSaveQuickRecord(rec) { success ->
+                        if (quickSubmission.saved(recordId, success)) {
+                            quickSubmitted = true
+                            if (toastSeq == previousToast) {
+                                if (date == null) showToast("已存入待安排")
+                                else showToast("已保存到 ${AcademicClock.monthDay(date)}${startMin?.let { " ${AcademicClock.clock(it)}" } ?: " 全天"}")
+                            }
+                        }
                     }
                 },
                 onDismiss = {
