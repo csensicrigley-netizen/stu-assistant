@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -792,6 +793,7 @@ fun NButton(
     primary: Boolean = false,
     modifier: Modifier = Modifier,
     haptic: NativeButtonHaptic = if (primary) NativeButtonHaptic.Submit else NativeButtonHaptic.Utility,
+    showsStatus: Boolean = false,
 ) {
     val c = LocalNativeColors.current
     val reduced = LocalLiquidGlassReducedMotion.current
@@ -804,7 +806,12 @@ fun NButton(
     val targetTextColor = if (primary) {
         c.onBrand.copy(alpha = if (enabled) 1f else 0.65f)
     } else {
-        c.ink.copy(alpha = if (enabled) 1f else 0.45f)
+        // A progress label must stay readable while its action is disabled.
+        c.ink.copy(alpha = when {
+            enabled -> 1f
+            showsStatus -> 0.78f
+            else -> 0.45f
+        })
     }
     val colorSpec = if (reduced) snap<Color>() else tween<Color>(140)
     val surfaceColor by animateColorAsState(targetSurfaceColor, colorSpec, label = "nButtonSurface")
@@ -824,21 +831,57 @@ fun NButton(
             "›" -> "chevron-right"
             else -> null
         }
-        if (directionalIcon != null) NativeIcon(directionalIcon, textColor, size = 16.dp, strokeWidth = 2.2f)
-        else BasicText(
-            text = label,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-            style = nativeTextStyle(
-                color = textColor,
-                sizeSp = 15f,
-                lineHeightSp = 20f,
-                weight = FontWeight.SemiBold,
-                align = TextAlign.Center,
-            ),
-        )
+        if (directionalIcon != null) {
+            NativeIcon(directionalIcon, textColor, size = 16.dp, strokeWidth = 2.2f)
+        } else {
+            NativeButtonLabel(label, textColor, showsStatus && !reduced)
+        }
     }
+}
+
+@Composable
+private fun NativeButtonLabel(text: String, color: Color, animate: Boolean) {
+    var style = nativeTextStyle(
+        color = color,
+        sizeSp = 15f,
+        lineHeightSp = 20f,
+        weight = FontWeight.SemiBold,
+        align = TextAlign.Center,
+    )
+    var label = text
+    var modifier: Modifier = Modifier
+    if (animate) {
+        // Keep a single text node. Grow before replacing a short label and shrink
+        // after replacing a long one. A minimum width never crops the visible text.
+        val measurer = rememberTextMeasurer(cacheSize = 3)
+        val target = measurer.measure(text, style, softWrap = false, maxLines = 1).size.width.toFloat()
+        var visible by remember { mutableStateOf(text) }
+        val width = remember { Animatable(target) }
+        val opacity = remember { Animatable(1f) }
+        LaunchedEffect(text, target) {
+            val switching = visible != text
+            val delay = if (switching && target < width.value) 96 else 0
+            if (target != width.value) launch { width.animateTo(target, tween(130, delay)) }
+            if (switching) {
+                opacity.animateTo(.78f, tween(96))
+                visible = text
+            }
+            if (opacity.value < 1f) opacity.animateTo(1f, tween(100))
+        }
+        label = visible
+        style = style.copy(color = color.copy(alpha = color.alpha * opacity.value))
+        modifier = Modifier
+            .widthIn(min = with(LocalDensity.current) { width.value.toDp() })
+            .clearAndSetSemantics { contentDescription = text }
+    }
+    BasicText(
+        text = label,
+        modifier = modifier,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        style = style,
+    )
 }
 
 /** All application LiquidButtons share one two-phase gesture owner, including step buttons and slot cards. */

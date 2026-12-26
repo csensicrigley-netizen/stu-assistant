@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -463,6 +464,28 @@ internal fun academicCalmModeLabel(
     return lastMs?.let { "${AcademicClock.ago(it, nowMs)}更新" } ?: "已更新"
 }
 
+@Composable
+internal fun CampusSyncButton(state: NativeState, onClick: () -> Unit) {
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val pulse = rememberSubtlePulseAlpha(
+        state.syncing && LocalNativePageActive.current, reduced, "campus-sync-label",
+        minAlpha = 0.84f,
+    )
+    // Neither a rectangular bounds clip nor an offscreen alpha buffer may
+    // surround the glass shadow and interactive press deformation.
+    NButton(
+        label = academicCalmModeLabel(state),
+        onClick = onClick,
+        enabled = !state.loading && !state.syncing,
+        haptic = if (state.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
+        showsStatus = true,
+        modifier = Modifier.graphicsLayer {
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+            alpha = pulse
+        },
+    )
+}
+
 internal fun campusCalmCachedHint(
     snapshot: CampusNetworkSnapshot,
     lastSuccessMs: Long?,
@@ -544,12 +567,13 @@ internal fun rememberSubtlePulseAlpha(
     active: Boolean,
     reduced: Boolean,
     label: String,
+    minAlpha: Float = 0.42f,
 ): Float {
     if (!active || reduced) return 1f
     val transition = rememberInfiniteTransition(label = label)
     val alpha by transition.animateFloat(
         initialValue = 1f,
-        targetValue = 0.42f,
+        targetValue = minAlpha,
         animationSpec = infiniteRepeatable(
             animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse,

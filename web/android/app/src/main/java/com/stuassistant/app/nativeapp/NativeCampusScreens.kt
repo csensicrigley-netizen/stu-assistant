@@ -420,34 +420,18 @@ private fun CampusModePill(
         return
     }
     val scope = rememberCoroutineScope()
-    val reduced = LocalLiquidGlassReducedMotion.current
-    val pageActive = LocalNativePageActive.current
-    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing && pageActive, reduced, "campus-mode-sync")
-    val busy = s.loading || s.syncing
-    val label = academicCalmModeLabel(s)
-    Box(
-        Modifier
-            .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.select())
-            .graphicsLayer { alpha = pulseAlpha },
-    ) {
-        NButton(
-            label = label,
-            onClick = {
-                if (s.sample) onConnect()
-                else scope.launch {
-                    onError(null)
-                    try {
-                        store.refresh("sync")
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (err: Exception) {
-                        onError(formatLocalError(err))
-                    }
-                }
-            },
-            enabled = !busy,
-            haptic = if (s.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
-        )
+    CampusSyncButton(s) {
+        if (s.sample) onConnect()
+        else scope.launch {
+            onError(null)
+            try {
+                store.refresh("sync")
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Exception) {
+                onError(formatLocalError(err))
+            }
+        }
     }
 }
 

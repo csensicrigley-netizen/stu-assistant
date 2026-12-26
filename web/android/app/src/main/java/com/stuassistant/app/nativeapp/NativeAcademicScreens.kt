@@ -5,7 +5,6 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -72,7 +71,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
@@ -441,33 +439,18 @@ private fun AcademicMode(
     onError: (String?) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val reduced = LocalLiquidGlassReducedMotion.current
-    val pageActive = LocalNativePageActive.current
     if (BuildConfig.LOCAL_PREVIEW) {
         PreviewAppearanceButton(onConnect)
         return
     }
-    val pulseAlpha = rememberSubtlePulseAlpha(s.syncing && pageActive, reduced, "academic-mode-sync")
-    val label = academicCalmModeLabel(s)
     LaunchedEffect(s.syncing) {
         if (s.syncing) onError(null)
     }
-    Box(
-        Modifier
-            .animateContentSize(animationSpec = if (reduced) snap() else NativeMotion.select())
-            .graphicsLayer { alpha = pulseAlpha },
-    ) {
-        NButton(
-            label,
-            {
-                if (s.sample) onConnect() else scope.launch {
-                    onError(null)
-                    try { store.refresh("sync") } catch (e: Exception) { onError(academicError(e)) }
-                }
-            },
-            enabled = !s.loading && !s.syncing,
-            haptic = if (s.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
-        )
+    CampusSyncButton(s) {
+        if (s.sample) onConnect() else scope.launch {
+            onError(null)
+            try { store.refresh("sync") } catch (e: Exception) { onError(academicError(e)) }
+        }
     }
 }
 
