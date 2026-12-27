@@ -170,6 +170,72 @@
   .ld .ld-end { min-height: 0; }
 }
 
+/* The gallery follows the same dark grid and typographic rhythm as the hero. */
+.ld .ld-chapter {
+  min-height: min(760px, 82svh);
+  width: 100%;
+  margin: 0;
+  padding-top: clamp(92px, 10vw, 136px);
+  padding-bottom: clamp(92px, 10vw, 136px);
+  border-radius: 0;
+  border-top: 1px solid rgba(255,255,255,.08);
+  color: #f2f1ed;
+  background: #0b0c10;
+}
+.ld #features, .ld #theming, .ld #privacy { background: #0b0c10; }
+.ld #theming { background: linear-gradient(145deg, #0b0c10 0%, #111821 100%); }
+.ld #privacy { min-height: min(720px, 78svh); background: #0b0c10; }
+.ld .ld-chapter h2 { color: #f2f1ed; font-family: Georgia, "Songti SC", "STSong", serif; font-weight: 400; letter-spacing: -.06em; }
+.ld .ld-feature-info h3 { color: #f2f1ed; font-weight: 500; }
+.ld .ld-feature-info p, .ld .ld-appearance-info p { color: #8e94a3; }
+.ld .ld-choices button, .ld .ld-palette button { color: #8e94a3; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.ld .ld-choices button:hover, .ld .ld-choices button[aria-checked=true] { color: #f2f1ed; }
+.ld .ld-choice-bg { background: #2565a8; box-shadow: inset 0 1px 0 rgba(255,255,255,.18); }
+.ld .ld-sample {
+  border: 1px solid rgba(255,255,255,.12);
+  border-radius: 28px;
+  color: #f2f1ed;
+  background: #15171d;
+  box-shadow: 0 38px 80px -58px rgba(0,0,0,.9), inset 0 1px 0 rgba(255,255,255,.05);
+}
+.ld .ld-detail { color: #8e94a3; border-bottom-color: rgba(255,255,255,.1); }
+.ld .ld-detail b, .ld .ld-task b, .ld .ld-week-table > div > b { color: #f2f1ed; }
+.ld .ld-detail small, .ld .ld-note, .ld .ld-task small { color: #747b8b; }
+.ld .ld-detail > span, .ld .ld-detail time { color: #7ed9ff; }
+.ld .ld-task { color: #f2f1ed; border-bottom-color: rgba(255,255,255,.1); }
+.ld .ld-task > span:first-child { border-color: #646b7b; }
+.ld .ld-task[aria-pressed=true] > span:first-child { color: #090a0d; background: #7ef0c0; border-color: #7ef0c0; }
+.ld .ld-week-table > div > div { color: #d9dce5; background: #20242d; }
+.ld .ld-week-table > div > div small { color: #9098a7; }
+.ld .ld-week-table > div > div[data-tone="rose"] { background: #40283c; }
+.ld .ld-week-table > div > div[data-tone="sky"] { background: #1e3b55; }
+.ld .ld-week-table > div > div[data-tone="mint"] { background: #1c3c37; }
+.ld .ld-week-table > div > div[data-tone="violet"] { background: #332a52; }
+.ld .ld-week-table > div > div[data-tone="amber"] { background: #493a24; }
+.ld .ld-ruler { background: #20242d; }
+.ld .ld-ruler span { background: #315c89; }
+.ld .ld-ruler span[data-on=true] { background: #ff74d8; }
+.ld .ld-canvas { border-radius: 28px; background: linear-gradient(145deg, #162d4e, #090e18); box-shadow: 0 38px 80px -58px rgba(0,0,0,.9), inset 0 1px 0 rgba(255,255,255,.14); }
+.ld .ld-privacy { color: #f2f1ed; }
+.ld .ld-privacy > svg { color: #7ed9ff; }
+.ld .ld-privacy h2, .ld .ld-privacy h3 { color: #f2f1ed; }
+.ld .ld-privacy > div { border-color: rgba(255,255,255,.12); background: rgba(255,255,255,.08); }
+.ld .ld-privacy > div > div { background: #15171d; }
+.ld .ld-privacy p { color: #8e94a3; }
+.ld .ld-privacy > p:last-child { color: #687080; }
+.ld .ld-end { min-height: min(560px, 62svh); background: #0b0c10; border-top: 1px solid rgba(255,255,255,.08); }
+.ld .ld-end h2 { color: #f2f1ed; font-family: Georgia, "Songti SC", "STSong", serif; font-weight: 400; }
+.ld .ld-end p { color: #8e94a3; }
+.ld .ld-end .ld-primary { color: #090a0d; background: #ff74d8; }
+.ld .ld-end .ld-secondary { color: #f2f1ed; background: #15171d; }
+.ld .ld-footer { color: #6e7482; background: #090a0d; }
+.ld .ld-footer .ld-brand { color: #f2f1ed; }
+@media (max-width: 700px) {
+  .ld .ld-chapter { min-height: 0; padding-top: 76px; padding-bottom: 76px; }
+  .ld #privacy { min-height: 0; }
+  .ld .ld-end { min-height: 0; }
+}
+
 /* Keep the light sections on one editorial canvas instead of separate cards. */
 .ld .ld-chapter {
   width: 100%;
