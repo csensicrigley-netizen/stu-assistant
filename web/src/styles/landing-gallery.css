@@ -133,3 +133,58 @@
   .ld #privacy { min-height: 0; }
   .ld .ld-end { min-height: 0; padding-top: 74px; padding-bottom: 74px; }
 }
+
+/* Keep the chapters on the same quiet canvas as the hero. */
+.ld .ld-chapter {
+  min-height: min(760px, 82svh);
+  padding-top: clamp(92px, 10vw, 136px);
+  padding-bottom: clamp(92px, 10vw, 136px);
+  background: #f5f5f7;
+  border-top: 1px solid rgba(0,0,0,.07);
+}
+.ld #features { background: #f5f5f7; }
+.ld #theming {
+  background:
+    radial-gradient(540px 400px at 72% 30%, rgba(255,255,255,.8), transparent 72%),
+    #e9e9ee;
+}
+.ld #privacy {
+  min-height: min(720px, 78svh);
+  background: #1d1d1f;
+}
+.ld .ld-sample {
+  border: 1px solid rgba(0,0,0,.08);
+  border-radius: 30px;
+  background: rgba(255,255,255,.82);
+  box-shadow: 0 32px 70px -56px rgba(0,0,0,.4), inset 0 1px 0 rgba(255,255,255,.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.ld .ld-canvas { border-radius: 30px; box-shadow: 0 32px 70px -52px rgba(20,30,52,.45), inset 0 1px 0 rgba(255,255,255,.25); }
+.ld .ld-privacy > div { border-radius: 22px; background: rgba(255,255,255,.1); }
+.ld .ld-privacy > div > div { background: #242426; }
+.ld .ld-end { min-height: min(560px, 62svh); background: #fff; border-top: 1px solid rgba(0,0,0,.07); }
+@media (max-width: 700px) {
+  .ld .ld-chapter { min-height: 0; padding-top: 76px; padding-bottom: 76px; }
+  .ld #privacy { min-height: 0; }
+  .ld .ld-end { min-height: 0; }
+}
+
+/* Keep the light sections on one editorial canvas instead of separate cards. */
+.ld .ld-chapter {
+  width: 100%;
+  margin: 0;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  background: #f5f5f1;
+}
+.ld #features { background: #f5f5f1; }
+.ld #theming {
+  background:
+    radial-gradient(560px 420px at 70% 35%, rgba(255,255,255,.78), transparent 72%),
+    #e6edf7;
+}
+.ld .ld-chapter h2 { font-weight: 660; }
+.ld .ld-sample { box-shadow: 0 24px 60px -48px rgba(25,31,42,.28), inset 0 1px 0 rgba(255,255,255,.94); }
+.ld .ld-canvas { box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 24px 60px -48px rgba(20,35,66,.4); }
