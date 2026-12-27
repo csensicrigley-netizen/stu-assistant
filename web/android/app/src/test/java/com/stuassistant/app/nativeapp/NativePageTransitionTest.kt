@@ -10,16 +10,23 @@ import org.junit.Test
 
 class NativePageTransitionTest {
 
-    @Test fun reversingFoldKeepsOneBoundaryWithNoHoles() {
-        for (i in 0..40) {
-            val a = i / 40f
-            val b = (1f - a) * .86f
-            val x = foldBoundary(781f, a, b, forward = true)
-            assertTrue(x in 0f..781f)
-            assertEquals(x, foldBoundary(781f, b, a, forward = false), 0f)
+    @Test fun dockUsesOnlyTheDestinationDuringAQuickReversal() {
+        var host = initialWarmTabHostState(NativePageRoute("today", "home"))
+        for (tab in listOf("items", "week", "items", "today", "me")) {
+            val plan = reduceWarmTabHost(host, NativePageRoute(tab, "home"),
+                reducedMotion = false, activeVisual = PageVisual.Rest, exitingVisual = null)
+            host = singleFaceTabSwitch(plan)
+            assertNull(host.transitionPlan.exiting)
+            assertEquals(listOf(tab), host.slots.filter { it.isPageVisible }.map { it.screenKey })
+            assertEquals(1f, host.transitionPlan.active.startVisual.alpha, 0f)
+            assertTrue(kotlin.math.abs(host.transitionPlan.active.startVisual.translationXDp) <= 9f)
         }
-        assertEquals(781f, foldBoundary(781f, 0f, 1f, true), 0f)
-        assertEquals(0f, foldBoundary(781f, 1f, 0f, true), 0f)
+        val detail = reduceWarmTabHost(host, NativePageRoute("import", "home"),
+            reducedMotion = false, activeVisual = PageVisual.Rest, exitingVisual = null)
+        assertNotNull(singleFaceTabSwitch(detail).transitionPlan.exiting)
+        val instant = reduceWarmTabHost(host, NativePageRoute("week", "home"),
+            reducedMotion = true, activeVisual = PageVisual.Rest, exitingVisual = null)
+        assertFalse(singleFaceTabSwitch(instant).transitionPlan.isAnimating)
     }
 
     @Test fun foldHasNoResidualRotationAndReversesWithoutAJump() {

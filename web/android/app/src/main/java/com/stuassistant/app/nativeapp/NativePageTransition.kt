@@ -560,6 +560,31 @@ internal fun reduceWarmTabHost(
     )
 }
 
+/**
+ * A dock selection only needs the destination. Park the old tree immediately,
+ * keep state and semantics on the visible page, and move one opaque RenderNode.
+ * Detail navigation still uses the two-layer push/pop plan.
+ */
+internal fun singleFaceTabSwitch(host: WarmTabHostState): WarmTabHostState {
+    val plan = host.transitionPlan
+    val dest = plan.active
+    val sign = when (dest.transitionKind) {
+        PageTransitionKind.TAB_FORWARD -> 1f
+        PageTransitionKind.TAB_BACKWARD -> -1f
+        else -> return host
+    }
+    if (!dest.animated || (plan.exiting == null && dest.startVisual.alpha == 1f)) return host
+    return settleWarmTabHostExiting(host).copy(
+        transitionPlan = PageTransitionPlan(
+            active = dest.copy(
+                startVisual = PageVisual.Rest.copy(translationXDp = sign * 9f),
+                initialVelocity = PageVisualVelocity.Zero,
+            ),
+            generation = plan.generation,
+        ),
+    )
+}
+
 /** Active and exiting layers are owned by the motion plan. Preserve those layers
  * and their velocity while letting the outer SaveableStateHolder park offscreen tabs. */
 internal fun trimWarmTabs(state: WarmTabHostState): WarmTabHostState {
@@ -781,12 +806,13 @@ internal fun NativePageTransition(
             activeVelocity = activeVel,
             exitingVelocity = exitingVel,
         )
-        if (trimInactive) trimWarmTabs(host) else host
+        val visible = singleFaceTabSwitch(host)
+        if (trimInactive) trimWarmTabs(visible) else visible
     }
 
     val nextPlan = nextHost.transitionPlan
     val rich = LocalNativeRichMotion.current && !reducedMotion && !trimInactive
-    val primaryFold = nextPlan.active.transitionKind == PageTransitionKind.TAB_FORWARD ||
+    val tabSwitch = nextPlan.active.transitionKind == PageTransitionKind.TAB_FORWARD ||
         nextPlan.active.transitionKind == PageTransitionKind.TAB_BACKWARD
     val nextActiveAnim: LiveSlotAnim
     val nextExitingAnim: LiveSlotAnim?
@@ -809,7 +835,16 @@ internal fun NativePageTransition(
     LaunchedEffect(nextPlan.generation) {
         if (!nextPlan.isAnimating) return@LaunchedEffect
         val gen = nextPlan.generation
-        val blendMs = (pageBlendMillis(nextPlan) * if (primaryFold && rich) 1.84f else 1f).roundToInt()
+        if (tabSwitch && nextPlan.exiting == null) {
+            // No second page, alpha clock, offscreen buffer, or touch suppression.
+            nextActiveAnim.translationXDp.animateTo(0f, tween(145, easing = PageBlendEase))
+            if (holder.hostState.transitionPlan.generation == gen) {
+                holder.hostState = settleWarmTabHostAll(holder.hostState)
+                settleTick++
+            }
+            return@LaunchedEffect
+        }
+        val blendMs = pageBlendMillis(nextPlan)
         coroutineScope {
             if (nextPlan.active.animated) {
                 val activeDesc = nextPlan.active
@@ -937,7 +972,6 @@ internal fun NativePageTransition(
             for (slot in nextHost.slots) {
                 key(slot.screenKey) {
                     val descriptor = slot.descriptor
-                    val folding = rich && primaryFold && nextExitingAnim != null && !slot.isDormant
                     val anim = when (slot.role) {
                         PageSlotRole.ACTIVE -> nextActiveAnim
                         PageSlotRole.EXITING -> nextExitingAnim
@@ -957,12 +991,6 @@ internal fun NativePageTransition(
                             } else {
                                 Modifier
                                     .zIndex(slot.zIndex)
-                                    .then(if (folding) {
-                                        val forward = nextPlan.active.transitionKind == PageTransitionKind.TAB_FORWARD
-                                        Modifier.foldFace(forward, slot.isActive) { w ->
-                                            foldBoundary(w, nextActiveAnim.alpha.value, nextExitingAnim.alpha.value, forward)
-                                        }
-                                    } else Modifier)
                                     .graphicsLayer {
                                         if (descriptor == null || !descriptor.animated || anim == null) {
                                             pageHinge(0f, false, false)
@@ -973,9 +1001,9 @@ internal fun NativePageTransition(
                                             scaleY = 1f
                                             compositingStrategy = CompositingStrategy.Auto
                                         } else {
-                                            alpha = if (folding) 1f else anim.alpha.value.coerceIn(0f, 1f)
+                                            alpha = anim.alpha.value.coerceIn(0f, 1f)
                                             translationX = anim.translationXDp.value * pxPerDp
-                                            pageHinge(anim.translationXDp.value, descriptor.route.depth > 0, rich)
+                                            pageHinge(anim.translationXDp.value, descriptor.route.depth > 0, rich && !tabSwitch)
                                             translationY = 0f
                                             val sc = anim.scale.value
                                             scaleX = sc
@@ -992,11 +1020,6 @@ internal fun NativePageTransition(
                                                 }
                                                 .clearAndSetSemantics {}
                                                 .blockExitingPointers()
-                                        } else if (folding) {
-                                            // Fold transforms run in draw space. Don't dispatch a tap on
-                                            // the old face to an off-screen control on the new one.
-                                            // The dock is a sibling and remains available for reversal.
-                                            Modifier.blockExitingPointers()
                                         } else {
                                             Modifier
                                         },

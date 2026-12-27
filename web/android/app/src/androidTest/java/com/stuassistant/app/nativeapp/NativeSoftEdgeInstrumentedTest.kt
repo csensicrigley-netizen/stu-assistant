@@ -27,7 +27,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import kotlin.math.abs
 
-/** Pixel regression: the real GPU effect must soften only the top viewport band. */
+/** Pixel regression: the scroll fade must soften only the top viewport band. */
 @RunWith(AndroidJUnit4::class)
 @SdkSuppress(minSdkVersion = 33)
 class NativeSoftEdgeInstrumentedTest {
@@ -67,10 +67,10 @@ class NativeSoftEdgeInstrumentedTest {
                     abs(android.graphics.Color.red(before.getPixel(x,y)) - android.graphics.Color.red(after.getPixel(x,y)))
                 }.average()
             }
-            assertTrue("Top must actually blur on the GPU", difference(8) > 20)
+            assertTrue("Top edge must soften visibly", difference(8) > 20)
             val topY = bounds.top.toInt() + (8*density).toInt()
             val topPixels = (left until right).map { android.graphics.Color.red(after.getPixel(it,topY)) }
-            assertTrue("Blur must suppress stripe contrast, beyond tint alone", topPixels.max() - topPixels.min() < 60)
+            assertTrue("Top band must suppress stripe contrast", topPixels.max() - topPixels.min() < 60)
             assertTrue("Middle content must stay sharp", difference(160) < 1)
             assertTrue("Bottom must remain unchanged", difference(360) < 1)
             before.recycle(); after.recycle()

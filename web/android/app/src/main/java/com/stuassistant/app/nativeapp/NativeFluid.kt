@@ -45,7 +45,6 @@ import com.stuassistant.app.glass.liquidGlassThemeProgress
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.sin
-import kotlin.math.roundToInt
 
 // A trim notification or low-RAM device keeps the normal color/position transitions
 // but doesn't allocate decorative layers. System motion scale zero always wins.
@@ -59,52 +58,6 @@ internal fun physicalSelectorIndex(index: Int, count: Int, rtl: Boolean): Int {
     if (count <= 1) return 0
     val i = index.coerceIn(0, count - 1)
     return if (rtl) count - 1 - i else i
-}
-
-/** A reversal swaps the weights and the side, leaving the same pixel on the crease. */
-internal fun foldBoundary(width: Float, incoming: Float, outgoing: Float, forward: Boolean): Float {
-    val a = incoming.coerceIn(0f, 1f)
-    val b = outgoing.coerceIn(0f, 1f)
-    val leftFraction = if (a + b < .001f) {
-        if (forward) 0f else 1f
-    } else (if (forward) b else a) / (a + b)
-    return (leftFraction * width).roundToInt().toFloat()
-}
-
-/** Clip in the shared viewport, outside each moving layer. Glyphs never cross-fade in place. */
-internal fun Modifier.foldFace(
-    forward: Boolean,
-    entering: Boolean,
-    boundary: (Float) -> Float,
-): Modifier = drawWithCache {
-    val right = forward == entering
-    val reach = 34.dp.toPx()
-    val shade = Brush.horizontalGradient(
-        0f to Color.Transparent, .49f to Color.Black.copy(.12f),
-        .5f to Color.White.copy(.42f), .52f to Color.Black.copy(.065f), 1f to Color.Transparent,
-        startX = -reach, endX = reach,
-    )
-    onDrawWithContent {
-        val x = boundary(size.width)
-        val start = if (right) x else 0f
-        val end = if (right) size.width else x
-        if (end > start) clipRect(left = start, right = end) {
-            // Keep each page's inner edge on the hinge. A stationary wipe splices
-            // the two page titles together for a few frames as the seam passes.
-            val exposed = (end - start) / size.width
-            val depth = 1f - exposed
-            val edge = if (right) 0f else size.width
-            translate(if (right) x else x - size.width, 0f) {
-                scale(1f - .14f * depth, 1f - .038f * depth, Offset(edge, size.height * .5f)) {
-                    this@onDrawWithContent.drawContent()
-                }
-            }
-            val strength = (min(x, size.width - x) / reach).coerceIn(0f, 1f)
-            if (strength > 0f) translate(x, 0f) {
-                drawRect(shade, Offset(-reach, 0f), Size(2 * reach, size.height), strength)
-            }
-        }
-    }
 }
 
 /** Reveal the day from the sign-in area, leaving the rest of the page opaque until uncovered. */
@@ -141,8 +94,10 @@ internal fun Modifier.lightTrace(trigger: Any?, shape: Shape, active: Boolean = 
     val ink = LocalNativeColors.current.brand
     val sweep = remember { Animatable(1f) }
     val visible = LocalNativePageActive.current && active
+    var played by remember(trigger) { mutableStateOf(false) }
     LaunchedEffect(trigger, visible) {
-        if (visible) {
+        if (visible && !played) {
+            played = true
             sweep.snapTo(0f)
             sweep.animateTo(1f, tween(610, easing = GlassTravel))
         } else sweep.snapTo(1f)

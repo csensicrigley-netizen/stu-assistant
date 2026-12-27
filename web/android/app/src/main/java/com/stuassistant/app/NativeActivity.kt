@@ -509,7 +509,8 @@ class NativeActivity:ComponentActivity() {
                             }
                             compositingStrategy = CompositingStrategy.Auto
                         }
-                        // Subdue text at the window edge without flattening the actual dock backdrop.
+                        // The dock samples only the stable tint layer. Scrolling content never
+                        // feeds the dock blur, while modal overlays still see the full backdrop.
                         .drawWithCache {
                             val paper = colors.bg
                             val floor = Brush.verticalGradient(
@@ -523,7 +524,7 @@ class NativeActivity:ComponentActivity() {
                         }
                         .nativeSheetBackground(sheets)
                         .then(if(calendarOpen||retractBottomNavigation) Modifier.clearAndSetSemantics {} else Modifier)) {
-                        LiquidGlassBottomBar(GlassNavigationState(current,tabs,dark,s.palette,s.style,s.hapticStrength,bottom,reduced),combined) {next->
+                        LiquidGlassBottomBar(GlassNavigationState(current,tabs,dark,s.palette,s.style,s.hapticStrength,bottom,reduced),base) {next->
                             // Also reject a selection queued before the sheet opened.
                             if(sheets.entries.isEmpty()&&!calendarOpen&&!retractBottomNavigation) {
                                 if(next!=current) {

@@ -10,19 +10,13 @@ import org.junit.Test
 class NativeRuntimeSafetyTest {
 
     @Test
-    fun topEdgeShader_usesValidAgslWithoutFloatSuffixes() {
-        val shader = TOP_EDGE_SHADER
-        // Android AGSL (SkSL 1.0) rejects C/HLSL float suffixes such as 0.5f or 0.5h at runtime.
-        val invalidFloatSuffix = Regex("""\b\d+\.\d+[fFhH]\b""")
-        val matches = invalidFloatSuffix.findAll(shader).map { it.value }.toList()
-        assertTrue("Invalid AGSL float literal suffixes found: $matches", matches.isEmpty())
-
-        for (uniform in listOf("content", "depth", "radius", "fade", "axis", "bounds")) {
-            assertTrue("Missing uniform '$uniform' in TOP_EDGE_SHADER", shader.contains(uniform))
+    fun scrollEdgeStopsChangingAfterTheTopBand() {
+        assertEquals(0f, edgeCoverage(-1f, 48f), 0f)
+        assertEquals(0f, edgeCoverage(0f, 48f), 0f)
+        assertEquals(.5f, edgeCoverage(24f, 48f), 0f)
+        for (distance in listOf(48f, 70f, 1500f, Float.POSITIVE_INFINITY)) {
+            assertEquals(1f, edgeCoverage(distance, 48f), 0f)
         }
-        assertTrue("Missing main entry point", shader.contains("half4 main(float2"))
-        assertEquals(shader.count { it == '{' }, shader.count { it == '}' })
-        assertEquals(shader.count { it == '(' }, shader.count { it == ')' })
     }
 
     @Test

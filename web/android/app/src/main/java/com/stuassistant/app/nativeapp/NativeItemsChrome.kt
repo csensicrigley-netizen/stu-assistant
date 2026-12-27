@@ -56,6 +56,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -631,9 +632,10 @@ internal fun ItemsMonthDrawer(
         val startWeek = (centerWeekIndex - 2).coerceIn(0, (dateWindow.totalWeeks - 6).coerceAtLeast(0))
         val endWeek = (startWeek + 5).coerceAtMost(dateWindow.totalWeeks - 1)
         val centerWed = dateWindow.weekDates(centerWeekIndex)[3]
-        val centerMonth = runCatching { LocalDate.parse(centerWed).monthValue }.getOrNull()
-        val centerYear = runCatching { LocalDate.parse(centerWed).year }.getOrNull() ?: 2026
-        val pos = runCatching { AcademicCalendar.position(centerWed) }.getOrNull()
+        val center = remember(centerWed) { runCatching { LocalDate.parse(centerWed) }.getOrNull() }
+        val centerMonth = center?.monthValue
+        val centerYear = center?.year ?: 2026
+        val pos = remember(centerWed) { runCatching { AcademicCalendar.position(centerWed) }.getOrNull() }
 
         NativeStyledDialogSurface(
             backdrop = backdrop,
@@ -701,7 +703,7 @@ internal fun ItemsMonthDrawer(
                 for (wkIdx in startWeek..endWeek) {
                     val wDays = dateWindow.weekDates(wkIdx)
                     val activeWk = wkIdx == centerWeekIndex
-                    val wkPos = runCatching { AcademicCalendar.position(wDays[3]) }.getOrNull()
+                    val wkPos = remember(wDays[3]) { runCatching { AcademicCalendar.position(wDays[3]) }.getOrNull() }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             Modifier
@@ -725,13 +727,13 @@ internal fun ItemsMonthDrawer(
                             )
                         }
                         wDays.forEach { d ->
-                            val parsed = runCatching { LocalDate.parse(d) }.getOrNull()
+                            val parsed = remember(d) { runCatching { LocalDate.parse(d) }.getOrNull() }
                             val dom = parsed?.dayOfMonth ?: 1
                             val inCurMonth = centerMonth == null || parsed?.monthValue == centerMonth
                             val isSel = d == selectedDate
                             val isToday = d == dateWindow.today
                             val urg = dayUrgency(d)
-                            val hasC = dayHasCourse(d)
+                            val hasC = remember(d, dayHasCourse) { dayHasCourse(d) }
                             val cellBg = when {
                                 isSel -> c.brand
                                 activeWk -> c.brand.copy(alpha = if (dark) 0.14f else 0.085f)
@@ -801,7 +803,7 @@ internal fun ItemsWeekStrip(
     gridBlend: Float,
     dateMoving: Boolean,
     focusedDate: String,
-    listOffset: Float,
+    readListOffset: () -> Float,
     calOffset: Float,
     calColsF: Float,
     calCols: Int,
@@ -824,7 +826,7 @@ internal fun ItemsWeekStrip(
     val tick = nSelectionFeedback()
 
     val weekDays = remember(dateWindow, displayWeek) { dateWindow.weekDates(displayWeek) }
-    val visualOffset = lerpFloat(listOffset, calOffset, gridBlend)
+    val visualOffset = if (gridBlend == 1f) calOffset else lerpFloat(readListOffset(), calOffset, gridBlend)
     val visualWidth = lerpFloat(1f, calColsF, gridBlend)
     val relativeOffset = visualOffset - displayWeek * 7f
     val rangeStart = relativeOffset.coerceIn(0f, 7f)
@@ -989,13 +991,13 @@ internal fun ItemsWeekStrip(
 
             Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 weekDays.forEachIndexed { dow, d ->
-                    val dom = runCatching { LocalDate.parse(d).dayOfMonth }.getOrDefault(1)
+                    val dom = remember(d) { runCatching { LocalDate.parse(d).dayOfMonth }.getOrDefault(1) }
                     val isSelected = d == focusedDate
                     val coverage = (minOf(dow + 1f, rangeEnd) - maxOf(dow.toFloat(), rangeStart)).coerceIn(0f, 1f)
                     val onBrand = coverage * solidFill
                     val labelColor = lerp(lerp(c.muted, c.brand, coverage), c.onBrand, onBrand)
                     val numColor = lerp(lerp(if (d == dateWindow.today) c.brand else c.ink, c.brand, coverage), c.onBrand, onBrand)
-                    val hasCourse = dayHasCourse(d)
+                    val hasCourse = remember(d, dayHasCourse) { dayHasCourse(d) }
                     val urg = dayUrgency(d)
 
                     Column(
@@ -1382,7 +1384,7 @@ internal fun ItemsTopHeader(
     scope: String,
     isGrid: Boolean,
     focusedDate: String,
-    listOffset: Float,
+    readListOffset: () -> Float,
     dateMoving: Boolean,
     calOffset: Float,
     calColsF: Float,
@@ -1422,21 +1424,26 @@ internal fun ItemsTopHeader(
         animationSpec = if (reduced) snap() else tween(235, easing = FastOutSlowInEasing),
         label = "items-week-strip-mode",
     )
+    // Keep the title and the return-to-today action subscribed only to discrete changes.
+    val listDayIndex by remember(readListOffset) { derivedStateOf { readListOffset().roundToInt() } }
+    val listShowsToday by remember(readListOffset, dateWindow) {
+        derivedStateOf {
+            ItemsCalendarMath.isTodayVisible(dateWindow.todayIndex, false, readListOffset(), 0f, 1f)
+        }
+    }
     val centerDate = when {
         !onSched -> dateWindow.today
         gridBlend != targetGridBlend || !dateMoving -> focusedDate
         isGrid -> dateWindow.centerDate(calOffset, calColsF)
-        else -> dateWindow.dateAt(listOffset.roundToInt())
+        else -> dateWindow.dateAt(listDayIndex)
     }
     val dispWeekIdx = dateWindow.weekIndexOf(dateWindow.indexOf(centerDate).toFloat())
-    val monthLabel = ItemsCalendarMath.headerMonthWeekLabel(centerDate)
-    val todayVisible = !onSched || ItemsCalendarMath.isTodayVisible(
-        todayIndex = dateWindow.todayIndex,
-        isGrid = isGrid,
-        listOffset = listOffset,
-        calOffset = calOffset,
-        calColsF = calColsF,
-    )
+    val monthLabel = remember(centerDate) { ItemsCalendarMath.headerMonthWeekLabel(centerDate) }
+    val todayVisible = when {
+        !onSched -> true
+        isGrid -> ItemsCalendarMath.isTodayVisible(dateWindow.todayIndex, true, 0f, calOffset, calColsF)
+        else -> listShowsToday
+    }
     val showColSub = onSched && isGrid && !monthOpen && calColsF in 1.4f..6.4f
 
     Box(Modifier.fillMaxWidth()) {
@@ -1653,7 +1660,7 @@ internal fun ItemsTopHeader(
                     gridBlend = gridBlend,
                     dateMoving = dateMoving,
                     focusedDate = focusedDate,
-                    listOffset = listOffset,
+                    readListOffset = readListOffset,
                     calOffset = calOffset,
                     calColsF = calColsF,
                     calCols = calCols,

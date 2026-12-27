@@ -536,8 +536,15 @@ internal fun NativeItemsPage(
     var listScrubOffset by remember(pagerState) { mutableStateOf<Float?>(null) }
     var listScrubbing by remember(pagerState) { mutableStateOf(false) }
     var listNavigation by remember(pagerState) { mutableStateOf<Job?>(null) }
-    val listOffset = if (openToday) dateWindow.todayIndex.toFloat() else
-        listAlignment?.toFloat() ?: listScrubOffset ?: (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+    // Only the moving week strip needs the fractional page on every frame. Event handlers
+    // read the current position at gesture time, including pending alignment and scrubbing.
+    val readListOffset: () -> Float = remember(pagerState, dateWindow, openToday) {
+        {
+            if (openToday) dateWindow.todayIndex.toFloat()
+            else listAlignment?.toFloat() ?: listScrubOffset
+                ?: (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+        }
+    }
     val listDateMoving = listScrubbing || pagerState.isScrollInProgress
 
     LaunchedEffect(pagerState.settledPage, listDateMoving, listAlignment, currentScope, isGrid, pendingFocus) {
@@ -999,17 +1006,21 @@ internal fun NativeItemsPage(
         { d -> AcademicTimetable.planFor(doc, d).blocks.isNotEmpty() }
     }
     val dayUrgency: (String) -> ItemsDayUrgency = remember(models, tasks, exams, s.done) {
-        { d ->
-            val hasExam = exams.any { it.date == d }
-            val hasDueTask = tasks.any { it.id !in s.done && it.dueMs != null && AcademicClock.moment(it.dueMs).date == d }
-            val hasUrgentItem = models.any { it.date == d && !it.done && it.priority == ItemsPriority.URGENT }
-            val hasNormalItem = models.any { it.date == d && !it.done }
-            when {
-                hasExam || hasDueTask || hasUrgentItem -> ItemsDayUrgency.URGENT
-                hasNormalItem -> ItemsDayUrgency.NORMAL
-                else -> ItemsDayUrgency.NONE
+        // Index once per data change for both the week strip and month drawer.
+        val byDate = HashMap<String, ItemsDayUrgency>()
+        for (item in models) {
+            val date = item.date ?: continue
+            if (!item.done && byDate[date] != ItemsDayUrgency.URGENT) {
+                byDate[date] = if (item.priority == ItemsPriority.URGENT) ItemsDayUrgency.URGENT else ItemsDayUrgency.NORMAL
             }
         }
+        for (task in tasks) {
+            val due = task.dueMs ?: continue
+            if (task.id !in s.done) byDate[AcademicClock.moment(due).date] = ItemsDayUrgency.URGENT
+        }
+        for (exam in exams) exam.date?.let { byDate[it] = ItemsDayUrgency.URGENT }
+        val lookup: (String) -> ItemsDayUrgency = { date -> byDate[date] ?: ItemsDayUrgency.NONE }
+        lookup
     }
 
     // Counts for scope bar
@@ -1300,7 +1311,7 @@ internal fun NativeItemsPage(
                 scope = currentScope,
                 isGrid = isGrid,
                 focusedDate = if (openToday) dateWindow.today else focusedDate,
-                listOffset = listOffset,
+                readListOffset = readListOffset,
                 dateMoving = if (isGrid) gridDateMoving || isGridDragging else listDateMoving,
                 calOffset = calOffset,
                 calColsF = calColsF,
@@ -1328,7 +1339,7 @@ internal fun NativeItemsPage(
                     updateLivePill(null)
                     val date = when {
                         isGrid && gridDateMoving -> dateWindow.centerDate(calOffset, calColsF)
-                        !isGrid && listDateMoving -> dateWindow.dateAt(listOffset.roundToInt())
+                        !isGrid && listDateMoving -> dateWindow.dateAt(readListOffset().roundToInt())
                         else -> focusedDate
                     }
                     val idx = dateWindow.indexOf(date).takeIf { it >= 0 } ?: dateWindow.todayIndex
@@ -1364,7 +1375,7 @@ internal fun NativeItemsPage(
                 onScrubCalOffset = ::panGridTo,
                 onReleaseCalScrub = ::releaseGridPan,
                 onBeginListScrub = {
-                    val start = listOffset
+                    val start = readListOffset()
                     listNavigation?.cancel()
                     listAlignment = null
                     listScrubbing = true
