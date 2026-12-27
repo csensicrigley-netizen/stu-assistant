@@ -4,7 +4,6 @@ import { PILL, STEP_IN } from "../lib/motion";
 import { BIG_SECTIONS } from "../lib/sections";
 import { Icon } from "./Icon";
 import { onRadioKey } from "./Segmented";
-import orbit from "../assets/meridian.webp";
 import "../styles/landing-showcase.css";
 
 const modes = [
@@ -91,7 +90,6 @@ export function LandingHeroWindow() {
 
   return (
     <div className="ld-stage">
-      <img src={orbit} className="ld-orbit" width="1920" height="1540" alt="" fetchPriority="high" />
       <div className="ld-device" role="group" aria-label="STU 助手交互预览，内容为示例">
         <div className="ld-screen">
           <Status />

@@ -171,3 +171,62 @@ html:has(.ld-qr[open]) { overflow: hidden; }
 @media (forced-colors:active) {
   .ld :is(button,a) { border: 1px solid ButtonText; }
 }
+
+/* Product-led refinement. Keep the page quiet so the schedule preview carries
+   the visual weight. The previous orbit and glossy chrome made the hero read
+   like a generic device mockup. */
+html:has(.ld), html:has(.ld) body { background: #101114 !important; }
+.ld {
+  --ld-night: #101114;
+  --ld-paper: #f5f5f7;
+  --ld-text: #b8bac1;
+  --ld-muted: #898c95;
+  --ld-blue: #8fb8ff;
+  --ld-line: rgb(255 255 255 / 9%);
+  --ld-panel: #1a1c20;
+  background:
+    radial-gradient(900px 620px at 76% 18%, rgb(44 57 82 / 14%), transparent 65%),
+    var(--ld-night);
+}
+.ld .ld-header { background: rgb(16 17 20 / 88%); border-color: rgb(255 255 255 / 8%); }
+.ld .ld-nav { height: 64px; }
+.ld .ld-brand { color: #f2f3f5; font-size: 18px; }
+.ld .ld-start::before { background: #f2f3f5; }
+.ld .ld-start { color: #15161a; }
+.ld .ld-hero {
+  grid-template-columns: minmax(0, .87fr) minmax(340px, 1.13fr);
+  min-height: clamp(650px, 86svh, 790px);
+  padding-block: 54px 56px;
+}
+.ld .ld-intro { padding-left: 0; max-width: 510px; }
+.ld h1.ld-display {
+  margin-bottom: 14px;
+  font-size: clamp(58px, 6.25vw, 88px);
+  letter-spacing: -.06em;
+}
+.ld .ld-headline { color: #e0e1e5; font-size: clamp(24px, 2.3vw, 32px); letter-spacing: -.045em; }
+.ld .ld-summary { max-width: 440px; margin-top: 18px; color: #a2a5ae; font-size: clamp(16px, 1.25vw, 18px); line-height: 1.7; }
+.ld .ld-actions { margin-top: 30px; }
+.ld .ld-button { min-height: 50px; padding-inline: 21px; font-size: 15px; }
+.ld .ld-primary { background: #f2f3f5; color: #16171a; box-shadow: none; }
+.ld .ld-secondary { background: #1a1c20; box-shadow: inset 0 0 0 1px rgb(255 255 255 / 12%); color: #e7e8eb; }
+.ld .ld-platform { color: #838690; }
+.ld .ld-platform button, .ld .ld-feedback { color: var(--ld-blue); }
+.ld .ld-explore { color: #777a83; }
+.ld .ld-end h2 { font-size: clamp(32px, 3.8vw, 54px); }
+.ld .ld-end p { color: #a2a5ae; }
+@media (max-width: 800px) {
+  .ld .ld-hero {
+    grid-template-columns: 100%;
+    gap: 34px;
+    min-height: auto;
+    padding-block: clamp(38px, 7svh, 70px) 28px;
+  }
+  .ld .ld-intro { max-width: none; text-align: center; padding: 0; }
+  .ld h1.ld-display { font-size: clamp(52px, 14.8vw, 76px); margin-bottom: 12px; }
+  .ld .ld-headline { font-size: clamp(21px, 5.85vw, 30px); }
+  .ld .ld-summary { max-width: none; font-size: 16px; line-height: 1.6; margin-top: 14px; }
+  .ld .ld-actions { justify-content: center; margin-top: 24px; }
+  .ld .ld-platform { justify-content: center; margin-top: 5px; }
+  .ld .ld-stage { margin: 0 auto 22px; --ld-width: min(310px, 80vw); }
+}

@@ -125,3 +125,39 @@
 }
 @media (prefers-reduced-motion: reduce) { .ld .ld-slider { cursor: default; } }
 :root[data-lite] .ld .ld-orbit { animation: none; }
+
+/* Quiet product preview. Use one material layer and let the live example do
+   the explaining. No decorative ring, metallic rim, or fake device controls. */
+.ld .ld-stage {
+  --ld-width: clamp(290px, 31svh, 330px);
+  margin-left: 0;
+  justify-self: center;
+  width: min(100%, 460px);
+}
+.ld .ld-orbit { display: none; }
+.ld .ld-device {
+  width: min(var(--ld-width), 100%);
+  padding: 6px;
+  border: 1px solid rgb(255 255 255 / 15%);
+  border-radius: 39px;
+  background: #1b1d21;
+  box-shadow: 0 28px 70px -38px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+.ld .ld-device::before, .ld .ld-device::after { display: none; }
+.ld .ld-screen {
+  border-radius: 33px;
+  background: linear-gradient(160deg, #1d2026, #111317 78%);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%);
+}
+.ld .ld-status { color: #d9dbe0; }
+.ld .ld-status i { background: #0b0c0f; box-shadow: 0 0 0 1px #262a31; }
+.ld .ld-scene {
+  background: linear-gradient(135deg, #293b5b, #172235 68%, #14171d);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%), 0 12px 24px -16px #000;
+}
+.ld .ld-dock {
+  background: #1e2229;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%), inset 0 0 0 1px rgb(255 255 255 / 5%);
+}
+.ld .ld-marker { background: #2b3a53; box-shadow: inset 0 1px 0 rgb(175 209 255 / 24%); }
+.ld .ld-stage-caption { color: #7e828c; }
