@@ -1359,3 +1359,19 @@ html:has(.ld) body {
     margin-top: 96px;
   }
 }
+
+/* This block intentionally comes after the visual refresh so reduced-motion
+   users keep the guarantee even when a component token adds a transition. */
+@media (prefers-reduced-motion: reduce) {
+  .ld .ld-btn,
+  .ld .ld-btn__badge,
+  .ld .ld-nav__pill,
+  .ld .ld-nav__dot,
+  .ld .ld-nav__link,
+  .ld .ld-footer__link,
+  .ld .ld-announce,
+  .ld .ld-announce__dismiss,
+  .ld .ld-modal__close {
+    transition: none !important;
+  }
+}
