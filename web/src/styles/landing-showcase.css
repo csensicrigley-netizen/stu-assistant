@@ -935,6 +935,64 @@
   --orb-sway: -1.4deg;
 }
 
+/* Dark-stage treatment. The inner product surface stays light and legible while
+   the surrounding chrome recedes into the landing canvas. */
+.ld .ld-showcase {
+  max-width: 1120px;
+  padding: 18px 0 24px;
+}
+
+.ld .ld-win {
+  max-width: 760px;
+  padding: 13px 16px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  background-image: linear-gradient(140deg, #0a84ff 0%, #2997ff 48%, #6fc8ff 100%);
+  box-shadow: 0 34px 80px -38px rgba(41, 151, 255, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+
+.ld .ld-win::before {
+  background-image:
+    radial-gradient(circle at 18% 8%, rgba(255, 255, 255, 0.32), rgba(255, 255, 255, 0) 50%),
+    linear-gradient(140deg, rgba(255, 255, 255, 0.12), rgba(24, 192, 233, 0.02));
+}
+
+.ld .ld-win__card {
+  box-shadow: 0 20px 42px -22px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
+}
+
+.ld .ld-orb__face {
+  box-shadow: 0 24px 52px -30px rgba(41, 151, 255, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.52);
+}
+
+@media (max-width: 767px) {
+  .ld .ld-showcase {
+    padding: 8px 0 14px;
+  }
+
+  .ld .ld-win {
+    width: 100%;
+    padding: 10px 10px 12px;
+    border-radius: 20px;
+  }
+
+  .ld .ld-win__clock {
+    display: none;
+  }
+
+  .ld .ld-orbs {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ld .ld-win,
+  .ld .ld-orb__face,
+  .ld .ld-orb__float {
+    will-change: auto !important;
+    animation: none !important;
+  }
+}
+
 /* --------------------------------------------------------------------------
    Responsive (<860px & <560px): Non-overflowing Dock & Compact Card
    -------------------------------------------------------------------------- */
@@ -1257,5 +1315,24 @@
   .ld .ld-today__live-dot,
   .ld .ld-campus__live-dot {
     animation: none;
+  }
+}
+
+/* Final mobile overrides keep the hero focused and cheap to render. */
+@media (max-width: 767px) {
+  .ld .ld-showcase {
+    padding: 8px 0 14px;
+  }
+
+  .ld .ld-win {
+    width: 100%;
+    max-width: none;
+    padding: 10px 10px 12px;
+    border-radius: 20px;
+  }
+
+  .ld .ld-win__clock,
+  .ld .ld-orbs {
+    display: none;
   }
 }

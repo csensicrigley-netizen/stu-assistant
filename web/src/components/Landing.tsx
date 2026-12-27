@@ -81,25 +81,25 @@ export function Landing({
 
   const apkUrl = apkHref("/download/stu-assistant.apk");
 
-  /* Keep browser chrome pure white while Landing is mounted; restore user theme on unmount */
+  /* Match the landing canvas while mounted, then restore the app theme on unmount. */
   useEffect(() => {
     const meta = document.querySelector('meta[name="theme-color"]');
     if (!meta) return;
     let prev = meta.getAttribute("content");
-    if (prev !== "#ffffff") {
-      meta.setAttribute("content", "#ffffff");
+    if (prev !== "#06070a") {
+      meta.setAttribute("content", "#06070a");
     }
     const obs = new MutationObserver(() => {
       const cur = meta.getAttribute("content");
-      if (cur !== "#ffffff") {
+      if (cur !== "#06070a") {
         if (cur !== null) prev = cur;
-        meta.setAttribute("content", "#ffffff");
+        meta.setAttribute("content", "#06070a");
       }
     });
     obs.observe(meta, { attributes: true, attributeFilter: ["content"] });
     return () => {
       obs.disconnect();
-      if (prev !== null && prev !== "#ffffff") {
+      if (prev !== null && prev !== "#06070a") {
         meta.setAttribute("content", prev);
       }
     };

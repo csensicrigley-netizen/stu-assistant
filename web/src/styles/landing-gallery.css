@@ -1088,3 +1088,35 @@
     transition: none !important;
   }
 }
+
+/* Dark landing chrome, light product snapshots. Keep controls readable on the
+   glass shell while preserving the high-contrast white preview surfaces. */
+.ld .ld-prev {
+  color: #c7ccd5;
+}
+
+.ld .ld-prev > .ld-prev-bar .ld-prev-label {
+  color: #f5f7fb;
+}
+
+.ld .ld-prev > .ld-prev-bar .ld-prev-muted {
+  color: #858b97;
+}
+
+.ld .ld-prev-sidebar__item {
+  color: #aeb4bf;
+}
+
+.ld .ld-prev-sidebar__item[aria-pressed="true"] {
+  color: #f5f7fb;
+}
+
+.ld .ld-prev-sidebar__item:not([aria-pressed="true"]):hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f5f7fb;
+}
+
+.ld .ld-prev-surface,
+.ld .ld-prev-pane {
+  box-shadow: 0 12px 26px -20px rgba(0, 0, 0, 0.72);
+}
