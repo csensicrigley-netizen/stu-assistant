@@ -11,5 +11,7 @@
   ],
   "mandatory": false,
   "releasedAt": "2026-12-27T14:51:02+08:00",
-  "minSupported": "1.0.0"
+  "minSupported": "1.0.0",
+  "sha256": "2f4b36a0c3c4f0ad73a09dcff9e98da6ae044d2f9068cf6357253584a1abc903",
+  "size": 12831688
 }
