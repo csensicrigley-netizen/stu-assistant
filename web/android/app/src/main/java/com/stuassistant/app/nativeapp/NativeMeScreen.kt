@@ -11,6 +11,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
@@ -1163,10 +1164,10 @@ internal fun NativeAppearancePreferences(store: NativeStore, s: NativeState) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             NText("校园色", 17, bold = true)
             Spacer(Modifier.width(8.dp))
-            NText(
-                "${selected.label} · ${selected.subtitle}", 13, color = c.brand, bold = true,
-                align = TextAlign.End, modifier = Modifier.weight(1f),
-            )
+            StatusIsland(s, Modifier.weight(1f)) {
+                NText("${selected.label} · ${selected.subtitle}", 13, color = c.brand, bold = true,
+                    align = TextAlign.End)
+            }
         }
         NativePaletteGrid(selected.key) { key ->
             if (key != selected.key) {
@@ -1218,6 +1219,11 @@ internal fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) 
                             animationSpec = if (reduced) snap() else NativeMotion.pop(.001f),
                             label = "campus-color",
                         )
+                        val beadHeight by animateFloatAsState(
+                            if (pressed && !reduced) 1.043f else if (active) 1f else .93f,
+                            if (reduced) snap() else spring(.68f, 535f),
+                            label = "campus-bead-height",
+                        )
                         val bead: @Composable () -> Unit = {
                             val surface = remember(option.key) {
                                 Brush.linearGradient(
@@ -1231,7 +1237,10 @@ internal fun NativePaletteGrid(selectedKey: String, onSelect: (String) -> Unit) 
                             Box(
                                 Modifier
                                     .size(38.dp)
-                                    .graphicsLayer { scaleX = beadScale; scaleY = beadScale }
+                                    .graphicsLayer {
+                                        scaleX = beadScale
+                                        scaleY = beadHeight
+                                    }
                                     .then(if (active) Modifier.border(2.dp, c.brand, CircleShape) else Modifier)
                                     .padding(4.dp)
                                     .background(surface, CircleShape),

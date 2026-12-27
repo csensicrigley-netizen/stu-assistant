@@ -115,12 +115,14 @@ internal fun CampusTodayHero(
     val horizon = lerp(c.surface, accent, .18f + night * .035f)
     BoxWithConstraints(
         Modifier.fillMaxWidth()
+            .campusStack(accent, 26)
             .then(if (upcomingExam != null) Modifier.nativeCardAction(onExam, shape = shape)
             else if (openable != null) Modifier.nativeCardAction(
                 { onOpen(openable, if (lesson == null) later?.date else null) }, shape = shape,
             ) else Modifier.semantics(mergeDescendants = true) {})
             .clip(shape)
             .background(Brush.linearGradient(listOf(top, lerp(top, horizon, .38f), horizon)))
+            .lightTrace(openable?.key ?: upcomingExam?.exam?.id, shape)
             .then(if (glass) Modifier.campusGlassFinish(shape, c.surface, accent, night,
                 elevated = true, tinted = true, edgeOnly = true)
             else Modifier.border(1.dp, c.border, shape)),
@@ -181,7 +183,10 @@ internal fun CampusTodayHero(
                         focus.live -> currentNativeSemanticTones().leaf
                         else -> c.brand
                     }
-                    Box(Modifier.size(8.dp).background(liveColor, CircleShape))
+                    Box(Modifier.size(14.dp).background(liveColor.copy(alpha = .14f), CircleShape),
+                        contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(7.dp).background(liveColor, CircleShape))
+                    }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         NText(
                             if (tight) caption.replace(" · ", "\n") else caption,

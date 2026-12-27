@@ -1307,7 +1307,18 @@ private fun ItemsGridEventCard(
     val compact = heightPx < with(density) { 26.dp.toPx() }
     val showDot = dens < 5 && !compact
     val titleText = item.title
-    val showTime = dens < 5 && heightPx >= with(density) { (if (item.isDeadlinePoint) 34.dp else 40.dp).toPx() }
+    val lineSpace = with(density) { heightPx - 8.dp.toPx() }
+    val timeSpace = with(density) { 12.sp.toPx() + 1.dp.toPx() }
+    val showTime = dens < 5 && lineSpace >= timeSpace + with(density) { 13.5.sp.toPx() } &&
+        widthPx >= with(density) { 34.sp.toPx() + 12.dp.toPx() }
+    val titleSpace = lineSpace - if (showTime) timeSpace else 0f
+    val lineHeight = when {
+        compact -> 11f
+        dens >= 7 -> 10.5f
+        dens == 5 -> 12f
+        else -> 13.5f
+    }
+    val linesThatFit = with(density) { (titleSpace / lineHeight.sp.toPx()).toInt().coerceAtLeast(1) }
     val startClock = AcademicClock.clock(startDisplayMin)
     val endClock = AcademicClock.clock(endDisplayMin)
     val timeLabel = buildString {
@@ -1342,7 +1353,7 @@ private fun ItemsGridEventCard(
             .clip(shape)
             .background(fillBrush)
             .border(borderWidth, borderColor, shape)
-            .alpha(if (item.done) 0.58f else 1f)
+            .alpha(if (item.done) 0.76f else 1f)
             .padding(
                 horizontal = when {
                     dens >= 7 -> 2.dp
@@ -1373,10 +1384,9 @@ private fun ItemsGridEventCard(
                 BasicText(
                     titleText,
                     maxLines = when {
-                        compact -> 1
-                        dens >= 7 -> 3
-                        compactSharedOneLine -> 1
-                        else -> 2
+                        compact || compactSharedOneLine -> 1
+                        dens >= 7 -> minOf(linesThatFit, 3)
+                        else -> minOf(linesThatFit, 2)
                     },
                     overflow = TextOverflow.Ellipsis,
                     style = nativeTextStyle(
@@ -1387,12 +1397,7 @@ private fun ItemsGridEventCard(
                             dens == 5 -> 10f
                             else -> 11f
                         },
-                        lineHeightSp = when {
-                            compact -> 11f
-                            dens >= 7 -> 10.5f
-                            dens == 5 -> 12f
-                            else -> 13.5f
-                        },
+                        lineHeightSp = lineHeight,
                         weight = FontWeight.Bold,
                         decoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None,
                     ),
@@ -1409,6 +1414,7 @@ private fun ItemsGridEventCard(
                         sizeSp = 10f,
                         lineHeightSp = 12f,
                         weight = FontWeight.Medium,
+                        tabularNums = true,
                     ),
                 )
             }

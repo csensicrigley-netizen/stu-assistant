@@ -500,7 +500,7 @@ internal fun CampusSyncButton(state: NativeState, nowMs: Long, onClick: () -> Un
         enabled = !state.loading && !state.syncing,
         haptic = if (state.sample) NativeButtonHaptic.Navigation else NativeButtonHaptic.Submit,
         showsStatus = true,
-        modifier = Modifier.graphicsLayer {
+        modifier = Modifier.lightTrace(state.syncing, com.kyant.shapes.Capsule()).graphicsLayer {
             compositingStrategy = CompositingStrategy.ModulateAlpha
             alpha = pulse
         },

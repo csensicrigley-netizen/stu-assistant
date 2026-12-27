@@ -480,11 +480,11 @@ internal fun NativeCalendarComposer(
 }
 
 @Composable private fun CalendarOptionRow(label: String, value: String, click: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = click), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).clickable(onClick = click).padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         NText(label, 16, true)
         BasicText(value, Modifier.weight(1f), style = TextStyle(color = LocalNativeColors.current.muted, fontSize = 15.sp, fontFamily = NativeFontFamily),
-            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
         NativeIcon("chevron-right", LocalNativeColors.current.muted, size = 18.dp)
     }
 }

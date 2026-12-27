@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { MotionConfig } from "motion/react";
 import App from "./App";
 import { installInteractionFeedback } from "./lib/haptics";
+import { lowMemory } from "./lib/finish";
 
 import "./styles/tokens.css";
 import "./styles/emboss.css";
@@ -10,6 +11,7 @@ import "./styles/fan.css";
 import "./styles/landing.css";
 import "./styles/app.css";
 import "./styles/refresh.css";
+import "./styles/finish.css";
 
 /**
  * ?frame=1 means "running inside the phone shell on the demo page". A real
@@ -17,6 +19,7 @@ import "./styles/refresh.css";
  * shell passes them in and the App reserves the same space it would on a phone.
  */
 const params = new URLSearchParams(location.search);
+if (lowMemory) document.documentElement.dataset.lite = "true";
 if (params.has("frame")) {
   const root = document.documentElement;
   root.style.setProperty("--safe-t", params.get("safe-t") ?? "54px");

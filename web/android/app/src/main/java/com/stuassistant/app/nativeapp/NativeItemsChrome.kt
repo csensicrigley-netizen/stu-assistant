@@ -73,7 +73,6 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -90,6 +89,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -1171,15 +1172,19 @@ internal fun ItemsUndoToast(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val reduced = LocalLiquidGlassReducedMotion.current
     val utilHaptic = nHapticFeedback(NativeButtonHaptic.Utility.release)
-    val shape = remember { RoundedRectangle(18.dp) }
+    val shape = remember { RoundedRectangle(22.dp) }
+    val fineMotion by rememberUpdatedState(itemsFineMotionEnabled())
 
     AnimatedContent(
         targetState = toast,
         contentKey = { it != null },
         modifier = modifier,
         transitionSpec = {
-            if (reduced) EnterTransition.None togetherWith ExitTransition.None
-            else (fadeIn(tween(180)) + slideInToastEnter()) togetherWith (fadeOut(tween(160)) + slideOutToastExit())
+            // Reserve the actual content height. Default size clipping used to crop the
+            // countdown and long course titles while the panel was still arriving.
+            if (reduced) (EnterTransition.None togetherWith ExitTransition.None).using(null)
+            else ((fadeIn(tween(170)) + slideInToastEnter()) togetherWith
+                (fadeOut(tween(150)) + slideOutToastExit())).using(null)
         },
         label = "items-undo-toast",
     ) { current ->
@@ -1191,15 +1196,20 @@ internal fun ItemsUndoToast(
         LaunchedEffect(current.id) {
             progressState.floatValue = 1f
             secondsState.intValue = 5
+            if (!current.hasUndo) {
+                delay(durationMs.toLong())
+                onExpired(current.id)
+                return@LaunchedEffect
+            }
             val startUptime = android.os.SystemClock.uptimeMillis()
             while (true) {
                 val elapsed = android.os.SystemClock.uptimeMillis() - startUptime
                 val remaining = (1f - elapsed.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                progressState.floatValue = remaining
                 val nextSec = ceil((remaining * 5f).toDouble()).toInt().coerceIn(1, 5)
+                progressState.floatValue = if (fineMotion) remaining else nextSec / 5f
                 if (nextSec != secondsState.intValue) secondsState.intValue = nextSec
                 if (elapsed >= durationMs) break
-                delay(32L)
+                delay(if (fineMotion) 32L else (1000L - elapsed % 1000L))
             }
             onExpired(current.id)
         }
@@ -1207,7 +1217,8 @@ internal fun ItemsUndoToast(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(maxOf(48f, 16f * LocalDensity.current.fontScale + 20f).dp)
+                .semantics { liveRegion = LiveRegionMode.Polite }
+                .heightIn(min = maxOf(54f, 16f * LocalDensity.current.fontScale + 20f).dp)
                 .shadow(10.dp, shape, ambientColor = Color.Black.copy(alpha = 0.22f))
                 .drawBackdrop(
                     backdrop = backdrop,
@@ -1227,8 +1238,9 @@ internal fun ItemsUndoToast(
         ) {
             Row(
                 Modifier
-                    .fillMaxSize()
-                    .padding(start = 12.dp, end = 8.dp),
+                    .fillMaxWidth()
+                    .align(Alignment.Center)
+                    .padding(start = 14.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(9.dp),
             ) {
@@ -1254,7 +1266,7 @@ internal fun ItemsUndoToast(
                 BasicText(
                     current.message,
                     modifier = Modifier.weight(1f),
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     style = nativeTextStyle(c.ink, 13f, 16f, FontWeight.SemiBold),
                 )
@@ -1280,21 +1292,6 @@ internal fun ItemsUndoToast(
                     }
                 }
             }
-            if (current.hasUndo) {
-                val barColor = c.brand.copy(alpha = 0.78f)
-                Canvas(
-                    Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth()
-                        .height(2.dp)
-                        .clearAndSetSemantics {},
-                ) {
-                    drawRect(
-                        color = barColor,
-                        size = Size(size.width * progressState.floatValue.coerceIn(0f, 1f), size.height),
-                    )
-                }
-            }
         }
     }
 }
@@ -1313,7 +1310,8 @@ private fun ItemsCountdownDigit(
 }
 
 private fun slideInToastEnter() =
-    androidx.compose.animation.slideInVertically(spring(0.84f, 440f)) { it / 2 } + scaleIn(tween(200), initialScale = 0.96f)
+    androidx.compose.animation.slideInVertically(spring(0.82f, 430f)) { it / 3 } +
+        scaleIn(spring(.72f, 385f), initialScale = .91f)
 
 private fun slideOutToastExit() =
     androidx.compose.animation.slideOutVertically(tween(160)) { it / 3 } + scaleOut(tween(160), targetScale = 0.97f)

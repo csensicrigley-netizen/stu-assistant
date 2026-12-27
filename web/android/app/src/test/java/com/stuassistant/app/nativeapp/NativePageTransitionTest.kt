@@ -10,6 +10,39 @@ import org.junit.Test
 
 class NativePageTransitionTest {
 
+    @Test fun reversingFoldKeepsOneBoundaryWithNoHoles() {
+        for (i in 0..40) {
+            val a = i / 40f
+            val b = (1f - a) * .86f
+            val x = foldBoundary(781f, a, b, forward = true)
+            assertTrue(x in 0f..781f)
+            assertEquals(x, foldBoundary(781f, b, a, forward = false), 0f)
+        }
+        assertEquals(781f, foldBoundary(781f, 0f, 1f, true), 0f)
+        assertEquals(0f, foldBoundary(781f, 1f, 0f, true), 0f)
+    }
+
+    @Test fun foldHasNoResidualRotationAndReversesWithoutAJump() {
+        for (deep in listOf(false, true)) {
+            for (x in listOf(0f, -.02f, .02f)) assertEquals(0f, pageFoldDegrees(x, deep), 0f)
+            for (x in listOf(.1f, 5f, 16f, 26f, 480f)) {
+                assertEquals(-pageFoldDegrees(x, deep), pageFoldDegrees(-x, deep), .001f)
+                assertTrue(pageFoldDegrees(x, deep) in -14f..0f)
+            }
+        }
+        assertTrue(pageFoldDegrees(15f, true) < pageFoldDegrees(15f, false))
+    }
+
+    @Test fun liquidTrackFollowsThePhysicalTabOrderAndClampsStaleSelections() {
+        assertEquals(0, physicalSelectorIndex(4, 0, true))
+        assertEquals(0, physicalSelectorIndex(-1, 4, false))
+        assertEquals(0, physicalSelectorIndex(6, 4, true))
+        for (i in 0..3) {
+            assertEquals(i, physicalSelectorIndex(i, 4, false))
+            assertEquals(3 - i, physicalSelectorIndex(i, 4, true))
+        }
+    }
+
     @Test fun memoryPressureDropsOnlyDormantTabsWhileMotionKeepsItsLayers() {
         var host = initialWarmTabHostState(NativePageRoute("today", "home"))
         for (name in listOf("week", "items", "campus", "me")) {

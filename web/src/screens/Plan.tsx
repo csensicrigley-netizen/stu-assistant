@@ -16,6 +16,7 @@ import { addDaysIso, dayStartMs, daysUntil, moment, monthDayCn, useNow, WEEKDAY_
 import { JELLY_SOFT, OUT, PILL, SETTLE, STEP_IN, TAP } from "../lib/motion";
 import { planApi, planErrorText, type Plan, type PlanSummary } from "../lib/plan-api";
 import { useHorizontalSwipe } from "../lib/useHorizontalSwipe";
+import { completeBurst } from "../lib/finish";
 import { Icon } from "../components/Icon";
 import { Empty, ModePill, Notice, PageHead, Section, rise } from "../components/Layout";
 
@@ -135,12 +136,13 @@ export function PlanScreen() {
     [items, day],
   );
 
-  const toggle = async (plan: Plan) => {
+  const toggle = async (plan: Plan, button: HTMLButtonElement) => {
     const next = !plan.done;
     // 先动界面：勾一下要立刻有反馈，别等网络
     setItems((prev) => prev.map((p) => (p.id === plan.id ? { ...p, done: next } : p)));
     try {
       const saved = await planApi.toggle(plan.id, next);
+      if (saved.done && next) completeBurst(button);
       setItems((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
       void load(true);
     } catch (exc) {
@@ -346,7 +348,7 @@ export function PlanScreen() {
                             plan={plan}
                             index={i}
                             reduced={reduced}
-                            onToggle={() => void toggle(plan)}
+                            onToggle={(button) => void toggle(plan, button)}
                             onDelete={() => void remove(plan)}
                             onMove={(delta) => void move(plan, delta)}
                             canUp={rows[0]?.id !== plan.id}
@@ -501,7 +503,7 @@ function PlanRow({
   plan: Plan;
   index: number;
   reduced: boolean;
-  onToggle: () => void;
+  onToggle: (button: HTMLButtonElement) => void;
   onDelete: () => void;
   onMove: (delta: -1 | 1) => void;
   canUp: boolean;
@@ -555,7 +557,7 @@ function PlanRow({
         role="checkbox"
         aria-checked={plan.done}
         aria-label={`${plan.done ? "取消完成" : "标记完成"}：${plan.title}`}
-        onClick={onToggle}
+        onClick={(event) => onToggle(event.currentTarget)}
         whileTap={reduced ? undefined : { scale: 0.9 }}
         transition={TAP}
       >

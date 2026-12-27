@@ -3,6 +3,9 @@ package com.stuassistant.app.nativeapp
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -13,9 +16,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import com.kyant.shapes.RoundedRectangle
+import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -148,12 +153,8 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
         }
     }
     NPage("导入课表","纯本地离线 · $semester",actions={NButton("‹ 我的",{onNavigate("me")},enabled=busy!="save"&&busy!="clear",haptic=NativeButtonHaptic.Navigation)}) {
-        NText("全部在手机本地离线解析并加密保存，不会上传服务器。录完后和自动同步的课表共用同一套页面和作息时间。",14,muted=true)
-        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-            listOf("选校区","录入","核对","完成").forEachIndexed {i,label->
-                NText("${if(i<step)"✓"else i+1} $label",13,bold=i==step,muted=i!=step,maxLines=1,softWrap=false,tabularNums=true)
-            }
-        }
+        ImportStepHeader(step)
+        if (step == 0) NText("选择校区后，粘贴课表、选择 CSV 文件或逐门录入。全程离线，课表仅在本机加密保存。",14,muted=true)
         NativeDirectionalContent(
             targetState = step,
             orderOf = { it },
@@ -184,17 +185,13 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
+                            NIconBadge(when (id) { "main" -> "campus"; "med" -> "book"; else -> "calendar" })
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 NText(name, 15, bold = true)
                                 NText(hint, 13, muted = true)
-                            }
-                            if (existing == id) {
-                                NText("这个学期已录过", 13, muted = true, maxLines = 1, softWrap = false)
+                                if (existing == id) NText("本学期已导入", 13, bold = true, color = colors.brand)
                             }
                             NativeIcon("chevron-right", colors.muted, size = 17.dp)
-                        }
-                        if (id == "med") {
-                            NText("医学院同学也可选择手动录入；录完后与自动同步课表完全一致。", 14, muted = true)
                         }
                     }
                 }
@@ -250,7 +247,9 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
             }
             1->{
                 NButton("‹ 换校区",{go(0)},enabled=busy==null,haptic=NativeButtonHaptic.Navigation)
-                NChips(importMethods,method,{if(busy==null){method=it;problem=null;notice=null}})
+                val shortMethods = listOf("paste" to "粘贴", "csv" to "CSV", "manual" to "逐门")
+                NChips(if (LocalDensity.current.fontScale > 1.15f) shortMethods else importMethods,
+                    method,{if(busy==null){method=it;problem=null;notice=null}},haptic="selection")
                 when(method) {
                     "paste"->{
                         NField("把课表粘在这里",text,{text=it},multiline=true,enabled=busy==null,placeholder="前端工程实践 | 周四 6-9节 | 1-16周 | 沈清扬 | 实验楼-数字媒体室508\n高等数学 | 周一 1-2节,周三 3-4节 | 1-16周 | 林致远 | 明理楼-A201",minHeight=190)
@@ -283,7 +282,17 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                 val pair=stats?.optJSONArray("weeks")
                 val from=pair?.optInt(0)?.takeIf{it>0}?:weeks.minOrNull()?:0
                 val to=pair?.optInt(1)?.takeIf{it>0}?:weeks.maxOrNull()?:0
-                NCard {Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {Column{NText("课程",13,muted=true,maxLines=1,softWrap=false);NText("${courses.size} 门",22,true,maxLines=1,softWrap=false,tabularNums=true)};Column{NText("上课",13,muted=true,maxLines=1,softWrap=false);NText("$meetings 段",22,true,maxLines=1,softWrap=false,tabularNums=true)};Column(horizontalAlignment=Alignment.End){NText("周次",13,muted=true,maxLines=1,softWrap=false);NText(if(to==0)"周次未标注"else if(from==to)"第 $from 周"else"$from–$to 周",18,true,maxLines=1,softWrap=false,tabularNums=true)}}}
+                NCard {
+                    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        val range = when { to == 0 -> "未标注"; from == to -> "第 $from 周"; else -> "$from–$to 周" }
+                        listOf("课程" to "${courses.size} 门", "上课" to "$meetings 段", "周次" to range).forEach { (name, value) ->
+                            Column {
+                                NText(name, 13, muted = true)
+                                NText(value, 19, bold = true, tabularNums = true)
+                            }
+                        }
+                    }
+                }
                 val errors=academicStrings(raw?.optJSONArray("errors"))
                 if(errors.isNotEmpty())NCard {NText("有 ${errors.size} 处没读懂",16,true);errors.forEach{NError(it)};NText("这几行先跳过了，改好再解析一次；其余课可以照常导入。",14,muted=true)}
                 val warnings=academicStrings(raw?.optJSONArray("warnings"))
@@ -317,11 +326,41 @@ internal fun nativeImportDocument(doc:AcademicTimetableDoc):JSONObject = JSONObj
                 if(courses.isEmpty())NText("一门课都没解析出来，先回去改一下。每一行至少要有课程名和「周几 第几节」。",14,muted=true)
                 else if(errors.isNotEmpty())NText("也可以先导进去，回头把那几行改好再导入一次 —— 同一学期是整份覆盖，不会留两份。",14,muted=true)
             }
-            3->{NCard {NText("✓ 课表已经加密存到本机",18,true);NText("$savedAt · ${importSchools.firstOrNull{it.first==school}?.second.orEmpty()} · ${doc?.courses?.size?:0} 门课。从这一秒起它和自动同步的课表走同一套页面、同一套作息时间，全程不上传服务器。",14,muted=true)};NButton("去看课表 →",{onNavigate("week")},primary=true,modifier=Modifier.fillMaxWidth(),haptic=NativeButtonHaptic.Navigation);NText("录错了随时回来重录：同一学期再导入一次就是整份覆盖，不会留两份。",14,muted=true)}
+            3 -> {
+                NCard {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        NText("课表已加密保存", 18, true, modifier = Modifier.weight(1f))
+                        EntryFusion()
+                    }
+                    NText("$savedAt · ${importSchools.firstOrNull { it.first == school }?.second.orEmpty()} · ${doc?.courses?.size ?: 0} 门课", 14, muted = true)
+                }
+                EntryAction("去看课表", primary = true) { onNavigate("week") }
+                NText("课表只保存在本机。再次导入同一学期的课表会覆盖原有记录。", 14, muted = true)
+            }
                 }
             }
         }
         NText("节次时刻按教务处作息表算：13 节、5 个大节，第二、四、五大节各 155 分钟，晚课 19:20 开始。录进去的课仅加密存在这台手机里。",14,muted=true)
+    }
+}
+
+@Composable
+private fun ImportStepHeader(step: Int) {
+    val c = LocalNativeColors.current
+    val reduced = LocalLiquidGlassReducedMotion.current
+    val phases = listOf("校区", "录入", "核对", "完成")
+    val position by animateFloatAsState((step + 1f) / phases.size,
+        animationSpec = if (reduced) snap() else tween(270), label = "import progress")
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            phases.forEachIndexed { i, label ->
+                NText(label, 13, bold = i == step, color = if (i <= step) c.brand else c.muted)
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(4.dp).background(c.brand.copy(.13f), RoundedRectangle(2.dp))
+            .semantics { progressBarRangeInfo = ProgressBarRangeInfo(step + 1f, 1f..4f, 2) }) {
+            Box(Modifier.fillMaxWidth(position).fillMaxHeight().background(c.brand, RoundedRectangle(2.dp)))
+        }
     }
 }
 

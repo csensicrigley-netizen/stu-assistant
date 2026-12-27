@@ -200,6 +200,11 @@ class NativeActivity:ComponentActivity() {
     var gateStart by rememberSaveable {mutableStateOf("hello")}
     var gateCancelable by rememberSaveable {mutableStateOf(false)}
     val needsWelcome=!BuildConfig.LOCAL_PREVIEW&&!s.onboarded&&!s.preview
+    val tourPrefs = remember(context) {
+        if (BuildConfig.LOCAL_PREVIEW) context.getSharedPreferences("stu.preview.tour", 0) else null
+    }
+    var tour by rememberSaveable { mutableStateOf(tourPrefs?.getBoolean("viewed", false) == false) }
+    val showingTour = BuildConfig.LOCAL_PREVIEW && tour
     var prevNeedsWelcome by rememberSaveable {mutableStateOf(needsWelcome)}
     LaunchedEffect(ready,needsWelcome) {
         if(ready&&needsWelcome) {
@@ -221,6 +226,7 @@ class NativeActivity:ComponentActivity() {
     }}
     val navigate:(String)->Unit=remember {{ target ->
         when {
+            BuildConfig.LOCAL_PREVIEW && target == "preview-entry" -> tour = true
             BuildConfig.LOCAL_PREVIEW && (target == "medical" || target == "import") -> route = "me"
             target.startsWith("campus:") -> {
                 campusView = normalizeCampusSection(target.substringAfter(':'))
@@ -270,13 +276,33 @@ class NativeActivity:ComponentActivity() {
     val lowRam = remember(activity) {
         activity.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
     }
-    val showBottomNavigation = ready && !needsWelcome
+    val showBottomNavigation = ready && !needsWelcome && !showingTour
+    val richMotion = !reduced && !lowRam && !trimInactiveTabs
     val retractBottomNavigation = barSuppressor.suppressed || connect || ime || calendarOpen
     LaunchedEffect(s.hapticStrength) {if(s.hapticStrength==0)feedback.cancel()}
     BackHandler {activity.moveTaskToBack(true)}
-    BackHandler(enabled=!needsWelcome&&!connect&&!calendarOpen&&route!="today"&&sheets.entries.isEmpty()) {route=if(route=="import"||route=="medical")lastMeRoute else"today"}
-    CompositionLocalProvider(LocalCalendarComposer provides openCalendarComposer,LocalNativeColors provides colors,LocalNativeTimetableDoc provides cachedTimetable,LocalNativePalette provides s.palette,LocalNativeStyle provides s.style,LocalNativeForegroundEpoch provides resumeEpoch,LocalNativeBackdrop provides base,LocalNativeFeedback provides feedback,LocalNativeStrength provides s.hapticStrength,LocalNativeConnect provides onConnect,LocalNativeSheets provides sheets,LocalNativeBottomBarSuppressor provides barSuppressor,LocalLiquidGlassDarkTheme provides dark,LocalLiquidGlassAccentColor provides colors.brand,LocalLiquidGlassReducedMotion provides reduced,LocalLiquidGlassThemeProgress provides themeProgress) {
-        Box(Modifier.fillMaxSize().background(if(launchState.active) launchStageColor(dark) else colors.bg)) {
+    BackHandler(enabled=!needsWelcome&&!showingTour&&!connect&&!calendarOpen&&route!="today"&&sheets.entries.isEmpty()) {route=if(route=="import"||route=="medical")lastMeRoute else"today"}
+    CompositionLocalProvider(
+        LocalCalendarComposer provides openCalendarComposer,
+        LocalNativeColors provides colors,
+        LocalNativeTimetableDoc provides cachedTimetable,
+        LocalNativePalette provides s.palette,
+        LocalNativeStyle provides s.style,
+        LocalNativeForegroundEpoch provides resumeEpoch,
+        LocalNativeBackdrop provides base,
+        LocalNativeFeedback provides feedback,
+        LocalNativeStrength provides s.hapticStrength,
+        LocalNativeConnect provides onConnect,
+        LocalNativeSheets provides sheets,
+        LocalNativeBottomBarSuppressor provides barSuppressor,
+        LocalLiquidGlassDarkTheme provides dark,
+        LocalLiquidGlassAccentColor provides colors.brand,
+        LocalLiquidGlassReducedMotion provides reduced,
+        LocalLiquidGlassThemeProgress provides themeProgress,
+        LocalNativeRichMotion provides richMotion,
+    ) {
+        Box(Modifier.fillMaxSize().background(if(launchState.active) launchStageColor(dark) else colors.bg)
+            .themeMirror(dark, richMotion && !ime && !launchState.active, targetColors.brand)) {
             Box(Modifier.fillMaxSize().background(colors.bg).launchIrisRevealEffect(launchState,dark=dark)) {
                 val orbPrimary = colors.brand.copy(alpha = 0.095f + 0.045f * themeProgress)
                 val orbWarm = lerp(colors.brand, Color(0xFFFFB672), 0.78f).copy(alpha = 0.065f)
@@ -306,10 +332,11 @@ class NativeActivity:ComponentActivity() {
                             }
                         },
                 )
-                val mainShellActive = !connect && !calendarOpen && sheets.entries.isEmpty()
+                val mainShellActive = !showingTour && !connect && !calendarOpen && sheets.entries.isEmpty()
                 Box(Modifier.fillMaxSize().layerBackdrop(page).nativeSheetBackground(sheets)
                     .then(if(calendarOpen) Modifier.clearAndSetSemantics {} else Modifier)) {
                     if(!ready) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){NativeLogo(80)}
+                    else if (showingTour) { /* The isolated walkthrough is drawn above the shell. */ }
                     else if(needsWelcome) NativeWelcomeScreen(
                         store = store,
                         s = s,
@@ -569,6 +596,27 @@ class NativeActivity:ComponentActivity() {
                     }
                 }
                 NativeSheetHost(sheets,combined)
+                if (BuildConfig.LOCAL_PREVIEW && ready) {
+                    AnimatedVisibility(
+                        visible = showingTour,
+                        enter = if (!richMotion) EnterTransition.None else fadeIn(tween(150)),
+                        exit = ExitTransition.None,
+                        label = "preview-onboarding",
+                    ) {
+                        val aperture = transition.animateFloat(
+                            transitionSpec = { if (richMotion) tween(345, easing = FastOutSlowInEasing) else snap() },
+                            label = "tour-reveal",
+                        ) { phase -> if (phase == EnterExitState.PostExit) 1f else 0f }
+                        Box(Modifier.fillMaxSize()
+                            .then(if (richMotion) Modifier.entryAperture { aperture.value } else Modifier)
+                            .background(colors.bg).blockInactiveLayer(!showingTour)) {
+                            PreviewEntryDemo {
+                                tourPrefs?.edit()?.putBoolean("viewed", true)?.apply()
+                                tour = false
+                            }
+                        }
+                    }
+                }
             }
             SundialLaunchOverlay(
                 state=launchState,

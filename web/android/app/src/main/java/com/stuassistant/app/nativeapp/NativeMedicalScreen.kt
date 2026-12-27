@@ -126,9 +126,12 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
 
     val pageActive = LocalNativePageActive.current
     BackHandler(enabled = pageActive) { onNavigate("me") }
-    NPage("连接医学院教务","医学院 · 本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
+    NPage("医学院教务","本机直连",actions={NButton("‹ 我的",{onNavigate("me")},haptic=NativeButtonHaptic.Navigation)}) {
         Column(Modifier.fillMaxWidth()) {
-            NText("本机直连医学院教务（jwgl.med.stu.edu.cn / sso.med.stu.edu.cn），账号密码不经过开发者服务器；同步后的课表、成绩与考试仅加密保存在本机。",14,muted=true)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                NText("账号与密码仅用于直连医学院。课表、成绩和考试信息加密保存在本机。", 14, muted = true, modifier = Modifier.weight(1f))
+                EntryFusion()
+            }
             AnimatedVisibility(
                 visible = shouldShowBindPreflightCard(s.campusNetwork, source = "med_jw"),
                 enter = campusExpandEnter(reduced),
@@ -165,7 +168,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
             }
         }
         if(isLinked) NCard {
-            NText("✓ 已经在本机连上了",18,true)
+            NText("已连接医学院教务",18,true)
             NText(listOf(status?.optString("name").orEmpty(),status?.optString("username").orEmpty()).filter{it.isNotBlank()}.joinToString(" · "),14,muted=true)
             NText("本机 Android Keystore 仅加密保留医学院会话凭证，未保存密码。凭证过期时会提示你重新连一次。",14,muted=true)
             FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -208,24 +211,29 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
                 )
             }
         } else NCard {
-            NText("医学院教务系统（jwgl.med.stu.edu.cn）与主校区相互独立；支持统一认证（免验证码）和教务本地口令（需图形验证码）两种本机直连方式。",14,muted=true)
+            NChips(
+                listOf("sso" to "统一认证", "local" to "教务口令"),
+                mode,
+                onSelect = { selected ->
+                    if (busy == null && selected != mode) {
+                        mode = selected
+                        problem = null
+                        done = null
+                    }
+                },
+                haptic = "selection",
+            )
+            NText(
+                if (mode == "sso") "使用学校统一认证密码，无需图形验证码。"
+                else "使用医学院教务本地口令和图形验证码。",
+                14, muted = true,
+            )
             NField("学号 / 账号",username,{username=it},enabled=busy==null)
             NField("密码",password,{password=it},password=true,placeholder=if(mode=="sso")"学校统一认证密码"else"医学院教务本地密码",enabled=busy==null)
-            NText("密码仅从本机直连医学院官网换取会话凭证，用后即丢，不保存且不上传开发者服务器。",14,muted=true)
-            NButton(
-                if(mode=="sso")"统一认证进不去？换教务本地口令"else"改用学校统一认证",
-                {
-                    mode=if(mode=="sso")"local"else"sso"
-                    problem=null
-                    done=null
-                },
-                busy==null,
-                haptic=NativeButtonHaptic.Utility,
-            )
+            NText("本机只保留加密的会话凭证，密码用后即清。",13,muted=true)
             if(mode=="local") {
-                NText("图形验证码",14,true)
-                Row(Modifier.fillMaxWidth(),verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                    Box(Modifier.weight(1f)){NField("",code,{code=it},placeholder="照着右边图片敲",enabled=busy==null)}
+                NField("图形验证码",code,{code=it},placeholder="输入下图中的字符",enabled=busy==null)
+                Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     Box(Modifier.widthIn(max=140.dp)) {
                         if(captcha!=null&&!loadingImage) NativeDataImage(
                             captcha!!.imageDataUrl,
@@ -233,14 +241,14 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
                             onClick = if (busy == null) ({ scope.launch { refreshCaptcha(reportError = true, clearProblem = true) } }) else null,
                         )
                         else NButton(
-                            if(loadingImage)"读取中…"else"点这里取图",
+                            if(loadingImage)"读取中…"else"获取验证码",
                             {scope.launch {refreshCaptcha(reportError=true,clearProblem=true)}},
                             !loadingImage&&busy==null,
                             haptic=NativeButtonHaptic.Utility,
                         )
                     }
+                    NText("点图片换一张",13,muted=true,modifier=Modifier.weight(1f))
                 }
-                NText("验证码一两分钟就过期，停留太久就点图片换一张。",14,muted=true)
             }
             NButton(
                 if(busy=="login")"正在本机直连…"else"连接并同步",
@@ -291,6 +299,7 @@ private fun medError(error:Throwable):String=formatLocalError(error,scope="med")
         }
         NError(problem)
         if(done!=null) NText("✓ $done",14)
-        NText("医学院教务系统和主校区不是一家厂商。如果校园网受限或密码改过，也可以先用「手动导入课表」把课录进来，完全离线可用。",14,muted=true)
+        if (!isLinked && busy == null) EntryRoute("离线导入课表", "calendar") { onNavigate("import") }
+        NText("医学院教务与本部系统独立。连接地址为 jwgl.med.stu.edu.cn 和 sso.med.stu.edu.cn。",13,muted=true)
     }
 }

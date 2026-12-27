@@ -1,6 +1,8 @@
 import type { ReactNode } from "react";
+import { motion } from "motion/react";
+import { LiquidMark } from "./LiquidMark";
 import { useShell, useStore } from "../lib/store";
-import { agoText } from "../lib/clock";
+import { agoText, useNow } from "../lib/clock";
 import { Icon } from "./Icon";
 
 /**
@@ -73,16 +75,9 @@ export function Section({
 export function ModePill() {
   const { mode, sample, syncedAt, loading, syncing, refresh } = useStore();
   const { connect, exitPreview } = useShell();
-
-  if (syncing || loading) {
-    return (
-      <span className="pill pill--busy" role="status">
-        <span className="pill__dot" aria-hidden="true" />
-        {syncing ? "同步中" : "读取中"}
-      </span>
-    );
-  }
-  if (sample) {
+  const now = useNow(60_000);
+  const busy = syncing || loading;
+  if (sample && !busy) {
     return (
       <span className="mode-pills">
         {mode === "preview" && exitPreview && (
@@ -108,15 +103,22 @@ export function ModePill() {
       </span>
     );
   }
-  const label =
-    mode === "cached" ? (syncedAt ? `离线 · ${agoText(syncedAt)}` : "未连接") : syncedAt ? `${agoText(syncedAt)}更新` : "已更新";
+  const age = syncedAt ? agoText(syncedAt, now.ms) : null;
+  const label = syncing ? "同步中" : loading ? "读取中" : mode === "cached"
+    ? (age ? `离线 · ${age}` : "未连接")
+    : (age ? `${age}同步` : "立即同步");
+  const kind = busy ? "busy" : mode === "cached" ? "stale" : "live";
   return (
-    <button type="button" className="pill-btn" onClick={() => void refresh("force")} aria-label={`${label}，点按同步`}>
-      <span className={`pill ${mode === "cached" ? "pill--stale" : "pill--live"}`}>
-        <span className="pill__dot" aria-hidden="true" />
-        {label}
-        <Icon name="refresh" size={13} strokeWidth={2.2} />
-      </span>
+    <button type="button" className="pill-btn sync-island" disabled={busy}
+      onClick={() => void refresh("force")} aria-label={busy ? label : `${label}，点按同步`}>
+      <motion.span className={`pill pill--${kind}`} layout layoutDependency={label}
+        style={{ borderRadius: 40 }} transition={{ type: "spring", stiffness: 395, damping: 30, mass: 0.74 }}>
+        <motion.span layout="position" className="sync-island__content" role="status">
+          {busy ? <LiquidMark busy /> : <span className="pill__dot" aria-hidden="true" />}
+          {label}
+          {!busy && <Icon name="refresh" size={13} strokeWidth={2.2} />}
+        </motion.span>
+      </motion.span>
     </button>
   );
 }

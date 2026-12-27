@@ -47,13 +47,16 @@ export function Sheet({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") close.current();
       if (e.key === "Tab" && panel.current) {
-        const items = panel.current.querySelectorAll<HTMLElement>(
-          'a[href],button:not([disabled]),input,select,textarea,[tabindex]:not([tabindex="-1"])',
-        );
-        if (items.length === 0) return;
+        const items = Array.from(panel.current.querySelectorAll<HTMLElement>(
+          'a[href],button,input,select,textarea,[tabindex]',
+        )).filter((item) => item.tabIndex >= 0 && !item.matches(":disabled") && item.getClientRects().length);
+        if (items.length === 0) {
+          e.preventDefault();
+          return;
+        }
         const first = items[0];
         const last = items[items.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === panel.current)) {
           e.preventDefault();
           last.focus();
         } else if (!e.shiftKey && document.activeElement === last) {
@@ -68,7 +71,7 @@ export function Sheet({
     return () => {
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = prevOverflow;
-      before?.focus?.();
+      before?.focus?.({ preventScroll: true });
     };
   }, []);
 
@@ -96,9 +99,9 @@ export function Sheet({
         aria-labelledby={id}
         tabIndex={-1}
         style={hue !== undefined ? ({ "--h": hue } as React.CSSProperties) : undefined}
-        initial={{ y: "100%" }}
-        animate={{ y: 0 }}
-        exit={{ y: "100%" }}
+        initial={{ y: "100%", rotateX: -9, scale: 0.975 }}
+        animate={{ y: 0, rotateX: 0, scale: 1 }}
+        exit={{ y: "100%", rotateX: -5, scale: 0.985, transition: { duration: 0.18, ease: [0.38, 0, 0.8, 0.45] } }}
         transition={SHEET}
         drag="y"
         dragControls={drag}

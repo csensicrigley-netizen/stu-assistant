@@ -27,6 +27,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -49,7 +55,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -140,52 +145,84 @@ fun NativeWelcomeScreen(
             else -> {
                 BackHandler(enabled = stepActive && cancel != null) { cancel?.invoke() }
                 NativeAccountSurface {
-                    NativeLogo()
-                    NTitle("下一节课在哪，\n作业几点截止。", 32, 40.32f)
-                    NText("纯本地运行，免注册助手账号。教务课表、MySTU 作业、成绩与个人事项均经 Android Keystore 加密保存在这台手机上。", muted = true)
-                    NCard {
-                        NRow("本机直连学校", "学号、密码与会话仅从手机直连学校系统，不经过开发者服务器", leadingIcon = "shield")
-                        NDivider()
-                        NRow("实时课程与教室", "现在该去哪间教室、还有几分钟，离线也能随时看", leadingIcon = "clock")
-                        NDivider()
-                        NRow("事项与考试倒数", "个人安排与作业截止统一管理，数据仅留在本机", leadingIcon = "items")
+                    EntryWelcomeArt()
+                    NText("看课表、找教室，安排作业和考试倒数。数据保存在手机上，离线也能查看。")
+                    EntryAction("连接本部校园账号", primary = true) { if (stepActive) step = "bind" }
+                    NCard(verticalSpacing = 1.dp) {
+                        if (onNavigate != null) {
+                            EntryRoute("连接医学院教务", "campus") { if (stepActive) onNavigate("medical") }
+                            NDivider()
+                            EntryRoute("手动导入课表（离线）", "calendar") { if (stepActive) onNavigate("import") }
+                            NDivider()
+                        }
+                        EntryRoute("先看看示例", "spark") {
+                            if (stepActive) { store.enterPreview(); done() }
+                        }
                     }
-                    NButton(
-                        label = "本地直连本部校园账号",
-                        onClick = { step = "bind" },
-                        primary = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        haptic = NativeButtonHaptic.Navigation,
-                    )
-                    if (onNavigate != null) {
-                        NButton(
-                            label = "本地直连医学院教务",
-                            onClick = { onNavigate("medical") },
-                            modifier = Modifier.fillMaxWidth(),
-                            haptic = NativeButtonHaptic.Navigation,
-                        )
-                        NButton(
-                            label = "手动导入课表（离线）",
-                            onClick = { onNavigate("import") },
-                            modifier = Modifier.fillMaxWidth(),
-                            haptic = NativeButtonHaptic.Navigation,
-                        )
+                    EntryAction("暂不连接，直接进入主页") { if (stepActive) (cancel ?: done)() }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        NativeIcon("shield", currentNativeSemanticTones().leaf, size = 20.dp)
+                        NText("免注册助手账号。学号、密码和会话仅用于本机直连学校。课表、作业、成绩与个人事项通过 Android Keystore 加密保存在本机。", 13, muted = true)
                     }
-                    NButton(
-                        label = "先看看示例",
-                        onClick = { store.enterPreview(); done() },
-                        modifier = Modifier.fillMaxWidth(),
-                        haptic = NativeButtonHaptic.Navigation,
-                    )
-                    NButton(
-                        label = "暂不连接，直接进入主页",
-                        onClick = { (cancel ?: done)() },
-                        modifier = Modifier.fillMaxWidth(),
-                        haptic = NativeButtonHaptic.Utility,
-                    )
                     NText("个人开源项目，与汕头大学官方无关。服务器仅提供公开通知、公交、充电桩、公告与版本检查。", 13, muted = true)
                 }
             }
+        }
+    }
+}
+
+/** A read-only walk-through. No account fields, store, probes, or remote content. */
+@Composable
+internal fun PreviewEntryDemo(onEnter: () -> Unit) {
+    var step by remember { mutableIntStateOf(0) }
+    val enter by rememberUpdatedState(onEnter)
+    BackHandler { if (step == 1) step = 0 else enter() }
+    NativeDirectionalContent(step, { it }, Modifier.fillMaxSize(), label = "sample-welcome") { visible ->
+        PreviewEntrySurface {
+            if (visible == 0) {
+                EntryWelcomeArt(expanded = true)
+                NText("用一份示例课表体验校园生活。无需登录，所有操作都留在这台手机上。", 16)
+                EntryAction("体验登录", primary = true) { if (step == 0) step = 1 }
+                EntryAction("直接进入示例") { if (step == 0) enter() }
+            } else {
+                NButton("返回", { step = 0 }, haptic = NativeButtonHaptic.Navigation)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    NText("体验校园登录", 26, true, modifier = Modifier.weight(1f))
+                    EntryFusion()
+                }
+                NCard(modifier = Modifier.campusStack(LocalNativeColors.current.brand)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        NIconBadge("campus", sizeDp = 44, iconDp = 23)
+                        Column(Modifier.weight(1f)) {
+                            NText("示例同学", 18, bold = true)
+                            NText("本部校区 · 演示身份", 14, muted = true)
+                        }
+                    }
+                    NDivider()
+                    NText("这里仅演示登录流程。无需输入学号和密码，也不会连接学校系统。", 14, muted = true)
+                }
+                EntryAction("进入示例", primary = true) { if (step == 1) enter() }
+            }
+        }
+    }
+}
+
+/** Use the free space on tall phones without forcing a fixed height on large type. */
+@Composable
+private fun PreviewEntrySurface(content: @Composable ColumnScope.() -> Unit) {
+    BoxWithConstraints(
+        Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 20.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        val room = maxHeight
+        Column(
+            Modifier.widthIn(max = 490.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                .heightIn(min = room).padding(top = 24.dp, bottom = 30.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterVertically),
+        ) {
+            content()
+            NText("联合创始人 小爱 · 大象 · FKL", 13, muted = true,
+                align = TextAlign.Center, modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -261,7 +298,10 @@ private fun NativeCampusBind(
         if (onCancel != null && !running) {
             NButton("返回", { cancelOngoing(leave = true) }, haptic = NativeButtonHaptic.Navigation)
         }
-        NText("本地直连校园账号", 28, true)
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            NText("连接校园账号", 26, true, modifier = Modifier.weight(1f))
+            EntryFusion()
+        }
 
         Column(Modifier.fillMaxWidth()) {
             NCard {
@@ -271,8 +311,8 @@ private fun NativeCampusBind(
                 ) {
                     NIconBadge("shield", tint = tones.leaf, sizeDp = 36, iconDp = 18)
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        NText("手机直连学校统一认证，不经过开发者服务器", 15, bold = true)
-                        NText("认证过程在本机完成，中央 SSO Cookie 用后清除不落盘；业务会话与课表经 Android Keystore AES-256-GCM 加密保存在本机。", 13, muted = true)
+                        NText("本机直连学校统一认证", 15, bold = true)
+                        NText("账号和密码不经过开发者服务器。统一认证 Cookie 用后即清，教务会话和课表由 Android Keystore 在本机加密保存。", 13, muted = true)
                     }
                 }
             }
@@ -293,27 +333,26 @@ private fun NativeCampusBind(
             }
         }
 
-        NField("学号 / 校园账号", account, { if (inputsEditable) account = it.take(40) }, enabled = inputsEditable)
-        NField("学校统一认证密码", password, { if (inputsEditable) password = it.take(200) }, password = true, enabled = inputsEditable)
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            NField("学号 / 校园账号", account, { if (inputsEditable) account = it.take(40) }, enabled = inputsEditable)
+            NField("学校统一认证密码", password, { if (inputsEditable) password = it.take(200) }, password = true, enabled = inputsEditable)
+        }
 
         AccountCheckbox(
             checked = agree,
             onCheckedChange = { agree = it },
             enabled = inputsEditable,
             label = buildAnnotatedString {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("本人授权") }
-                append("：我确认使用的是")
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("我自己的") }
-                append("学号与密码，仅在本机")
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("只读") }
-                append("取教务与 MySTU 数据；不代我签到、交作业、缴费或提交任何东西。")
+                append("我确认使用本人的账号和密码，授权本机")
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append("只读访问") }
+                append("教务和 MySTU 数据。助手不会代我签到、交作业、缴费或提交其他内容。")
             },
         )
         AccountCheckbox(
             checked = rememberPassword,
             onCheckedChange = { rememberPassword = it },
             enabled = inputsEditable,
-            label = AnnotatedString("在本机加密记住校园密码，会话过期时由本机直连重连（不上传服务器，随时可在「我的」中清除）"),
+            label = AnnotatedString("在本机加密记住密码，会话过期后自动重连。可随时在「我的」中清除。"),
         )
 
         activeChallenge?.let { pending ->
@@ -348,7 +387,7 @@ private fun NativeCampusBind(
                                 pending.deferred.complete(value)
                             }
                         },
-                        enabled = challengeInput.trim().isNotEmpty(),
+                        enabled = challengeInput.isNotBlank(),
                         primary = true,
                         modifier = Modifier.weight(1f),
                         haptic = NativeButtonHaptic.Submit,
@@ -504,7 +543,7 @@ private fun AccountCheckbox(checked: Boolean, onCheckedChange: (Boolean) -> Unit
                 role = Role.Checkbox,
                 onValueChange = { next -> if (next != checked) { tick(); onCheckedChange(next) } },
             )
-            .padding(vertical = 12.dp),
+            .padding(vertical = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -520,7 +559,7 @@ private fun AccountCheckbox(checked: Boolean, onCheckedChange: (Boolean) -> Unit
                     lineTo(size.width * .37f, size.height * .8f)
                     lineTo(size.width * .95f, size.height * .13f)
                 }
-                drawPath(check, Color.White.copy(alpha = alpha), style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(check, colors.onBrand.copy(alpha = alpha), style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
         }
         BasicText(label, style = nativeTextStyle(color = colors.ink.copy(alpha = alpha), sizeSp = 14f, lineHeightSp = 22f))

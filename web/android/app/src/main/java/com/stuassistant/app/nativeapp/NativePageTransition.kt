@@ -785,6 +785,9 @@ internal fun NativePageTransition(
     }
 
     val nextPlan = nextHost.transitionPlan
+    val rich = LocalNativeRichMotion.current && !reducedMotion && !trimInactive
+    val primaryFold = nextPlan.active.transitionKind == PageTransitionKind.TAB_FORWARD ||
+        nextPlan.active.transitionKind == PageTransitionKind.TAB_BACKWARD
     val nextActiveAnim: LiveSlotAnim
     val nextExitingAnim: LiveSlotAnim?
     if (nextPlan.generation != prevPlan.generation) {
@@ -806,7 +809,7 @@ internal fun NativePageTransition(
     LaunchedEffect(nextPlan.generation) {
         if (!nextPlan.isAnimating) return@LaunchedEffect
         val gen = nextPlan.generation
-        val blendMs = pageBlendMillis(nextPlan)
+        val blendMs = (pageBlendMillis(nextPlan) * if (primaryFold && rich) 1.84f else 1f).roundToInt()
         coroutineScope {
             if (nextPlan.active.animated) {
                 val activeDesc = nextPlan.active
@@ -934,6 +937,7 @@ internal fun NativePageTransition(
             for (slot in nextHost.slots) {
                 key(slot.screenKey) {
                     val descriptor = slot.descriptor
+                    val folding = rich && primaryFold && nextExitingAnim != null && !slot.isDormant
                     val anim = when (slot.role) {
                         PageSlotRole.ACTIVE -> nextActiveAnim
                         PageSlotRole.EXITING -> nextExitingAnim
@@ -953,8 +957,15 @@ internal fun NativePageTransition(
                             } else {
                                 Modifier
                                     .zIndex(slot.zIndex)
+                                    .then(if (folding) {
+                                        val forward = nextPlan.active.transitionKind == PageTransitionKind.TAB_FORWARD
+                                        Modifier.foldFace(forward, slot.isActive) { w ->
+                                            foldBoundary(w, nextActiveAnim.alpha.value, nextExitingAnim.alpha.value, forward)
+                                        }
+                                    } else Modifier)
                                     .graphicsLayer {
                                         if (descriptor == null || !descriptor.animated || anim == null) {
+                                            pageHinge(0f, false, false)
                                             alpha = 1f
                                             translationX = 0f
                                             translationY = 0f
@@ -962,8 +973,9 @@ internal fun NativePageTransition(
                                             scaleY = 1f
                                             compositingStrategy = CompositingStrategy.Auto
                                         } else {
-                                            alpha = anim.alpha.value.coerceIn(0f, 1f)
+                                            alpha = if (folding) 1f else anim.alpha.value.coerceIn(0f, 1f)
                                             translationX = anim.translationXDp.value * pxPerDp
+                                            pageHinge(anim.translationXDp.value, descriptor.route.depth > 0, rich)
                                             translationY = 0f
                                             val sc = anim.scale.value
                                             scaleX = sc

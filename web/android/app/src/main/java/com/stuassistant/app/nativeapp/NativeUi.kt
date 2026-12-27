@@ -397,6 +397,7 @@ fun <T : Any> NPage(
     val pxPerDp = LocalDensity.current.density
     val outerActive = LocalNativePageActive.current
     val outerVisible = LocalNativePageVisible.current
+    val rich = LocalNativeRichMotion.current && !reduced
     val preservedScrolls = remember {
         object : LinkedHashMap<T, ScrollState>(8, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<T, ScrollState>?): Boolean = size > 8
@@ -641,6 +642,7 @@ fun <T : Any> NPage(
                     .zIndex(layerZ)
                     .graphicsLayer {
                         if (!slot.animated) {
+                            pageHinge(0f, true, false)
                             alpha = 1f
                             translationX = 0f
                             translationY = 0f
@@ -650,6 +652,7 @@ fun <T : Any> NPage(
                         } else {
                             alpha = anim.alpha.value.coerceIn(0f, 1f)
                             translationX = anim.txDp.value * pxPerDp
+                            pageHinge(anim.txDp.value, true, rich)
                             translationY = 0f
                             scaleX = 1f
                             scaleY = 1f
@@ -958,12 +961,12 @@ internal fun Modifier.nativeCardAction(
     val origin = remember(source) { mutableStateOf(Offset.Unspecified) }
     val commitRelease = NativePressFeedback(source, enabled, haptic, origin)
     val held = enabled && (pressed || tapPulse)
-    val scale by animateFloatAsState(
-        if (held && !reduced) .984f else 1f,
+    val scale = animateFloatAsState(
+        if (held && !reduced) .978f else 1f,
         animationSpec = when {
             reduced -> snap()
             held -> spring(dampingRatio = 1f, stiffness = 1160f, visibilityThreshold = .00035f)
-            else -> spring(dampingRatio = .84f, stiffness = 580f, visibilityThreshold = .00035f)
+            else -> spring(dampingRatio = .61f, stiffness = 495f, visibilityThreshold = .00035f)
         },
         label = "card press",
     )
@@ -973,7 +976,12 @@ internal fun Modifier.nativeCardAction(
         label = "card highlight",
     )
     return this
-        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .graphicsLayer {
+            // A small lateral give keeps the text legible while the glass settles.
+            val p = 1f - scale.value
+            scaleX = 1f - .54f * p
+            scaleY = 1f - 1.28f * p
+        }
         .clip(shape)
         .campusPressLight(origin, highlight, colors.ink, colors.brand, liquidGlassThemeProgress(),
             glass = !isModernStyle(LocalNativeStyle.current) && !reduced)
@@ -1344,6 +1352,7 @@ fun NField(
                 .clip(fieldShape)
                 .background(fieldBg)
                 .border(borderWidth, borderColor, fieldShape)
+                .lightTrace(focused, fieldShape, active = focused)
                 .padding(horizontal = 14.dp, vertical = 12.dp)
                 .semantics { contentDescription = label },
             textStyle = nativeTextStyle(
@@ -1447,6 +1456,7 @@ internal fun NativeStepSwitcherBar(
         Modifier
             .fillMaxWidth()
             .nativeGlassCard(20)
+            .lightTrace(order, RoundedRectangle(20.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -184,13 +184,15 @@ private fun SemesterCard(now: AcademicMoment, onOpen: () -> Unit) {
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
+            .campusStack(c.brand, 22)
             .nativeCardAction(onOpen, shape = shape)
             .semantics(mergeDescendants = true) {
                 contentDescription = spoken
                 role = Role.Button
                 onClick(label = "打开校历") { onOpen(); true }
             }
-            .nativeGlassCard(22),
+            .nativeGlassCard(22)
+            .lightTrace(data.week, shape),
     ) {
         val textWidth = (maxWidth - 28.dp) / LocalDensity.current.fontScale
         val narrow = textWidth < 172.dp

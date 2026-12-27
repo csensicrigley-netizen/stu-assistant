@@ -3,6 +3,23 @@ import { motion } from "motion/react";
 import { PILL } from "../lib/motion";
 import { haptic } from "../lib/haptics";
 
+/** Follow the focused button, even if a theme snapshot is still pending. */
+export function onRadioKey(e: React.KeyboardEvent<HTMLDivElement>) {
+  if (e.altKey || e.metaKey || e.ctrlKey || e.defaultPrevented) return;
+  const radios = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:enabled'));
+  const i = radios.indexOf(e.target as HTMLButtonElement);
+  if (i < 0) return;
+  const next = e.key === "ArrowRight" || e.key === "ArrowDown" ? (i + 1) % radios.length
+    : e.key === "ArrowLeft" || e.key === "ArrowUp" ? (i - 1 + radios.length) % radios.length
+    : e.key === "Home" ? 0 : e.key === "End" ? radios.length - 1 : -1;
+  if (next < 0) return;
+  e.preventDefault();
+  if (next === i) return;
+  haptic("selection");
+  radios[next].focus();
+  radios[next].click();
+}
+
 /**
  * A segmented control. It switches a view in place, so it is a radio group,
  * not a tab list: arrow keys move, the pill follows with a spring.
@@ -22,21 +39,8 @@ export function Segmented<T extends string>({
   label: string;
 }) {
   const group = useId();
-  const onKey = (e: React.KeyboardEvent) => {
-    const i = options.findIndex((o) => o.key === value);
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-      e.preventDefault();
-      if (options.length > 1) haptic("selection");
-      onChange(options[(i + 1) % options.length].key);
-    }
-    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-      e.preventDefault();
-      if (options.length > 1) haptic("selection");
-      onChange(options[(i - 1 + options.length) % options.length].key);
-    }
-  };
   return (
-    <div className="seg" role="radiogroup" aria-label={label} onKeyDown={onKey}>
+    <div className="seg" role="radiogroup" aria-label={label} onKeyDown={onRadioKey}>
       {options.map((o) => {
         const on = o.key === value;
         return (

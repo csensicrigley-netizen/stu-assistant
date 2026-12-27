@@ -116,16 +116,13 @@ internal fun ItemsCheckbox(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val okColor = nativeSemanticTones(dark, LocalNativePalette.current).leaf
     val checkPath = remember { NativeIcons.path("check") }
+    val fineMotion = itemsFineMotionEnabled()
+    var burst by remember(title, fineMotion) { mutableStateOf<Any?>(null) }
 
     val progress by animateFloatAsState(
         if (done) 1f else 0f,
         if (reduced) snap() else spring(dampingRatio = 0.62f, stiffness = 540f),
         label = "chk-fill",
-    )
-    val bumpScale by animateFloatAsState(
-        if (done) 1f else 0.94f,
-        if (reduced) snap() else spring(dampingRatio = 0.54f, stiffness = 560f),
-        label = "chk-scale",
     )
 
     val interactionSource = remember { MutableInteractionSource() }
@@ -138,8 +135,10 @@ internal fun ItemsCheckbox(
                 indication = null,
                 enabled = enabled,
                 role = Role.Checkbox,
-                onValueChange = {
+                onValueChange = { checked ->
                     tick()
+                    // Never fire for restored rows, undo, or updates arriving from another page.
+                    burst = if (checked && fineMotion) Any() else null
                     onToggle()
                 },
             )
@@ -149,12 +148,19 @@ internal fun ItemsCheckbox(
             },
         contentAlignment = Alignment.Center,
     ) {
+        burst?.let { token ->
+            key(token) {
+                CompletionDissolve(okColor, c.brand) { if (burst === token) burst = null }
+            }
+        }
         Canvas(
             Modifier
                 .size(22.dp)
                 .graphicsLayer {
-                    scaleX = bumpScale
-                    scaleY = bumpScale
+                    // The check and its shell share a single spring, even when reversed.
+                    val stretch = if (fineMotion) progress * (1f - progress) else 0f
+                    scaleX = 1f - .25f * stretch
+                    scaleY = 1f + .19f * stretch
                 },
         ) {
             val fillA = progress.coerceIn(0f, 1f)
@@ -993,7 +999,7 @@ private fun ItemsSheetTaskRow(
             )
             if (subtitle.isNotBlank()) NText(subtitle, 12, muted = true, maxLines = 1)
         }
-        ItemsCheckbox(done, c.muted, title, onToggle, sizeDp = 44, square = true)
+        ItemsCheckbox(done, c.muted, title, onToggle, square = true)
     }
 }
 
@@ -1337,7 +1343,7 @@ private fun ItemsTimeRangePicker(start: Int, end: Int, onPick: (Int, Int) -> Uni
 }
 
 private fun itemsSheetEnter(reduced: Boolean): EnterTransition =
-    if (reduced) EnterTransition.None else slideInVertically(spring(dampingRatio = 1.0f, stiffness = 420f)) { it }
+    if (reduced) EnterTransition.None else slideInVertically(spring(dampingRatio = .91f, stiffness = 455f)) { it }
 
 private fun itemsSheetExit(reduced: Boolean): ExitTransition =
     if (reduced) ExitTransition.None else slideOutVertically(tween(210, easing = CubicBezierEasing(0.32f, 0f, 0.67f, 1f))) { it }
@@ -1360,10 +1366,10 @@ internal fun ItemsTimeChip(
     val dark = LocalLiquidGlassDarkTheme.current == true
     val context = LocalContext.current
     val tick = nSelectionFeedback()
-    val shape = remember { RoundedRectangle(8.dp) }
+    val shape = remember { RoundedRectangle(12.dp) }
     Box(
         Modifier
-            .heightIn(min = 36.dp)
+            .heightIn(min = 44.dp)
             .widthIn(min = 54.dp)
             .clip(shape)
             .background(c.surface.copy(alpha = if (dark) 0.42f else 0.92f))
@@ -1387,7 +1393,7 @@ internal fun ItemsTimeChip(
             displayText ?: AcademicClock.clock(minutes),
             maxLines = 1,
             softWrap = false,
-            style = nativeTextStyle(c.ink, 12.5f, 15f, FontWeight.Bold),
+            style = nativeTextStyle(c.ink, 13f, 17f, FontWeight.Bold, tabularNums = true),
         )
     }
 }

@@ -5,8 +5,7 @@ import { clearAllSchool } from "../lib/school";
 import { onBack } from "../lib/native";
 import { Icon } from "../components/Icon";
 import { Logo } from "../components/Logo";
-
-
+import { LiquidMark } from "../components/LiquidMark";
 import { Segmented } from "../components/Segmented";
 
 import { Landing } from "../components/Landing";
@@ -80,14 +79,14 @@ export function Welcome({
 
   return (
     <div className="welcome">
-      <AnimatePresence mode="wait" initial={false}>
+      <AnimatePresence mode="wait">
         <motion.div
           key={shown}
           className="welcome__inner"
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -8 }}
-          transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
+          initial={{ opacity: 0, y: 14, rotateX: -7 }}
+          animate={{ opacity: 1, y: 0, rotateX: 0 }}
+          exit={{ opacity: 0, y: -6, rotateX: 4, transition: { duration: 0.11 } }}
+          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
         >
           {shown === "account" && (
             <Account
@@ -277,7 +276,7 @@ function Account({
         </p>
       )}
       <button className="btn btn--primary btn--block btn--lg" disabled={busy}>
-        {busy ? "正在连服务器…" : mode === "register" ? "创建并继续" : "登录"}
+        {busy ? <><LiquidMark busy /> 正在连接服务器…</> : mode === "register" ? "创建并继续" : "登录"}
       </button>
       {onPreview && (
         <button type="button" className="btn btn--quiet btn--block" onClick={onPreview}>
@@ -511,7 +510,7 @@ function Bind({ onDone, onCancel }: { onDone: () => void; onCancel?: () => void 
 
       {job?.state === "running" && (
         <p className="status-line" role="status">
-          <span className="spinner" aria-hidden="true" /> 正在连接学校系统，通常要十几秒…
+          <LiquidMark busy /> 正在连接学校系统，通常要十几秒…
         </p>
       )}
       {job?.state === "ok" && (

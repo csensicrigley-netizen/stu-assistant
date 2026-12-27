@@ -1651,8 +1651,11 @@ private fun itemsPaneTransition(from: Int, to: Int, reduced: Boolean, pxPerDp: F
     val dir = ord(to).compareTo(ord(from))
     val exitEase = CubicBezierEasing(0.25f, 0.1f, 0.25f, 1f)
     return if (dir == 0) {
-        (fadeIn(tween(150, easing = FastOutSlowInEasing)) + scaleIn(spring(1.0f, 480f), initialScale = 1.015f)) togetherWith
-            (fadeOut(tween(160, easing = exitEase)) + scaleOut(tween(160, easing = exitEase), targetScale = 0.985f))
+        val toGrid = to == 3
+        (fadeIn(tween(170, easing = FastOutSlowInEasing)) +
+            scaleIn(spring(.84f, 470f), initialScale = if (toGrid) .955f else 1.035f)) togetherWith
+            (fadeOut(tween(125, easing = exitEase)) +
+                scaleOut(tween(150, easing = exitEase), targetScale = if (toGrid) 1.035f else .955f))
     } else {
         (fadeIn(tween(150, easing = FastOutSlowInEasing)) + slideInHorizontally(spring(1.0f, 480f)) { (dir * 20f * pxPerDp).roundToInt() }) togetherWith
             (fadeOut(tween(160, easing = exitEase)) + slideOutHorizontally(tween(160, easing = FastOutSlowInEasing)) { (-dir * 14f * pxPerDp).roundToInt() })
@@ -1686,7 +1689,7 @@ private fun ItemsPill(
     val shape = remember { RoundedRectangle(8.dp) }
     Row(
         modifier
-            .heightIn(min = if (onClick != null) 40.dp else 24.dp)
+            .heightIn(min = if (onClick != null) 44.dp else 24.dp)
             .widthIn(min = 60.dp)
             .clip(shape)
             .background(fill ?: tone.copy(alpha = if (dark) 0.20f else 0.12f))
@@ -1773,12 +1776,12 @@ private fun ItemsRowCard(
             .nativeCardAction(onClick, shape = ItemsRowShape)
             .nativeGlassCard(18)
             .border(1.25.dp, c.brand.copy(alpha = 0.72f * ring), ItemsRowShape)
-            .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = 9.dp),
+            .padding(start = if (compact) 6.dp else 12.dp, end = if (compact) 10.dp else 14.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (!stacked && lead != null) Box(Modifier.width(itemsLeadWidth())) { lead() }
         Box(Modifier.width(48.dp).height(24.dp), contentAlignment = Alignment.Center) { node() }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             if (stacked) lead?.invoke()
             BasicText(
                 title,
@@ -1825,7 +1828,7 @@ private fun ItemsRowCard(
             // Room and scheduling chips should not squeeze the title down to a single glyph.
             if (compact) trailing?.invoke()
         }
-        if (!compact && trailing != null) Box(Modifier.padding(start = 12.dp)) { trailing() }
+        if (!compact && trailing != null) Box(Modifier.padding(start = 9.dp).widthIn(max = 114.dp)) { trailing() }
     }
 }
 
@@ -2139,7 +2142,7 @@ private fun ItemsNextDayPreview(date: String, preview: List<ItemsPreviewLine>, o
     val compact = compactItemsList()
     val stacked = stackItemsTime()
     Column(
-        Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick),
+        Modifier.fillMaxWidth().padding(bottom = 10.dp).nativeCardAction(onClick, shape = ItemsRowShape),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -2154,7 +2157,10 @@ private fun ItemsNextDayPreview(date: String, preview: List<ItemsPreviewLine>, o
             NativeIcon("chevron-right", c.muted, size = 12.dp, strokeWidth = 2.2f)
         }
         Column(
-            Modifier.fillMaxWidth().nativeGlassCard(18, elevated = false).padding(horizontal = 14.dp, vertical = 4.dp),
+            Modifier.fillMaxWidth()
+                .agendaStack(c.brand, c.surface, 18)
+                .nativeGlassCard(18, elevated = false)
+                .padding(horizontal = 14.dp, vertical = 4.dp),
         ) {
             preview.forEachIndexed { index, line ->
                 if (index > 0) {
@@ -2267,11 +2273,19 @@ private fun ItemsHomeworkListView(
         fun HomeworkSection(title: String, titleColor: Color, list: List<AcademicTask>) {
             if (list.isEmpty()) return
             animatedItem("section-$title", reduced) {
-                BasicText(
-                    title,
-                    modifier = Modifier.padding(top = 8.dp, start = 14.dp),
-                    style = nativeTextStyle(titleColor, 12f, 16f, FontWeight.SemiBold),
-                )
+                Row(
+                    Modifier.padding(top = 9.dp, start = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    BasicText(title, style = nativeTextStyle(titleColor, 13f, 18f, FontWeight.SemiBold))
+                    BasicText(
+                        list.size.toString(),
+                        modifier = Modifier.background(titleColor.copy(alpha = .10f), Capsule())
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        style = nativeTextStyle(titleColor, 12f, 16f, FontWeight.Bold, tabularNums = true),
+                    )
+                }
             }
             list.forEach { t ->
                 animatedItem("homework-${itemsTaskKey(t)}", reduced) {
@@ -2309,7 +2323,7 @@ private fun ItemsHomeworkListView(
 
         HomeworkSection("已逾期", c.danger, overdue)
         HomeworkSection("待完成", c.muted, upcoming)
-        HomeworkSection("已完成", c.muted, done)
+        HomeworkSection("已完成", okColor, done)
     }
 }
 
@@ -2341,13 +2355,23 @@ private fun ItemsAcademicPushOverlay(
     BackHandler(enabled = pageActive && open) { onClose() }
 
     val edgePx = with(density) { 44.dp.toPx() }
+    val cameraPx = screenWidthPx * 7f
+    val compact = compactItemsList()
+    val fineMotion = itemsFineMotionEnabled()
     val orbPrimary = c.brand.copy(alpha = if (dark) 0.22f else 0.15f)
     val orbWarm = lerp(c.brand, c.danger, 0.42f).copy(alpha = if (dark) 0.14f else 0.10f)
 
     Box(
         Modifier
             .fillMaxSize()
-            .graphicsLayer { translationX = (1f - progress.coerceIn(0f, 1f)) * screenWidthPx }
+            .graphicsLayer {
+                val remaining = 1f - progress.coerceIn(0f, 1f)
+                translationX = remaining * screenWidthPx
+                // Rotate around the leading edge so swipe-back still tracks the finger.
+                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, .5f)
+                cameraDistance = cameraPx
+                rotationY = if (fineMotion) -9f * remaining else 0f
+            }
             .shadow(16.dp, ambientColor = Color.Black.copy(0.24f))
             .background(c.bg)
             .drawWithCache {
@@ -2422,7 +2446,7 @@ private fun ItemsAcademicPushOverlay(
                 .padding(start = 14.dp, end = 14.dp, top = 58.dp, bottom = 36.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            BasicText("考试与考核", style = nativeTextStyle(c.muted, 12f, 16f, FontWeight.Bold))
+            BasicText("考试与考核", style = nativeTextStyle(c.ink, 16f, 22f, FontWeight.Bold))
             if (sortedExams.isEmpty()) {
                 NCard {
                     NText("还没有考试安排", 15, bold = true)
@@ -2431,7 +2455,12 @@ private fun ItemsAcademicPushOverlay(
             } else {
                 sortedExams.forEach { ex ->
                     val leftDays = ex.date?.let { AcademicClock.daysUntil(it, now.ms) }
-                    val warnColor = nativeSemanticTones(dark, palette).amber
+                    val warnColor = when {
+                        leftDays == null || leftDays < 0 -> c.muted
+                        leftDays <= 1 -> c.danger
+                        leftDays <= 7 -> nativeSemanticTones(dark, palette).amber
+                        else -> c.brand
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -2446,7 +2475,7 @@ private fun ItemsAcademicPushOverlay(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            BasicText(ex.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.ink, 14.5f, 20f, FontWeight.Bold))
+                            BasicText(ex.title, maxLines = if (compact) 4 else 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.ink, 15f, 21f, FontWeight.Bold))
                             NText(ex.timeRaw.ifBlank { "时间未公布" }, 12, muted = true, tabularNums = true)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 NativeIcon("pin", c.brand, size = 12.dp)
@@ -2476,7 +2505,7 @@ private fun ItemsAcademicPushOverlay(
                             }
                             Box(
                                 Modifier
-                                    .heightIn(min = 40.dp)
+                                    .heightIn(min = 44.dp)
                                     .clip(RoundedRectangle(9.dp))
                                     .background(c.brand.copy(alpha = 0.13f))
                                     .clickable(role = Role.Button) { onScheduleExamReview(ex) }
@@ -2497,17 +2526,18 @@ private fun ItemsAcademicPushOverlay(
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 BasicText(
-                    "课程成绩 · GPA ${summary.weightedGpa?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"}",
-                    style = nativeTextStyle(c.muted, 12f, 16f, FontWeight.Bold, tabularNums = true),
+                    "课程成绩",
+                    style = nativeTextStyle(c.ink, 16f, 22f, FontWeight.Bold),
                 )
                 Box(
                     Modifier
                         .clip(Capsule())
-                        .clickable {
+                        .background(c.brand.copy(alpha = .09f))
+                        .clickable(role = Role.Button) {
                             tick()
                             dedupRetake = !dedupRetake
                         }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                 ) {
                     BasicText(
                         if (dedupRetake) "重修已去重" else "含首考",
@@ -2539,8 +2569,10 @@ private fun ItemsAcademicPushOverlay(
                     "加权绩点" to (summary.weightedGpa?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"),
                     "总学分" to AcademicRecords.creditText(summary.credits),
                 )
+                val metricCard = Modifier.fillMaxWidth().padding(bottom = 9.dp)
+                    .agendaStack(c.brand, c.surface, 20)
                 if (screenWidthPx / density.density < 76f + 193f * density.fontScale) {
-                    Column(Modifier.fillMaxWidth().nativeGlassCard(20).padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    Column(metricCard.nativeGlassCard(20).padding(horizontal = 14.dp, vertical = 8.dp)) {
                         metrics.forEach { (label, number) ->
                             Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2551,8 +2583,7 @@ private fun ItemsAcademicPushOverlay(
                         }
                     }
                 } else Row(
-                    Modifier
-                        .fillMaxWidth()
+                    metricCard
                         .height(IntrinsicSize.Min)
                         .nativeGlassCard(20),
                 ) {
@@ -2564,7 +2595,7 @@ private fun ItemsAcademicPushOverlay(
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             NText(lbl, 11, muted = true)
-                            BasicText(valStr, style = nativeTextStyle(c.ink, 19f, 24f, FontWeight.Bold, tabularNums = true))
+                            BasicText(valStr, style = nativeTextStyle(if (idx == 1) c.brand else c.ink, 19f, 24f, FontWeight.Bold, tabularNums = true))
                         }
                     }
                 }
@@ -2587,7 +2618,7 @@ private fun ItemsAcademicPushOverlay(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                BasicText(g.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.ink, 13.5f, 18f, FontWeight.SemiBold))
+                                BasicText(g.title, maxLines = if (compact) 3 else 2, overflow = TextOverflow.Ellipsis, style = nativeTextStyle(c.ink, 14f, 19f, FontWeight.SemiBold))
                                 NText(
                                     AcademicRecords.semesterLabel(g.semester) +
                                         (g.credits?.let { " · ${AcademicRecords.creditText(it)} 学分" } ?: ""),

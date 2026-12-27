@@ -29,6 +29,13 @@ internal fun PreviewPersonalScreen(store: NativeStore, s: NativeState, onNavigat
         NativeFeedbackSettings(store, s)
         NCard(animateSize = true, verticalSpacing = 8.dp) {
             NRow(
+                title = "重看开场",
+                subtitle = "体验欢迎页与示例登录",
+                leadingIcon = "shield",
+                onClick = { onNavigate("preview-entry") },
+            )
+            NDivider()
+            NRow(
                 title = "安排今天",
                 subtitle = "添加日程或拖动事项",
                 leadingIcon = "items",

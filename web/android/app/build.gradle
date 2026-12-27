@@ -69,7 +69,7 @@ android {
         preview {
             initWith release
             applicationIdSuffix '.preview'
-            versionNameSuffix '-preview.2'
+            versionNameSuffix '-preview.3'
             buildConfigField 'boolean', 'LOCAL_PREVIEW', 'true'
             signingConfig signingConfigs.debug
             debuggable false

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useStore } from "../lib/store";
+import { completeBurst } from "../lib/finish";
 import { daysUntil, monthDayCn, monthDaySlash, moment, spanText, useNow, weekdayCn } from "../lib/clock";
 import { dueBucket, EXAM_SESSIONS, SOURCE_NAME, summarize, type DueBucket, type Task } from "../lib/records";
 import { Segmented } from "../components/Segmented";
@@ -211,7 +212,10 @@ function TaskRow({
         role="checkbox"
         aria-checked={done}
         aria-label={`${done ? "取消完成" : "标记完成"}：${task.title}`}
-        onClick={() => toggleDone(task.id)}
+        onClick={(event) => {
+          if (!done) completeBurst(event.currentTarget);
+          toggleDone(task.id);
+        }}
       >
         <span className="task__box">
           <Icon name="check" size={14} strokeWidth={2.4} />

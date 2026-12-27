@@ -215,9 +215,9 @@ export function WeekScreen() {
           key={week}
           className="card spectrum spectrum--idle"
           custom={dir}
-          initial={{ opacity: 0, x: dir * 24 }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={{ opacity: 0, x: dir * -24 }}
+          initial={{ opacity: 0, x: dir * 22, rotateY: dir * 9 }}
+          animate={{ opacity: 1, x: 0, rotateY: 0 }}
+          exit={{ opacity: 0, x: dir * -18, rotateY: dir * -7, transition: { duration: 0.14 } }}
           transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
           role="radiogroup"
           aria-label={`第 ${week} 周每天的课`}

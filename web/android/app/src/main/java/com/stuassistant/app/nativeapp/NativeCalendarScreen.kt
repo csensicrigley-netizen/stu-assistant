@@ -85,8 +85,8 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
         AnimatedContent(day, Modifier.weight(1f).fillMaxWidth().clipToBounds(), transitionSpec = {
             val sign = if (targetState > initialState) 1 else -1
             if (reduced) EnterTransition.None togetherWith ExitTransition.None
-            else (slideInHorizontally(tween(320, easing = FastOutSlowInEasing)) { sign*it/3 }+fadeIn(tween(220))) togetherWith
-                (slideOutHorizontally(tween(280, easing = FastOutSlowInEasing)) { -sign*it/3 }+fadeOut(tween(220)))
+            else (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { sign*it/3 }+fadeIn(tween(185))) togetherWith
+                (slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { -sign*it/3 }+fadeOut(tween(160)))
         }, label = "calendar-three-days") { date ->
             val centerDay = AcademicClock.dayStart(date)
             val dates = (-1..1).map { AcademicClock.addDays(date,it) }
@@ -149,6 +149,13 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                         onTap={onSelect(it.item);onPrecise(it)},onCreate={onEdit(selected,"schedule",it,null)},onScrollTick=scrollTick)
                         .layerBackdrop(track)) {
                         Canvas(Modifier.fillMaxSize()) {
+                            // A restrained tint keeps the central editing day legible through scroll and zoom.
+                            val centerX = gutter + (lanes.count / 2) * dayWidth
+                            drawRect(
+                                colors.brand.copy(alpha = if (compact) .018f else .042f),
+                                topLeft = androidx.compose.ui.geometry.Offset(centerX, 0f),
+                                size = androidx.compose.ui.geometry.Size(dayWidth, height),
+                            )
                             for(column in 0..lanes.count) {
                                 val x=gutter+column*dayWidth
                                 drawLine(colors.ink.copy(alpha=.07f),androidx.compose.ui.geometry.Offset(x,0f),androidx.compose.ui.geometry.Offset(x,height),1.dp.toPx())
@@ -170,7 +177,7 @@ internal fun CalendarTimeline(day: String, onDay: (String) -> Unit, drafts: List
                             val mark=rect.slot.mark
                             val segment=((rect.slot.midnight-AcademicClock.dayStart(AcademicClock.moment(mark.start).date))/86400000L).toInt()
                             key(mark.key,segment) {
-                                val left by animateFloatAsState(rect.left,if(reduced)snap()else tween(160),label="calendar-event-column")
+                                val left by animateFloatAsState(rect.left,if(reduced||gesturing)snap()else tween(180),label="calendar-event-column")
                                 val eventWidth by animateFloatAsState(rect.width,if(reduced||gesturing)snap()else tween(180),label="calendar-event-width")
                                 if(rect.bottom>=-48 && rect.top<=height+48) {
                                     val editable=mark.item>=0

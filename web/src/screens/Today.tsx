@@ -73,7 +73,7 @@ export function TodayScreen() {
 
       <div className="split">
         <div className="split__main">
-          <motion.div {...rise(0)}>
+          <motion.div className="course-deck" {...rise(0)}>
             {waiting ? (
               <FirstSync />
             ) : (

@@ -416,6 +416,7 @@ private fun NativeSheetLayer(
     motion: NativeDialogMotion,
 ) {
     val colors = LocalNativeColors.current
+    val rich = LocalNativeRichMotion.current && !LocalLiquidGlassReducedMotion.current
     val onDismiss: () -> Unit = { controller.requestDismiss(entry) }
     val drag = rememberNativeSheetDrag(active = active, open = entry.requested, onDismiss = onDismiss)
     val displayedScrim = remember(motion, drag) {
@@ -450,6 +451,13 @@ private fun NativeSheetLayer(
                     .graphicsLayer {
                         val y = (1f - motion.arrival.value.coerceIn(0f, 1f)) * size.height + drag.offsetPx
                         translationY = if (kotlin.math.abs(y) < 0.05f) 0f else y
+                        // Subtle perspective on the way in. Keep the sheet flush with the
+                        // bottom edge, then leave all geometry to the finger during drag.
+                        val lift = if (rich && drag.offsetPx == 0f) (1f - motion.arrival.value).coerceIn(0f, 1f) else 0f
+                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(.5f, 1f)
+                        cameraDistance = maxOf(18f * density, size.height * 5f)
+                        rotationX = -6f * lift
+                        scaleX = 1f - .036f * lift
                         compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Auto
                     }
                     .imePadding()
@@ -467,7 +475,11 @@ private fun NativeSheetLayer(
                         .nativeSheetDragHandle(drag, active),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Box(Modifier.size(40.dp, 5.dp).background(colors.border, RoundedRectangle(3.dp)))
+                    Box(Modifier.size(40.dp, 5.dp).graphicsLayer {
+                        val pull = if (rich) (drag.offsetPx / 90.dp.toPx()).coerceIn(0f, 1f) else 0f
+                        scaleX = 1f + pull * .36f
+                        scaleY = 1f - pull * .24f
+                    }.background(colors.border, RoundedRectangle(3.dp)))
                 }
                 Row(
                     Modifier

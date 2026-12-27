@@ -247,6 +247,7 @@ internal fun SundialLaunchOverlay(
 
     val stageBg = launchStageColor(dark)
     val useGpuIris = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val showDust = !reducedMotion && LocalNativeRichMotion.current
     val tMs = state.virtualElapsedMs
     val irisMs = state.irisElapsedMs
     val exitU = if (irisMs >= 0f) (irisMs / SundialLaunchState.LOGO_EXIT_DURATION_MS).coerceIn(0f, 1f) else 0f
@@ -309,6 +310,7 @@ internal fun SundialLaunchOverlay(
             ),
         contentAlignment = Alignment.Center,
     ) {
+        if (showDust) EntryDust(state.irisNormalizedU, dark)
         if (exitU < 0.998f) {
             val scaleVal: Float
             val blurDp: Float

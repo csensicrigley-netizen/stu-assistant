@@ -15,12 +15,13 @@ import {
 import { forgetUser, useShell, useStore } from "../lib/store";
 import { agoText } from "../lib/clock";
 import { PALETTE_OPTIONS, usePalette, useTheme, type ThemePref } from "../lib/useTheme";
+import { mirrorChange } from "../lib/finish";
 import { SOURCE_NAME } from "../lib/records";
 import { Icon } from "../components/Icon";
 import { Magnetic } from "../components/Magnetic";
 import { rise } from "../lib/motion";
 import { Notice, PageHead, Section } from "../components/Layout";
-import { Segmented } from "../components/Segmented";
+import { onRadioKey, Segmented } from "../components/Segmented";
 import { FeedbackSettings } from "../components/FeedbackSettings";
 
 const STATE: Record<string, { label: string; tone: string }> = {
@@ -292,7 +293,7 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
             <Segmented<ThemePref>
               label="外观"
               value={pref}
-              onChange={choose}
+              onChange={(next) => { if (next !== pref) mirrorChange(() => choose(next)); }}
               options={[
                 { key: "system", label: "跟随系统" },
                 { key: "light", label: "浅色" },
@@ -302,7 +303,7 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
           </div>
           <div className="stack-2">
             <p className="field__label">校园色系</p>
-            <div className="palette-grid" role="radiogroup" aria-label="校园色系">
+            <div className="palette-grid" role="radiogroup" aria-label="校园色系" onKeyDown={onRadioKey}>
               {PALETTE_OPTIONS.map((item) => {
                 const active = palette === item.key;
                 return (
@@ -310,9 +311,10 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
                     key={item.key}
                     type="button"
                     role="radio"
+                    tabIndex={active ? 0 : -1}
                     aria-checked={active}
                     className={`palette-card${active ? " is-on" : ""}`}
-                    onClick={() => choosePalette(item.key)}
+                    onClick={() => { if (!active) mirrorChange(() => choosePalette(item.key)); }}
                   >
                     <span
                       className="palette-swatch"

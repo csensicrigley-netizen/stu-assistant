@@ -1,0 +1,236 @@
+/* Keep the content plane still while controls move over it. Shared across all
+   palettes, including high-contrast text and keyboard focus. */
+.page { will-change: auto; }
+.head__row, .sec__head { flex-wrap: wrap; row-gap: 8px; }
+.head__text { flex: 1 1 7rem; }
+.head__aside, .sec__note, .mode-pills { max-width: 100%; }
+.app .mode-pills { flex-wrap: wrap; gap: 4px 8px; }
+.app .mode-pills .pill-btn { margin: 0; padding: 0; max-width: 100%; }
+.app .pill-btn .pill { white-space: normal; overflow-wrap: anywhere; }
+.app .sync-island, .sync-island__content { max-width: 100%; min-width: 0; }
+.head__title, .sheet__title, .welcome__title {
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  line-height: 1.28;
+}
+.head__eyebrow { letter-spacing: .045em; margin-bottom: 5px; }
+.page :is(.btn, .seg__label, .cta__text, .card, .scoreboard__cell),
+.welcome .btn, .sheet .btn { min-width: 0; overflow-wrap: anywhere; }
+:is(.welcome, .page, .sheet) .btn {
+  max-width: 100%;
+  white-space: normal;
+  text-align: center;
+  text-wrap: balance;
+  line-height: 1.4;
+  padding-block: 8px;
+}
+.app .card:active { transform: none; }
+.app .sec__title::before {
+  height: .82em;
+  background: linear-gradient(var(--sea), color-mix(in oklch, var(--sea) 50%, var(--surface)));
+}
+.app :is(.lesson, .notice, .task, .exam, .grade, .scoreboard, .term, .qrcard, .agenda__card) {
+  border-color: color-mix(in oklch, var(--line) 74%, transparent);
+  box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-1);
+}
+.page :is(.field, .choice, .row-actions, .palette-card__meta, .task__title, .entry__name) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.app :is(.page--medbind, .page--import) > .card, .app .connect, .app .account {
+  background-image: radial-gradient(ellipse 72% 85% at 100% 0, color-mix(in oklch, var(--sea) 9%, transparent), transparent);
+}
+.welcome:not(.is-stage) { perspective: 1200px; }
+.welcome:not(.is-stage) .welcome__inner {
+  position: relative;
+  padding: clamp(18px, 5vw, 36px);
+  transform-origin: 50% 30%;
+}
+.welcome__inner .form__nav { margin-bottom: var(--s-3); }
+.welcome__inner .welcome__lead { line-height: 1.65; text-wrap: pretty; }
+.welcome__inner .form__nav .back { min-height: 44px; }
+.welcome__inner .field:focus-within > .field__label:not(.field__label--bad),
+.page .field:focus-within > .field__label:not(.field__label--bad) { color: var(--sea-soft-ink); }
+.field .input:focus, .search:focus-within {
+  border-color: var(--sea);
+  box-shadow: 0 0 0 3px color-mix(in oklch, var(--sea) 14%, transparent);
+}
+.welcome .input, .page .input, .sheet .input { scroll-margin-block: 12vh; }
+.sheet__body { overflow-wrap: anywhere; }
+.sheet-layer { perspective: 1250px; }
+.sheet {
+  transform-origin: 50% 100%;
+  box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-2), 0 -18px 58px -30px color-mix(in oklch, var(--ink) 36%, transparent);
+}
+.sheet__grip { min-height: 32px; }
+.sheet__grip span { background: color-mix(in oklch, var(--ink-3) 66%, var(--surface)); }
+.sheet__grip:active span { background: var(--sea); }
+.split--week .split__main { perspective: 1050px; }
+.split--week .spectrum { transform-origin: center 30%; transition: none; }
+
+/* Only one deck on Today. The two distant sheets sit under the hero, never
+   intercept hover or steal focus, and do not blur the scrolling rows. */
+.course-deck { position: relative; isolation: isolate; margin-bottom: 9px; min-width: 0; }
+.course-deck::before, .course-deck::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  inset: 42% 6% -10px;
+  z-index: -2;
+  border-radius: 0 0 var(--r-xl) var(--r-xl);
+  background: color-mix(in oklch, var(--sea) 10%, var(--surface-2));
+  border: 1px solid color-mix(in oklch, var(--sea) 12%, var(--line));
+  box-shadow: 0 10px 24px -14px color-mix(in oklch, var(--ink) 20%, transparent);
+}
+.course-deck::after {
+  z-index: -1;
+  inset: 42% 3% -5px;
+  background: color-mix(in oklch, var(--sea) 5%, var(--surface));
+}
+.course-deck .now { box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-1); }
+.app :is(.seg__pill, .tabbar__pill, .side__pill, .steps__pill, .spectrum__pill),
+.welcome .seg__pill, .ld .ld-nav__pill-bg {
+  background-image: linear-gradient(146deg, rgb(255 255 255 / .16), transparent 46%, rgb(255 255 255 / .04));
+  box-shadow: inset 0 1px 0 var(--glass-rim), inset 0 0 0 1px color-mix(in oklch, var(--sea) 9%, transparent), var(--shadow-1);
+  pointer-events: none;
+}
+.app .seg__label, .welcome .seg__label { padding-inline: 4px; justify-content: center; }
+.app .head .pill, .app .side .pill { min-height: 32px; height: auto; padding-block: 5px; }
+.app .sync-island { margin-block: -6px; font-variant-numeric: tabular-nums; }
+.sync-island .pill { transition: background-color .2s, color .2s; }
+.sync-island.pill-btn:is(:hover, :active) .pill { transform: none; }
+.sync-island__content { display: inline-flex; align-items: center; gap: 7px; }
+.sync-island .pill--busy { color: var(--sea-soft-ink); background: var(--sea-soft); }
+.sync-island:disabled { opacity: 1; cursor: progress; }
+.liquid-mark { flex: none; display: inline-block; vertical-align: middle; }
+.sync-island .liquid-mark { width: 23px; }
+.app :is(.scoreboard__v, .exam__d, .task__when, .weekbar__range, .place__count) {
+  font-variant-numeric: tabular-nums;
+}
+.app .palette-card.is-on { box-shadow: inset 0 1px 0 var(--glass-rim), 0 2px 0 var(--line); }
+.app .palette-card__meta small { white-space: normal; overflow-wrap: anywhere; }
+.ld .ld-btn--primary, :is(.welcome, .app, .sheet) .btn--primary:not(:disabled) {
+  position: relative;
+  background-image: linear-gradient(160deg, rgb(255 255 255 / .08), transparent 48%, rgb(0 0 0 / .05));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .24), 0 6px 12px -7px color-mix(in oklch, var(--sea) 50%, transparent);
+}
+.ld .ld-btn--primary { box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 7px 16px -10px #15192880; }
+
+/* A thin moving reflection only on entry or on a meaningful focus change. */
+@supports (mask-composite: exclude) {
+  .welcome__inner::after, .ld .ld-btn--primary::after,
+  :is(.welcome, .app, .sheet) .btn--primary:not(:disabled)::after,
+  .sync-island .pill--busy::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1.5px;
+    background: linear-gradient(110deg, transparent 33%, #ffffffb0 47%, #fff 51%, transparent 67%) 100% 50% / 350% 100%;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    opacity: 0;
+  }
+}
+.sync-island .pill--busy { position: relative; }
+@keyframes rim-pass {
+  0% { opacity: 0; background-position: 100% 50%; }
+  22%, 74% { opacity: .94; }
+  100% { opacity: 0; background-position: 0 50%; }
+}
+@keyframes settle-stack {
+  from { transform: translateY(-10px) scaleX(.95); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+@keyframes tab-settle {
+  0% { transform: scale(.88, .86); }
+  53% { transform: translateY(-1.5px) scale(1.06, 1.1); }
+  78% { transform: scale(1.025, .975); }
+  to { transform: none; }
+}
+.completion-burst { position: fixed; z-index: 28; pointer-events: none; }
+.completion-burst i {
+  width: 5px;
+  height: 5px;
+  position: absolute;
+  inset: -2.5px auto auto -2.5px;
+  border-radius: 50%;
+  background: var(--leaf);
+  animation: disperse 415ms cubic-bezier(.21,.7,.39,1) both;
+}
+.completion-burst i:nth-child(3n) { background: var(--sea); border-radius: 1px; }
+.completion-burst i:nth-child(3n + 1) { width: 3px; height: 3px; }
+@keyframes disperse {
+  0% { transform: scale(.25); opacity: 0; }
+  28% { opacity: .96; }
+  100% { transform: translate(var(--x),var(--y)) rotate(105deg) scale(.18); opacity: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-lite]) :is(.welcome__inner, .ld-btn--primary, .sync-island .pill--busy)::after {
+    animation: rim-pass .86s ease-out .1s both;
+  }
+  :root:not([data-lite]) .btn--primary:is(:focus-visible, :hover)::after { animation: rim-pass .68s ease-out; }
+  .course-deck::before, .course-deck::after { animation: settle-stack .34s var(--ease-out) .07s backwards; }
+  .course-deck::before { animation-delay: .12s; }
+  .app .tabbar__btn.is-on .tabbar__icon > svg, .palette-card__check, .task.is-done .task__box {
+    animation: tab-settle .32s var(--ease-std);
+  }
+  :is(.welcome, .app, .sheet) :is(.btn, .choice, .place, .task__box, .chip--btn, .palette-card, .entry, .icon-btn) {
+    transition: transform .31s cubic-bezier(.22, 1.6, .4, 1), color .16s, background-color .16s, border-color .16s;
+  }
+  :is(.welcome, .app, .sheet) :is(.btn, .choice, .place, .chip--btn, .palette-card, .entry, .icon-btn):active:not(:disabled) {
+    transition: transform .085s ease-out;
+    transform: scale(.97, .95);
+  }
+  .place__bar > *, .term__track { transform-origin: left; animation: reveal-progress .42s var(--ease-out) both; }
+  .sheet__grip span { transition: transform .2s var(--ease-jelly); }
+  .sheet__grip:active span { transform: scaleX(1.22); }
+}
+@keyframes reveal-progress { from { transform: scaleX(.1); opacity: .3; } }
+
+/* An opening mirror seam. Neither side flips the user's text or captures the
+   full scrollable document. Only the two native viewport snapshots participate. */
+html.theme-mirror::view-transition-group(root) { animation: none; }
+html.theme-mirror::view-transition-old(root),
+html.theme-mirror::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+html.theme-mirror::view-transition-new(root) {
+  animation: mirror-unfold .4s cubic-bezier(.26,.68,.19,1) both;
+}
+@keyframes mirror-unfold {
+  0% { clip-path: polygon(50% 0, 50% 0, 50% 100%, 50% 100%); }
+  38% { clip-path: polygon(19% 0, 81% 0, 74% 100%, 26% 100%); }
+  100% { clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .app :is(.entry, .lesson, .notice, .download, .palette-card, .choice, .place, .row-item--link):hover {
+    border-color: color-mix(in oklch, var(--sea) 38%, var(--line));
+    background-color: color-mix(in oklch, var(--sea) 5%, var(--surface));
+  }
+}
+@media (max-width: 385px) {
+  .app .head .pill { padding-inline: 8px; gap: 4px; }
+  .app .palette-card { padding: 9px; gap: 6px; }
+  .app .palette-swatch { width: 30px; }
+  .app .palette-card__check { width: 18px; height: 18px; }
+  .app .head__row { column-gap: 6px; }
+  .app .seg__label { font-size: var(--fs-13); }
+}
+@media (max-width: 340px) {
+  .app .palette-grid { grid-template-columns: 1fr; }
+  .app .tabbar { left: max(5px, var(--safe-l)); right: max(5px, var(--safe-r)); }
+  .app .tabbar__icon { max-width: 100%; }
+  .app .head__text { flex-basis: 5rem; }
+  .app .head__aside { padding-bottom: 0; }
+}
+[data-lite] :is(.tabbar, .side, .welcome:not(.is-stage) .welcome__inner) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background-color: var(--surface);
+}
+@media (prefers-reduced-motion: reduce) {
+  html.theme-mirror::view-transition-new(root), .completion-burst i { animation: none; }
+  .completion-burst { display: none; }
+  .app :is(.palette-card, .choice, .place, .chip--btn, .entry, .icon-btn):active,
+  .app .pill-btn:is(:hover, :active) .pill, .sheet .icon-btn:active { transform: none; }
+}

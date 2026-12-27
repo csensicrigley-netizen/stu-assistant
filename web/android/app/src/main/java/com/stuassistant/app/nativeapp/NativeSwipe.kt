@@ -322,6 +322,7 @@ internal fun <T> NativeDirectionalContent(
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
     val motionEnabled = !reduced && LocalNativePageVisible.current && LocalNativePageActive.current
+    val rich = LocalNativeRichMotion.current && motionEnabled
     val pxPerDp = LocalDensity.current.density
     val targetOrder = orderOf(targetState)
     val state = remember { DirectionalMotionState(targetState, targetOrder, motionEnabled) }
@@ -412,6 +413,7 @@ internal fun <T> NativeDirectionalContent(
     Box(
         modifier = modifier.graphicsLayer {
             if (!nextAnimating) {
+                pageHinge(0f, false, false)
                 alpha = 1f
                 translationX = 0f
                 translationY = 0f
@@ -420,6 +422,7 @@ internal fun <T> NativeDirectionalContent(
                 compositingStrategy = CompositingStrategy.Auto
             } else {
                 val currentOffsetDp = nextOffsetAnim.value
+                pageHinge(currentOffsetDp, true, rich)
                 val currentAlpha = nextAlphaAnim.value
                 val fracRemaining = (abs(currentOffsetDp) / DIRECTIONAL_STEP_DISTANCE_DP).coerceIn(0f, 1f)
                 alpha = currentAlpha.coerceIn(0f, 1f)

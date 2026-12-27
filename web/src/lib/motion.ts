@@ -12,7 +12,7 @@
  *
  * 编排（这一版新增的核心）：
  *   进场不是"每块各自弹"，而是**有先后**：先容器、再标题、再主体、最后边栏；
- *   同一层的列表项按 32ms 递增。退场永远比进场快（120ms），因为退场没人看。
+ *   同一层的列表项按 21ms 递增，页面退场用 100ms。
  *   所有延迟都从 `stagger()` 出，页面上不许再手写 `delay: i * 0.05`。
  *
  * 性能纪律：只动 transform / opacity。**不要**在这里加 width/height/box-shadow
@@ -46,7 +46,7 @@ export const PAGE_IN: Transition = { type: "spring", stiffness: 380, damping: 32
 export const PAGE_OUT: Transition = { duration: 0.1, ease: [0.4, 0, 1, 1] };
 
 /** 指示器（tab 药丸 / 分段控件 / 步骤条）滑动的唯一档位 */
-export const PILL: Transition = { type: "spring", stiffness: 380, damping: 17, mass: 0.8 };
+export const PILL: Transition = { type: "spring", stiffness: 420, damping: 26, mass: 0.76 };
 
 /** 底部弹层：整块面板从下方吸上来，收得快、只留一点点过冲 */
 export const SHEET: Transition = { type: "spring", stiffness: 360, damping: 30, mass: 0.9 };
@@ -65,18 +65,14 @@ export const MAGNET_PULL = 7;
 
 /* -------------------------------------------------------------- 编排节奏 */
 
-/**
- * 同层递增的步长。20–30ms 是"看得出先后、又不像排队"的区间。
- * 原来 32ms、最多排到第 10 项 = 最后一项要等 320ms，手机上一眼就觉得"在等我"，
- * 所以压到 26ms / 8 项：最长 208ms，最后一格落下时第一格还在余韵里，是连续的。
- */
-export const STEP = 0.026;
+/** 同层最多错开 126ms，长列表也能很快进入可读状态。 */
+export const STEP = 0.021;
 
 /** 同一层最多排到第几项（再往后的项共用最后一个延迟，别让长列表爬） */
-export const STAGGER_MAX = 8;
+export const STAGGER_MAX = 6;
 
 /** 页面容器自己先动，子块稍后跟：子块的延迟从这条基线起算 */
-export const PAGE_LEAD = 0.045;
+export const PAGE_LEAD = 0.025;
 
 /** 第 i 项该等多久。列表里超过 STAGGER_MAX 的项不再继续延后。 */
 export function stagger(i = 0): number {
@@ -109,7 +105,7 @@ export function rise(i = 0, opts: RiseOptions = {}) {
     initial: { opacity: 0, y: opts.y ?? 10, scale: opts.scale ?? 0.99 },
     animate: { opacity: 1, y: 0, scale: 1 },
     exit: { opacity: 0, y: -6, transition: OUT },
-    transition: { ...JELLY_SOFT, delay },
+    transition: { ...JELLY_SOFT, delay, opacity: { duration: 0.16, delay } },
   };
 }
 
@@ -139,7 +135,7 @@ export const pageVariants = {
   exit: (dir: number) => ({ opacity: 0, x: dir * -14, scale: 0.996, transition: PAGE_OUT }),
 };
 
-/** 兼容旧调用点（App.tsx 里的 120ms 淡出 + 弹簧落位） */
+/** 兼容旧调用点（App.tsx 里的淡出 + 弹簧落位） */
 export const pageMotion = {
   initial: { opacity: 0, y: 8, scale: 0.99, transition: PAGE_IN },
   animate: { opacity: 1, y: 0, scale: 1, transition: PAGE_IN },

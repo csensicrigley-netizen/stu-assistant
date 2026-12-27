@@ -109,7 +109,9 @@ fun NativeCampusScreen(
         val tabs = listOf("home" to "常用", "notices" to "通知", "life" to "生活", "calendar" to "校历")
         Column(Modifier.fillMaxWidth()) {
             Row(
-                Modifier.fillMaxWidth().selectableGroup(),
+                Modifier.fillMaxWidth().selectableGroup()
+                    .nativeGlassCard(26, elevated = false)
+                    .campusLiquidSelector(currentIdx, tabs.size),
                 horizontalArrangement = Arrangement.Start,
             ) {
                 tabs.forEach { (key, label) ->
@@ -118,19 +120,9 @@ fun NativeCampusScreen(
                     val tabPressed by tabInteraction.collectIsPressedAsState()
                     val tabScale = rememberPressScale(tabPressed, NativeMotion.PressCell)
                     val tabColor by animateColorAsState(
-                        targetValue = if (selected) c.ink else c.muted,
+                        targetValue = if (selected) c.brand else c.muted,
                         animationSpec = if (reduced) snap() else NativeMotion.select(),
                         label = "campus-tab-ink",
-                    )
-                    val barAlpha by animateFloatAsState(
-                        targetValue = if (selected) 1f else 0f,
-                        animationSpec = if (reduced) snap() else NativeMotion.select(0.001f),
-                        label = "campus-tab-bar-alpha",
-                    )
-                    val barScale by animateFloatAsState(
-                        targetValue = if (selected) 1f else 0.35f,
-                        animationSpec = if (reduced) snap() else NativeMotion.select(0.001f),
-                        label = "campus-tab-bar-scale",
                     )
                     Column(
                         Modifier.weight(1f)
@@ -159,21 +151,9 @@ fun NativeCampusScreen(
                             maxLines = 1,
                             softWrap = false,
                         )
-                        Box(
-                            Modifier
-                                .width(22.dp)
-                                .height(3.dp)
-                                .graphicsLayer {
-                                    alpha = barAlpha
-                                    scaleX = barScale
-                                }
-                                .clip(Capsule())
-                                .background(c.ink),
-                        )
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(0.75.dp).background(c.border.copy(alpha = 0.65f)))
         }
         Column(
             modifier = Modifier
