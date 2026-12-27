@@ -2,8 +2,6 @@ package com.stuassistant.app.nativeapp
 
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.FrameRateCategory
-import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.lifecycle.Lifecycle
@@ -47,7 +45,7 @@ internal fun NativeAnnouncementEffect(effect: String?, modifier: Modifier = Modi
         }
     }
     LottieAnimation(composition.value, progress = { playback.progress.value },
-        modifier = modifier.preferredFrameRate(FrameRateCategory.High)
+        modifier = modifier.motionFrameRate(true)
             .graphicsLayer { alpha = if (playback.progress.floatValue > 0f) 1f else 0f }
             .clearAndSetSemantics {}, safeMode = true)
 }

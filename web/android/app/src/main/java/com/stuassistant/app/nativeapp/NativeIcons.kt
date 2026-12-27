@@ -85,6 +85,7 @@ fun NativeIcon(
     size: Dp = 20.dp,
     strokeWidth: Float = 1.8f,
     modifier: Modifier = Modifier,
+    liveColor: androidx.compose.ui.graphics.ColorProducer? = null,
 ) {
     val iconPath = remember(name) { NativeIcons.path(name) }
     val stroke = remember(strokeWidth) {
@@ -92,7 +93,7 @@ fun NativeIcon(
     }
     Canvas(modifier.size(size)) {
         scale(this.size.width / 24f, this.size.height / 24f, pivot = Offset.Zero) {
-            drawPath(iconPath, color = color, style = stroke)
+            drawPath(iconPath, color = liveColor?.invoke() ?: color, style = stroke)
         }
     }
 }

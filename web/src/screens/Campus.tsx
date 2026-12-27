@@ -24,7 +24,7 @@ import { SOURCE_NAME } from "../lib/records";
 import { Segmented } from "../components/Segmented";
 import { Icon } from "../components/Icon";
 import { BusBoard } from "../components/BusBoard";
-import { OUT, STEP_IN, rise } from "../lib/motion";
+import { SlidingPanel, rise } from "../lib/motion";
 import { useHorizontalSwipe } from "../lib/useHorizontalSwipe";
 import { Empty, ModePill, PageHead, Section } from "../components/Layout";
 
@@ -70,19 +70,12 @@ export function CampusScreen({ initialView }: { initialView?: string } = {}) {
         ]}
       />
       <div {...viewSwipe} className="swipe-surface">
-        <AnimatePresence mode="wait" initial={false} custom={dir}>
-          <motion.div
-            key={view}
-            custom={dir}
-            initial={{ opacity: 0, x: dir !== 0 ? dir * 18 : 0, y: dir === 0 ? 6 : 0 }}
-            animate={{ opacity: 1, x: 0, y: 0 }}
-            exit={{ opacity: 0, x: dir !== 0 ? dir * -14 : 0, y: dir === 0 ? -4 : 0, transition: OUT }}
-            transition={STEP_IN}
-          >
+        <AnimatePresence mode="popLayout" initial={false} custom={dir}>
+          <SlidingPanel key={view} direction={dir}>
             {view === "notices" && <Notices />}
             {view === "life" && <Life />}
             {view === "calendar" && <Calendar />}
-          </motion.div>
+          </SlidingPanel>
         </AnimatePresence>
       </div>
     </>

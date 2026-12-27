@@ -356,6 +356,7 @@ private data class SubPanePlan<T : Any>(
 }
 
 private class SubPaneHolder<T : Any>(initialKey: T) {
+    var wasVisible = false
     var plan: SubPanePlan<T> = SubPanePlan(
         active = SubPaneSlot(
             key = initialKey,
@@ -410,18 +411,12 @@ fun <T : Any> NPage(
 
     val prevPlan = holder.plan
     val nextPlan: SubPanePlan<T> = Snapshot.withoutReadObservation {
-        if (prevPlan.active.key == contentKey) {
-            if (reduced && prevPlan.isAnimating) {
-                SubPanePlan(
-                    active = SubPaneSlot(contentKey, 1f, 1f, 0f, 0f, animated = false, isExiting = false),
-                    exiting = null,
-                    exitingOnTop = false,
-                    generation = prevPlan.generation + 1,
-                )
-            } else {
-                prevPlan
-            }
-        } else if (reduced || !outerVisible) {
+        // A prewarmed page becomes visible in the same frame as its deep link.
+        // Settle its inner panel immediately and stop any animation on parking.
+        val settle = reduced || !outerVisible || !holder.wasVisible
+        if (prevPlan.active.key == contentKey && !(settle && prevPlan.isAnimating)) {
+            prevPlan
+        } else if (settle) {
             SubPanePlan(
                 active = SubPaneSlot(contentKey, 1f, 1f, 0f, 0f, animated = false, isExiting = false),
                 exiting = null,
@@ -536,6 +531,7 @@ fun <T : Any> NPage(
     }
 
     SideEffect {
+        holder.wasVisible = outerVisible
         holder.plan = nextPlan
         holder.activeAnim = nextActiveAnim
         holder.exitingAnim = nextExitingAnim
@@ -694,7 +690,7 @@ fun <T : Any> NPage(
 }
 
 @Composable
-private fun NPageShell(
+internal fun NPageShell(
     title: String,
     eyebrow: String,
     actions: (@Composable RowScope.() -> Unit)?,
@@ -1231,11 +1227,7 @@ fun NIconButton(
     }
 }
 
-/**
- * Authentic Kyant Liquid Glass segmented control (`LiquidBottomTabs` + `LiquidBottomTab`):
- * preserves refractive `vibrancy() + blur(8.dp) + lens(24.dp, 24.dp)` container and the
- * press-expand chromatic-aberration moving glass lens (`lens(10.dp, 14.dp, chromaticAberration = true)`).
- */
+/** Segment labels stay above the glass while the indicator slides. */
 @Composable
 fun NChips(
     options: List<Pair<String, String>>,

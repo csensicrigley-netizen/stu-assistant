@@ -27,10 +27,13 @@ export function useHorizontalSwipe({
     locked: boolean;
     rejected: boolean;
   } | null>(null);
+  const swipedPointer = useRef<number | null>(null);
 
   return {
     onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (!e.isPrimary || e.button !== 0) return;
+      swipedPointer.current = null;
+      track.current = null;
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
@@ -65,21 +68,33 @@ export function useHorizontalSwipe({
     },
     onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
       const state = track.current;
+      if (!state || state.id !== e.pointerId) return;
       track.current = null;
-      if (!state || state.id !== e.pointerId || state.rejected || !state.locked) return;
+      if (state.rejected || !state.locked) return;
       const dx = e.clientX - state.startX;
       const dt = Math.max(1, performance.now() - state.startTime);
       const vx = (dx / dt) * 1000; // px/s
-      if (canSwipePrevious && (dx > 54 || (dx > 22 && vx > 460))) {
-        haptic("selection");
-        onSwipePrevious();
-      } else if (canSwipeNext && (dx < -54 || (dx < -22 && vx < -460))) {
-        haptic("selection");
-        onSwipeNext();
-      }
+      const previous = canSwipePrevious && (dx > 54 || (dx > 22 && vx > 460));
+      const next = canSwipeNext && (dx < -54 || (dx < -22 && vx < -460));
+      if (!previous && !next) return;
+      swipedPointer.current = state.id;
+      haptic("selection");
+      if (previous) onSwipePrevious();
+      else onSwipeNext();
     },
-    onPointerCancel: () => {
-      track.current = null;
+    onPointerCancel: (e: React.PointerEvent<HTMLElement>) => {
+      if (track.current?.id === e.pointerId) track.current = null;
+      if (swipedPointer.current === e.pointerId) swipedPointer.current = null;
+    },
+    // Touch browsers can synthesize a click on the original link/button after
+    // pointerup. Consume only that click. Keyboard and assistive clicks use detail 0.
+    onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
+      if (swipedPointer.current === null || e.detail === 0) return;
+      const click = e.nativeEvent;
+      if ("pointerId" in click && click.pointerId !== swipedPointer.current) return;
+      swipedPointer.current = null;
+      e.preventDefault();
+      e.stopPropagation();
     },
   };
 }

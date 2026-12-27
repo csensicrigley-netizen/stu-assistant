@@ -18,7 +18,8 @@
  * 性能纪律：只动 transform / opacity。**不要**在这里加 width/height/box-shadow
  * 这类会触发 layout 或 paint 的动画 —— 那正是"一卡一卡"的来源。
  */
-import type { Transition } from "motion/react";
+import { createElement, type ComponentProps } from "react";
+import { motion, useIsPresent, useReducedMotion, type Transition, type Variants } from "motion/react";
 
 /* ---------------------------------------------------------------- 弹簧档位 */
 
@@ -134,6 +135,44 @@ export const pageVariants = {
   center: { opacity: 1, x: 0, scale: 1, transition: PAGE_IN },
   exit: (dir: number) => ({ opacity: 0, x: dir * -14, scale: 0.996, transition: PAGE_OUT }),
 };
+
+// 退出中的面板不会再收到新 props。用函数型 exit 读取 AnimatePresence
+// 传入的本次方向，连续往返时旧面板也能与新面板同向移动。
+function slideVariants(inset: number, outset: number, tilt = false): Variants {
+  return {
+    enter: (dir: number) => ({ opacity: 0, x: dir * inset, rotateY: tilt ? dir * 9 : 0 }),
+    center: {
+      opacity: 1, x: 0, rotateY: 0,
+      transition: { ...STEP_IN, opacity: { duration: 0.15, ease: "easeOut" } },
+    },
+    exit: (dir: number) => ({
+      opacity: 0, x: -dir * outset, rotateY: tilt ? -dir * 7 : 0, transition: OUT,
+    }),
+  };
+}
+
+const slides = {
+  segment: slideVariants(18, 14),
+  week: slideVariants(22, 18, true),
+  step: slideVariants(44, 32),
+};
+
+/** React 19 将 popLayout 的 ref 随 props 传给实际面板。退出层只负责绘制。 */
+export function SlidingPanel({
+  direction, kind = "segment", ...props
+}: ComponentProps<typeof motion.div> & { direction: number; kind?: keyof typeof slides }) {
+  const present = useIsPresent();
+  const reduced = useReducedMotion();
+  return createElement(motion.div, {
+    ...props,
+    inert: !present,
+    custom: direction,
+    variants: slides[kind],
+    initial: reduced ? false : "enter",
+    animate: "center",
+    exit: reduced ? { opacity: 0, transition: { duration: 0 } } : "exit",
+  });
+}
 
 /** 兼容旧调用点（App.tsx 里的淡出 + 弹簧落位） */
 export const pageMotion = {

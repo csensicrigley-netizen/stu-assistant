@@ -211,6 +211,13 @@ internal object TabDragMath {
         return 1f + 0.2f * squared / (squared + 9f)
     }
 
+    /** Smooth, complementary colour weights at the boundary between adjacent tabs. */
+    fun accentWeight(index: Int, position: Float): Float {
+        if (!position.isFinite()) return 0f
+        val t = (1f - abs(position - index)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
     /** Lift the glyph under the moving lens. At the rim it meets the regular icon scale. */
     fun accentScale(index: Int, lensPosition: Float, pressProgress: Float): Float {
         if (!lensPosition.isFinite() || !pressProgress.isFinite()) return 1f

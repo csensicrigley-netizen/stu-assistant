@@ -52,6 +52,8 @@ The app supplies a shared 220 ms light-to-dark progress alongside its interpolat
 
 ## App adapter boundary
 
+A single foreground row draws icons and labels above the refractive layers. This removes the duplicate tinted capture and avoids splitting glyphs as the lens passes. The tab lens limits its pressed height to 65 dp and uses a narrower, achromatic refraction to keep the two-character labels readable in transit. The first drag sample uses the active display rate. Subsequent samples use the Compose frame clock.
+
 `../LiquidGlassWebViewSurface.kt` hosts the existing WebView instance in a full-screen `AndroidView`. Its visible drawing is recorded by the official `layerBackdrop` modifier and shared with the glass controls through the hardware-backed Compose/HWUI rendering tree. The WebView is neither recreated nor loaded again. Hiding navigation removes the backdrop modifier and glass controls while keeping the same WebView visible, so hidden navigation adds no backdrop recording.
 
 `../LiquidGlassBottomBar.kt` receives that `Backdrop` and supplies the six current route labels, App-native glyphs, badges, selected semantics and appearance. The CPU screenshot bridge, Bitmap background and hidden Image source have been removed. Neither adapter implements a custom shader, blur, refraction, drag physics or highlight recipe. Labels are 14 sp and the upstream 64 dp container and 56 dp internal geometry are preserved. The Android host reserves 20 dp above the normal 84 dp navigation footprint, with matching top padding, so the original pressed/velocity deformation has room without moving the resting bar or changing Web content spacing.

@@ -16,7 +16,7 @@ import { DayRibbon } from "../components/DayRibbon";
 import { CourseSheet } from "../components/CourseSheet";
 import { TodayExportSheet } from "../components/TodayExportSheet";
 import { Icon } from "../components/Icon";
-import { PILL, rise } from "../lib/motion";
+import { PILL, SlidingPanel, rise } from "../lib/motion";
 import { useHorizontalSwipe } from "../lib/useHorizontalSwipe";
 import { Empty, ModePill, PageHead, Section } from "../components/Layout";
 
@@ -211,14 +211,11 @@ export function WeekScreen() {
       )}
 
       <AnimatePresence mode="popLayout" initial={false} custom={dir}>
-        <motion.div
+        <SlidingPanel
           key={week}
           className="card spectrum spectrum--idle"
-          custom={dir}
-          initial={{ opacity: 0, x: dir * 22, rotateY: dir * 9 }}
-          animate={{ opacity: 1, x: 0, rotateY: 0 }}
-          exit={{ opacity: 0, x: dir * -18, rotateY: dir * -7, transition: { duration: 0.14 } }}
-          transition={{ duration: 0.28, ease: [0.22, 1, 0.36, 1] }}
+          direction={dir}
+          kind="week"
           role="radiogroup"
           aria-label={`第 ${week} 周每天的课`}
         >
@@ -261,7 +258,7 @@ export function WeekScreen() {
               </button>
             );
           })}
-        </motion.div>
+        </SlidingPanel>
       </AnimatePresence>
       </div>
 

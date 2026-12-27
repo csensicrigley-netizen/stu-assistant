@@ -1,19 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useTransition } from "react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useTransition, type ComponentProps } from "react";
+import { AnimatePresence, MotionConfig, motion, useIsPresent } from "motion/react";
 import { SideNav, TabBar, TABS, type TabKey } from "./components/TabBar";
 import { TodayScreen } from "./screens/Today";
-/*
- * 按页拆包：今天之外的四页都不是打开就要看的，跟着主包一起下等于让首屏
- * 多背几十 KB 的解析时间。首帧之后立刻预取（见下面的 preload），所以点标签
- * 时它们已经在缓存里，平时看不到切换等待。
- */
-const PlanScreen = lazy(() => import("./screens/Plan").then((m) => ({ default: m.PlanScreen })));
-const WeekScreen = lazy(() => import("./screens/Week").then((m) => ({ default: m.WeekScreen })));
-const StudyScreen = lazy(() => import("./screens/Study").then((m) => ({ default: m.StudyScreen })));
-const CampusScreen = lazy(() => import("./screens/Campus").then((m) => ({ default: m.CampusScreen })));
-const MeScreen = lazy(() => import("./screens/Me").then((m) => ({ default: m.MeScreen })));
-const ImportScreen = lazy(() => import("./screens/Import").then((m) => ({ default: m.ImportScreen })));
-const MedBindScreen = lazy(() => import("./screens/MedBind").then((m) => ({ default: m.MedBindScreen })));
 import { Welcome, type Step } from "./screens/Welcome";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { AnnouncementPopup } from "./components/AnnouncementPopup";
@@ -21,11 +9,28 @@ import { useTheme } from "./lib/useTheme";
 import { AUTH_LOST, getToken, setToken } from "./lib/api";
 import { clearAllSchool } from "./lib/school";
 import { pageVariants } from "./lib/motion";
+import { preloadTabs } from "./lib/preload";
 import { initNative, onBack } from "./lib/native";
 import { captureFromTodayFlag, isFromToday } from "./lib/today-export";
 
 import { PREVIEW_KEY, ShellCtx, StoreProvider, useStore } from "./lib/store";
 import { dueBucket } from "./lib/records";
+
+// 主导航页面空闲时逐个预取。低频的导入和医学院绑定按需加载。
+const tabLoaders = {
+  plan: () => import("./screens/Plan").then((m) => ({ default: m.PlanScreen })),
+  week: () => import("./screens/Week").then((m) => ({ default: m.WeekScreen })),
+  study: () => import("./screens/Study").then((m) => ({ default: m.StudyScreen })),
+  campus: () => import("./screens/Campus").then((m) => ({ default: m.CampusScreen })),
+  me: () => import("./screens/Me").then((m) => ({ default: m.MeScreen })),
+};
+const PlanScreen = lazy(tabLoaders.plan);
+const WeekScreen = lazy(tabLoaders.week);
+const StudyScreen = lazy(tabLoaders.study);
+const CampusScreen = lazy(tabLoaders.campus);
+const MeScreen = lazy(tabLoaders.me);
+const ImportScreen = lazy(() => import("./screens/Import").then((m) => ({ default: m.ImportScreen })));
+const MedBindScreen = lazy(() => import("./screens/MedBind").then((m) => ({ default: m.MedBindScreen })));
 
 const KEYS = TABS.map((t) => t.key);
 
@@ -179,6 +184,12 @@ export default function App() {
   );
 }
 
+// 交叠时只保留一个跳转目标。React 19 的 ref 随 props 传给 popLayout 测量的节点。
+function MainPage(props: ComponentProps<typeof motion.main>) {
+  const present = useIsPresent();
+  return <motion.main {...props} id={present ? "main" : undefined} inert={!present} />;
+}
+
 function Shell({
   onSignOut,
   onExitPreview,
@@ -220,23 +231,7 @@ function Shell({
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
   }, [tab]);
 
-  /*
-   * 首帧画完之后再把其余页面的 chunk 拉下来。放在 setTimeout 里而不是立刻
-   * import()，是为了不跟首屏抢网络和主线程：首屏先出来，剩下的趁人还在看
-   * 今天这一页的时候下完，点标签就不用等。
-   */
-  useEffect(() => {
-    const id = window.setTimeout(() => {
-      void import("./screens/Plan");
-      void import("./screens/Week");
-      void import("./screens/Study");
-      void import("./screens/Campus");
-      void import("./screens/Me");
-      void import("./screens/Import");
-      void import("./screens/MedBind");
-    }, 240);
-    return () => window.clearTimeout(id);
-  }, []);
+  useEffect(() => preloadTabs(Object.values(tabLoaders)), []);
 
   // Android back: 子页面先回它的来处，其余页面回"今天"，只有"今天"才退出 App
   useEffect(
@@ -294,9 +289,8 @@ function Shell({
           "这一次切换的方向"，而不是旧页自己上次的方向。
         */}
         <AnimatePresence mode="popLayout" initial={false} custom={nav.dir}>
-          <motion.main
+          <MainPage
             key={tab}
-            id="main"
             className={`page page--${tab}`}
             custom={nav.dir}
             variants={pageVariants}
@@ -326,7 +320,7 @@ function Shell({
               {tab === "campus" && <CampusScreen initialView={campusView} />}
               {tab === "me" && <MeScreen onSignOut={onSignOut} />}
             </Suspense>
-          </motion.main>
+          </MainPage>
         </AnimatePresence>
         <TabBar current={tab} onChange={go} badges={badges} />
         <AnnouncementPopup active={tab === "today"} />

@@ -6,9 +6,8 @@ const ts = require('typescript');
 const lib = path.resolve(__dirname, '../src/lib');
 const compiled = new Map();
 
-// Execute real TS modules with the installed compiler. Only browser I/O and
-// Vite's build-time API base are replaced; no product function is stubbed.
-exports.harness = ({ native = false, timeoutMs = 25 } = {}) => {
+// Execute real TS modules with browser globals and host adapters scoped to each test.
+exports.harness = ({ native = false, timeoutMs = 25, globals = {}, modules = {} } = {}) => {
   const storage = new Map();
   const session = new Map();
   const events = [];
@@ -34,6 +33,7 @@ exports.harness = ({ native = false, timeoutMs = 25 } = {}) => {
       clearTimeout, dispatchEvent: event => { events.push(event.type); return true; },
     },
     fetch: (...args) => state.fetch(...args),
+    ...globals,
   });
   function load(file) {
     const filename = path.resolve(lib, file);
@@ -48,6 +48,7 @@ exports.harness = ({ native = false, timeoutMs = 25 } = {}) => {
     const module = { exports: {} };
     cache.set(filename, module);
     const localRequire = spec => {
+      if (Object.hasOwn(modules, spec)) return modules[spec];
       if (spec === '@capacitor/core') return { Capacitor: { isNativePlatform: () => native } };
       if (spec.startsWith('.')) return load(path.resolve(path.dirname(filename), spec + '.ts'));
       return require(spec);

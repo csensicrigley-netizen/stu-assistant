@@ -22,6 +22,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorProducer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalDensity
@@ -38,7 +39,8 @@ import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.stuassistant.app.glass.LiquidBottomTab
 import com.stuassistant.app.glass.LiquidTabMagnification
-import com.stuassistant.app.glass.LocalLiquidBottomTabAccentPass
+import com.stuassistant.app.glass.LocalTabIndicatorPosition
+import com.stuassistant.app.glass.TabDragMath
 import com.stuassistant.app.glass.LocalLiquidGlassAccentColor
 import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
@@ -46,7 +48,6 @@ import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.nativeapp.LocalNativeColors
 import com.stuassistant.app.nativeapp.LocalNativeStrength
 import com.stuassistant.app.nativeapp.LocalNativeStyle
-import com.stuassistant.app.nativeapp.LocalNativeTabDragPreviewIndex
 import com.stuassistant.app.nativeapp.NATIVE_DEFAULT_PALETTE
 import com.stuassistant.app.nativeapp.NATIVE_DEFAULT_STYLE
 import com.stuassistant.app.nativeapp.NativeColors
@@ -70,16 +71,7 @@ data class GlassNavigationState(
     val reducedMotion: Boolean = false,
 )
 
-/**
- * App adapter around the source-port of Kyant's official LiquidBottomTabs.
- * Material, combined capture, dragging, velocity deformation and highlight
- * live in glass/ and remain directly comparable to the fixed upstream source.
- *
- * Notice how unselected `colors.ink` is supplied inside `LiquidBottomTabs` so the
- * moving Liquid Glass lens optically reveals the `accentColor`-tinted pass smoothly
- * without premature color jumps, while badges sit in a crisp non-tinted overlay above
- * the glass lens so `ColorFilter.tint` never muddies badge text.
- */
+/** Type, icons and badges share a single coordinate space above the moving material. */
 @Composable
 fun LiquidGlassBottomBar(
     state: GlassNavigationState,
@@ -130,10 +122,20 @@ fun LiquidGlassBottomBar(
                 topTouchPadding = 8.dp,
                 bottomTouchPadding = 10.dp,
             ) {
-                val dragPreviewIndex = if (modern) LocalNativeTabDragPreviewIndex.current else null
+                val position = if (state.reducedMotion) null else LocalTabIndicatorPosition.current
                 state.tabs.forEachIndexed { index, tab ->
                     val isSelected = tab.key == state.current
-                    val isVisuallyHighlighted = if (dragPreviewIndex != null) index == dragPreviewIndex else isSelected
+                    val tint = remember(position, index, colors.ink, colors.accent) {
+                        position?.let { readPosition ->
+                            ColorProducer {
+                                when (val weight = TabDragMath.accentWeight(index, readPosition())) {
+                                    0f -> colors.ink
+                                    1f -> colors.accent
+                                    else -> lerp(colors.ink, colors.accent, weight)
+                                }
+                            }
+                        }
+                    }
                     val tabModifier = Modifier.testTag("native-tab-${tab.key}").semantics {
                         selected = isSelected
                         contentDescription = if (tab.badge > 0) {
@@ -141,17 +143,17 @@ fun LiquidGlassBottomBar(
                         } else tab.label
                     }
                     val tabContent: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit = {
-                        val inGlassAccentPass = !modern && LocalLiquidBottomTabAccentPass.current
-                        val activeGlyph = inGlassAccentPass || (modern && isVisuallyHighlighted)
-                        val tabColor = if (activeGlyph) colors.accent else colors.ink
+                        val tabColor = if (isSelected) colors.accent else colors.ink
                         NativeIcon(
                             name = tab.key,
                             color = tabColor,
                             size = 22.dp,
-                            strokeWidth = if (activeGlyph) 1.98f else 1.78f,
+                            strokeWidth = if (isSelected) 1.98f else 1.78f,
+                            liveColor = tint,
                         )
                         BasicText(
                             text = tab.label,
+                            color = tint,
                             maxLines = 1,
                             softWrap = false,
                             style = TextStyle(
@@ -159,7 +161,7 @@ fun LiquidGlassBottomBar(
                                 fontFamily = NativeFontFamily,
                                 fontSize = navTextSize.sp,
                                 lineHeight = (navTextSize * 1.22f).sp,
-                                fontWeight = if (activeGlyph) FontWeight.SemiBold else FontWeight.Medium,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                 platformStyle = PlatformTextStyle(includeFontPadding = false),
                                 lineHeightStyle = LineHeightStyle(
                                     alignment = LineHeightStyle.Alignment.Center,

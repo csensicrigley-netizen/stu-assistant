@@ -29,7 +29,7 @@ import { currentOrNextTerm, termPosition } from "../lib/calendar";
 import { PERIODS, WEEKDAY_LABELS } from "../lib/sections";
 import { useShell, useStore } from "../lib/store";
 import { Icon } from "../components/Icon";
-import { OUT, PILL, STEP_IN, rise } from "../lib/motion";
+import { OUT, PILL, STEP_IN, SlidingPanel, rise } from "../lib/motion";
 import { PageHead } from "../components/Layout";
 
 /* ------------------------------------------------------------------ 类型 */
@@ -108,7 +108,6 @@ const PERIOD_CODE = new Map(PERIODS.map((p) => [p.index, p.code]));
 export function ImportScreen() {
   const shell = useShell();
   const store = useStore();
-  const reduce = useReducedMotion() === true;
 
   const semester = useMemo(() => {
     const pos = termPosition();
@@ -202,7 +201,7 @@ export function ImportScreen() {
       {/*
         步骤条：底轨 + 一格跟着走的药丸（layoutId 共享布局）。
         之前是四条各自换 background 的小竖条，看不出"第几步"也看不出方向。
-        aria-hidden：真正的"第几步"由下面那块 section 的 aria-label 念出来，
+        aria-hidden：真正的"第几步"由下面面板的 aria-label 念出来，
         屏幕阅读器不需要再听一遍装饰性的进度条。
       */}
       <ol className="steps" aria-hidden="true">
@@ -220,15 +219,13 @@ export function ImportScreen() {
         })}
       </ol>
 
-      <AnimatePresence mode="wait" initial={false} custom={dir}>
-        <motion.section
+      <AnimatePresence mode="popLayout" initial={false} custom={dir}>
+        <SlidingPanel
           key={step}
-          custom={dir}
-          initial={{ opacity: 0, x: reduce ? 0 : dir * 44 }}
-          animate={{ opacity: 1, x: 0 }}
-          exit={{ opacity: 0, x: reduce ? 0 : dir * -32, transition: OUT }}
-          transition={reduce ? { duration: 0.12 } : STEP_IN}
+          direction={dir}
+          kind="step"
           className="stack-4"
+          role="region"
           aria-label={STEP_TITLE[step]}
         >
           {step === "school" && (
@@ -303,7 +300,7 @@ export function ImportScreen() {
               onWeek={() => shell.go("week")}
             />
           )}
-        </motion.section>
+        </SlidingPanel>
       </AnimatePresence>
 
       <p className="footnote">

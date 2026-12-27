@@ -79,8 +79,13 @@ class NativeActivity:ComponentActivity() {
         feedback=NativeFeedback(this)
         LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
         setContent {
-            NativeApplication(store,feedback,ready,playLaunchReveal,{playLaunchReveal=false},
-                {mode->LauncherThemeSync.syncSplashThemeImmediate(this,mode)},resumeEpoch,trimInactiveTabs)
+            val reduced = remember(resumeEpoch) {
+                Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+            }
+            NativeRefreshHost(this, reduced || trimInactiveTabs) {
+                NativeApplication(store,feedback,ready,playLaunchReveal,{playLaunchReveal=false},
+                    {mode->LauncherThemeSync.syncSplashThemeImmediate(this,mode)},resumeEpoch,trimInactiveTabs,reduced)
+            }
         }
         if (BuildConfig.LOCAL_PREVIEW) {
             ready = true
@@ -158,7 +163,7 @@ class NativeActivity:ComponentActivity() {
     )
 }
 
-@Composable private fun NativeApplication(store:NativeStore,feedback:NativeFeedback,ready:Boolean,playLaunchReveal:Boolean,onLaunchRevealFinished:()->Unit,onThemeModeObserved:(String)->Unit,resumeEpoch:Int,trimInactiveTabs:Boolean) {
+@Composable private fun NativeApplication(store:NativeStore,feedback:NativeFeedback,ready:Boolean,playLaunchReveal:Boolean,onLaunchRevealFinished:()->Unit,onThemeModeObserved:(String)->Unit,resumeEpoch:Int,trimInactiveTabs:Boolean,reduced:Boolean) {
     val s by store.state.collectAsState()
     val systemDark=isSystemInDarkTheme()
     val dark=s.theme=="dark" || (s.theme=="system"&&systemDark)
@@ -178,7 +183,6 @@ class NativeActivity:ComponentActivity() {
     LaunchedEffect(targetColors.bg) {
         activity.window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(targetColors.bg.toArgb()))
     }
-    val reduced=remember(resumeEpoch) {Settings.Global.getFloat(context.contentResolver,Settings.Global.ANIMATOR_DURATION_SCALE,1f)==0f}
     // Issue #35: the native shell used to swap the colour table in a single frame, while the
     // web build animated the same change through CSS transitions. Interpolate the table so the
     // two layers behave alike; reduced motion still switches immediately.

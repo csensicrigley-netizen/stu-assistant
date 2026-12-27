@@ -41,8 +41,6 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.FrameRateCategory
-import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.ui.focus.FocusDirection
@@ -359,7 +357,7 @@ private fun NativeDialogLayer(
     SideEffect { entry.scrimProgress = motion.scrim.asState() }
     Box(
         Modifier.fillMaxSize().modalInput(controller, entry, active)
-            .preferredFrameRate(if (motion.isRunning) FrameRateCategory.High else FrameRateCategory.Default),
+            .motionFrameRate(motion.isRunning),
     ) {
         Box(
             Modifier.fillMaxSize()
@@ -428,7 +426,7 @@ private fun NativeSheetLayer(
     BoxWithConstraints(
         Modifier
             .fillMaxSize()
-            .preferredFrameRate(if (sheetAnimating) FrameRateCategory.High else FrameRateCategory.Default)
+            .motionFrameRate(sheetAnimating)
             .modalInput(controller, entry, active),
     ) {
         SheetFocusEffect(controller, entry, active)

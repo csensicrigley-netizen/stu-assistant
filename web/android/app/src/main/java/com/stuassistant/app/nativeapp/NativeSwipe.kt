@@ -268,8 +268,17 @@ internal fun directionalStepStart(
     liveOffsetDp: Float,
     liveVelocityDp: Float,
     liveAlpha: Float,
+    translationOnly: Boolean = false,
 ): DirectionalStepStart {
     if (!enabled) return DirectionalStepStart(0f, 0f, 1f, false)
+    if (translationOnly) {
+        val travel = when {
+            !inFlight -> 9f
+            direction != previousDirection -> 4f
+            else -> abs(liveOffsetDp).coerceIn(3f, 9f)
+        }
+        return DirectionalStepStart(direction * travel, 0f, 1f, true)
+    }
     if (!inFlight) return DirectionalStepStart(direction * DIRECTIONAL_STEP_DISTANCE_DP, 0f, 0.82f, true)
     val remaining = abs(liveOffsetDp).coerceAtMost(DIRECTIONAL_STEP_DISTANCE_DP)
     val settled = 1f - remaining / DIRECTIONAL_STEP_DISTANCE_DP
@@ -318,6 +327,7 @@ internal fun <T> NativeDirectionalContent(
     orderOf: (T) -> Comparable<*>,
     modifier: Modifier = Modifier,
     @Suppress("UNUSED_PARAMETER") label: String = "directional-content",
+    translationOnly: Boolean = false,
     content: @Composable (T) -> Unit,
 ) {
     val reduced = LocalLiquidGlassReducedMotion.current
@@ -352,6 +362,7 @@ internal fun <T> NativeDirectionalContent(
                 liveOffsetDp = state.offsetDp.value,
                 liveVelocityDp = state.offsetDp.velocity,
                 liveAlpha = state.alpha.value,
+                translationOnly = translationOnly,
             )
         }
         nextAnimating = start.animate
@@ -360,7 +371,7 @@ internal fun <T> NativeDirectionalContent(
         nextOffsetAnim = if (start.animate) {
             remember(nextGeneration, targetState) { Animatable(start.offsetDp) }
         } else state.offsetDp
-        nextAlphaAnim = if (start.animate) {
+        nextAlphaAnim = if (start.animate && !translationOnly) {
             remember(nextGeneration, targetState) { Animatable(start.alpha) }
         } else state.alpha
     } else {
@@ -387,7 +398,9 @@ internal fun <T> NativeDirectionalContent(
     LaunchedEffect(nextGeneration, motionEnabled) {
         if (!nextAnimating) return@LaunchedEffect
         val gen = nextGeneration
-        coroutineScope {
+        if (translationOnly) {
+            nextOffsetAnim.animateTo(0f, tween(145, easing = FastOutSlowInEasing))
+        } else coroutineScope {
             launch {
                 nextOffsetAnim.animateTo(
                     targetValue = 0f,
@@ -412,10 +425,11 @@ internal fun <T> NativeDirectionalContent(
 
     Box(
         modifier = modifier.graphicsLayer {
-            if (!nextAnimating) {
+            // The campus section can span many viewports. Keep its entire layer opaque.
+            if (!nextAnimating || translationOnly) {
                 pageHinge(0f, false, false)
                 alpha = 1f
-                translationX = 0f
+                translationX = if (nextAnimating) nextOffsetAnim.value * pxPerDp else 0f
                 translationY = 0f
                 scaleX = 1f
                 scaleY = 1f

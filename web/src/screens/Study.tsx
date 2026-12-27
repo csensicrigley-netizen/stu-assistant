@@ -6,7 +6,7 @@ import { daysUntil, monthDayCn, monthDaySlash, moment, spanText, useNow, weekday
 import { dueBucket, EXAM_SESSIONS, SOURCE_NAME, summarize, type DueBucket, type Task } from "../lib/records";
 import { Segmented } from "../components/Segmented";
 import { Icon } from "../components/Icon";
-import { OUT, SETTLE, STEP, STEP_IN } from "../lib/motion";
+import { OUT, SETTLE, STEP, SlidingPanel } from "../lib/motion";
 import { useHorizontalSwipe } from "../lib/useHorizontalSwipe";
 import { Empty, ModePill, PageHead, Section } from "../components/Layout";
 
@@ -74,19 +74,12 @@ export function StudyScreen() {
         ]}
       />
       <div {...viewSwipe} className="swipe-surface">
-        <AnimatePresence mode="wait" initial={false} custom={dir}>
-          <motion.div
-            key={view}
-            custom={dir}
-            initial={{ opacity: 0, x: dir !== 0 ? dir * 18 : 0, y: dir === 0 ? 6 : 0 }}
-            animate={{ opacity: 1, x: 0, y: 0 }}
-            exit={{ opacity: 0, x: dir !== 0 ? dir * -14 : 0, y: dir === 0 ? -4 : 0, transition: OUT }}
-            transition={STEP_IN}
-          >
+        <AnimatePresence mode="popLayout" initial={false} custom={dir}>
+          <SlidingPanel key={view} direction={dir}>
             {view === "tasks" && <Tasks nowMs={now.ms} />}
             {view === "exams" && <Exams nowMs={now.ms} />}
             {view === "grades" && <Grades />}
-          </motion.div>
+          </SlidingPanel>
         </AnimatePresence>
       </div>
     </>

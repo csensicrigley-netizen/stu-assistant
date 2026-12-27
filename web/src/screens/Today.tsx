@@ -35,6 +35,8 @@ export function TodayScreen() {
   const total = minutesOf(blocks);
   const gaps = gapsBetween(blocks);
   const waiting = !store.sample && !store.timetable;
+  // 仅绑定 MySTU 也能收到作业，不能让缺失的教务课表挡住已经拿到的任务。
+  const waitingForTasks = !store.sample && !store.syncedAt && !store.tasks.length && (store.loading || store.syncing);
 
   const tasks = store.tasks
     .filter((t) => !store.done.has(t.id))
@@ -145,7 +147,7 @@ export function TodayScreen() {
         <div className="split__side">
           <motion.div {...rise(3)}>
             <Section title="快到期" action={tasks.length > 0 ? { label: "全部作业", onClick: () => go("study") } : undefined}>
-              {waiting ? (
+              {waitingForTasks ? (
                 <div className="sk-list" aria-hidden="true">
                   <span className="sk sk--row" />
                   <span className="sk sk--row" />

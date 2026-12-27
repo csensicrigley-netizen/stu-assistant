@@ -19,8 +19,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.FrameRateCategory
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.focusProperties
@@ -30,12 +30,12 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -933,9 +933,11 @@ internal fun NativePageTransition(
         }
     }
 
-    // Staggered idle prewarm: warms unvisited primary tabs one-by-one during idle frames and pauses
-    // immediately whenever a transition or modal overlay begins.
+    // A long fling can outlast a page transition. Never warm the next full tab under a finger
+    // or during momentum scroll. Read the signal in the coroutine, outside recomposition.
+    val interaction = LocalNativeInteraction.current
     LaunchedEffect(
+        interaction,
         prewarmEnabled,
         trimInactive,
         nextHost.resetKey,
@@ -944,16 +946,19 @@ internal fun NativePageTransition(
     ) {
         if (!prewarmEnabled || trimInactive || nextPlan.isAnimating) return@LaunchedEffect
         if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) return@LaunchedEffect
-        delay(PREWARM_INITIAL_SETTLE_MS)
-        while (prewarmEnabled && !holder.hostState.transitionPlan.isAnimating) {
-            val nextPrewarm = nextPrewarmPrimaryRoute(holder.hostState, target.campusView) ?: break
-            withFrameNanos { }
-            if (!prewarmEnabled || holder.hostState.transitionPlan.isAnimating) break
-            holder.hostState = prewarmPrimaryTab(holder.hostState, nextPrewarm)
-            settleTick++
-            withFrameNanos { }
-            if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) break
-            delay(PREWARM_STEP_INTERVAL_MS)
+        snapshotFlow { interaction?.value == true }.collectLatest { busy ->
+            if (busy || nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) return@collectLatest
+            delay(PREWARM_INITIAL_SETTLE_MS)
+            while (!holder.hostState.transitionPlan.isAnimating) {
+                val nextPrewarm = nextPrewarmPrimaryRoute(holder.hostState, target.campusView) ?: break
+                withFrameNanos { }
+                if (interaction?.value == true || holder.hostState.transitionPlan.isAnimating) break
+                holder.hostState = prewarmPrimaryTab(holder.hostState, nextPrewarm)
+                settleTick++
+                withFrameNanos { }
+                if (nextPrewarmPrimaryRoute(holder.hostState, target.campusView) == null) break
+                delay(PREWARM_STEP_INTERVAL_MS)
+            }
         }
     }
 
@@ -965,9 +970,7 @@ internal fun NativePageTransition(
             modifier
                 .fillMaxSize()
                 .clipToBounds()
-                .preferredFrameRate(
-                    if (nextPlan.isAnimating) FrameRateCategory.High else FrameRateCategory.Default,
-                ),
+                .motionFrameRate(nextPlan.isAnimating),
         ) {
             for (slot in nextHost.slots) {
                 key(slot.screenKey) {

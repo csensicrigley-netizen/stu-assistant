@@ -38,13 +38,10 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -56,7 +53,6 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -66,9 +62,6 @@ import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.RuntimeShader
 import com.kyant.backdrop.asComposeShader
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
@@ -87,8 +80,8 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.sign
 
-/** True while composing the hidden offscreen tabsBackdrop pass revealed through the moving lens. */
-internal val LocalLiquidBottomTabAccentPass = staticCompositionLocalOf { false }
+/** Read in draw, so the glyphs and the moving selection use the same VSync sample. */
+internal val LocalTabIndicatorPosition = staticCompositionLocalOf<(() -> Float)?> { null }
 private val LocalAccentLens = staticCompositionLocalOf<DampedDragAnimation?> { null }
 
 /** Reuse LiquidBottomTab's graphics layer so tracking the lens never recomposes the icon row. */
@@ -100,7 +93,7 @@ internal fun LiquidTabMagnification(index: Int, content: @Composable () -> Unit)
         return
     }
     val scale = remember(lens, index) {
-        { TabDragMath.accentScale(index, lens.value, lens.pressProgress) }
+        { TabDragMath.accentScale(index, lens.value, lens.pressProgress * .36f) }
     }
     CompositionLocalProvider(LocalLiquidBottomTabScale provides scale, content = content)
 }
@@ -147,8 +140,6 @@ fun LiquidBottomTabs(
     val latestEnableDwellCommit by rememberUpdatedState(enableDwellCommit)
 
     val capsuleShape = remember { Capsule() }
-    val accentTintFilter = remember(accentColor) { ColorFilter.tint(accentColor) }
-    val tabsBackdrop = rememberLayerBackdrop()
     val highlightShader = remember {
         if (isRuntimeShaderSupported()) {
             RuntimeShader(
@@ -229,14 +220,14 @@ half4 main(float2 coord) {
             }
         }
 
-        val dampedDragAnimation = remember(animationScope, reducedMotion, tabWidth, isLtr, safeTabsCount) {
+        val dampedDragAnimation = remember(animationScope, reducedMotion, tabWidth, isLtr, safeTabsCount, view) {
             DampedDragAnimation(
                 animationScope = animationScope,
                 initialValue = latestSelectedTabIndex().coerceIn(0, safeTabsCount - 1).toFloat(),
                 valueRange = 0f..(safeTabsCount - 1).toFloat(),
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
-                pressedScale = if (reducedMotion) 1f else 78f / 56f,
+                pressedScale = if (reducedMotion) 1f else 65f / 56f,
                 reducedMotion = reducedMotion,
                 onDragStarted = {},
                 onDragStopped = {},
@@ -244,6 +235,7 @@ half4 main(float2 coord) {
                 onDrag = { _, _ -> },
                 lockHorizontalAxis = true,
                 preventSettleOvershoot = true,
+                displayHz = { view.display?.refreshRate ?: 0f },
             )
         }
 
@@ -590,61 +582,9 @@ half4 main(float2 coord) {
                     .height(64f.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                // Layer 1 (z-order bottom): hidden offscreen accent-tinted capture layer for the moving
-                // lens. Placed beneath the visible row and non-focusable so it never intercepts clicks
-                // or keyboard focus while still recording into tabsBackdrop before the lens draws.
-                CompositionLocalProvider(
-                    LocalLiquidBottomTabScale provides {
-                        if (reducedMotion) 1f else lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
-                    },
-                    LocalLiquidBottomTabAccentPass provides true,
-                    LocalAccentLens provides dampedDragAnimation,
-                ) {
-                    Row(
-                        Modifier
-                            .clearAndSetSemantics {}
-                            .focusProperties { onEnter = { cancelFocusChange() } }
-                            .alpha(0f)
-                            .layerBackdrop(tabsBackdrop)
-                            .graphicsLayer {
-                                translationX = panelOffset
-                            }
-                            .drawBackdrop(
-                                backdrop = backdrop,
-                                shape = { capsuleShape },
-                                effects = {
-                                    val progress = dampedDragAnimation.pressProgress
-                                    vibrancy()
-                                    blur(8f.dp.toPx())
-                                    if (progress > 0f) {
-                                        lens(
-                                            24f.dp.toPx() * progress,
-                                            24f.dp.toPx() * progress
-                                        )
-                                    }
-                                },
-                                highlight = if (isLensElevated) {
-                                    {
-                                        val progress = dampedDragAnimation.pressProgress
-                                        Highlight.Default.copy(alpha = progress)
-                                    }
-                                } else {
-                                    null
-                                },
-                                onDrawSurface = { drawRect(containerColor) }
-                            )
-                            .then(highlightDrawModifier)
-                            .height(56f.dp)
-                            .fillMaxWidth()
-                            .padding(horizontal = 4f.dp)
-                            .graphicsLayer(colorFilter = accentTintFilter),
-                        verticalAlignment = Alignment.CenterVertically,
-                        content = content
-                    )
-                }
-
-                // Layer 2 (z-order middle): visible dock container and real interactive tab buttons.
-                Row(
+                // Refract the material below the text. One foreground row owns all labels,
+                // semantics and hit targets, even while the lens straddles two tabs.
+                Box(
                     Modifier
                         .graphicsLayer {
                             translationX = panelOffset
@@ -668,13 +608,7 @@ half4 main(float2 coord) {
                         .then(highlightDrawModifier)
                         .height(64f.dp)
                         .fillMaxWidth()
-                        .padding(4f.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    content = content
                 )
-
-                // Layer 3 (z-order top): draw-only moving refractive glass lens (pointer events pass
-                // straight through to the stationary full-bar gesture host and visible tab buttons).
                 Box(
                     Modifier
                         .padding(horizontal = 4f.dp)
@@ -684,15 +618,15 @@ half4 main(float2 coord) {
                                 else -dampedDragAnimation.value * tabWidth + panelOffset
                         }
                         .drawBackdrop(
-                            backdrop = rememberCombinedBackdrop(backdrop, tabsBackdrop),
+                            backdrop = backdrop,
                             shape = { capsuleShape },
                             effects = {
                                 val progress = dampedDragAnimation.pressProgress
                                 if (progress > 0f) {
                                     lens(
-                                        10f.dp.toPx() * progress,
-                                        14f.dp.toPx() * progress,
-                                        chromaticAberration = true
+                                        7f.dp.toPx() * progress,
+                                        6f.dp.toPx() * progress,
+                                        chromaticAberration = false
                                     )
                                 }
                             },
@@ -730,18 +664,24 @@ half4 main(float2 coord) {
                             },
                             onDrawSurface = {
                                 val progress = dampedDragAnimation.pressProgress
-                                drawRect(
-                                    lerp(Color.Black, Color.White, darkProgress).copy(0.1f),
-                                    alpha = 1f - progress
-                                )
-                                if (progress > 0f) {
-                                    drawRect(Color.Black.copy(alpha = 0.03f * progress))
-                                }
+                                drawRect(lerp(Color.Black, Color.White, darkProgress).copy(alpha = .055f))
+                                drawRect(accentColor.copy(alpha = .085f + .045f * progress))
                             }
                         )
                         .height(56f.dp)
                         .fillMaxWidth(1f / safeTabsCount)
                 )
+                val position = remember(dampedDragAnimation) { { dampedDragAnimation.value } }
+                CompositionLocalProvider(
+                    LocalTabIndicatorPosition provides position,
+                    LocalAccentLens provides dampedDragAnimation,
+                ) {
+                    Row(
+                        Modifier.height(64.dp).fillMaxWidth().padding(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        content = content,
+                    )
+                }
             }
         }
     }

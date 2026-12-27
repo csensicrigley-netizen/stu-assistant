@@ -1082,6 +1082,7 @@ svg {
 }
 
 .plan-days__scroll {
+  position: relative;
   flex: 1;
   min-width: 0;
 }
@@ -7726,6 +7727,12 @@ html {
    手机端零掉帧原则：滚动列表内的卡片只走 GPU 友好的半透叠色 + 顶部 1px 镜面高光
    （inset box-shadow），不在几十张滚动卡片上挂实时 backdrop-filter。
    ========================================================================== */
+
+/* 退出面板短暂脱离布局，坐标仍以原容器为准。 */
+.page--import,
+.swipe-surface {
+  position: relative;
+}
 
 .swipe-surface {
   touch-action: pan-y;

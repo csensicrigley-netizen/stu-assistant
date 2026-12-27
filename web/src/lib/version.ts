@@ -14,8 +14,8 @@
  */
 import { api, apiBase, IS_NATIVE } from "./api";
 
-export const APP_VERSION_NAME = "1.2.12";
-export const APP_VERSION_CODE = 80;
+export const APP_VERSION_NAME = "1.2.13";
+export const APP_VERSION_CODE = 81;
 
 export type UpdateInfo = {
   versionName: string;

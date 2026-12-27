@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,6 +27,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +95,20 @@ fun NativeCampusScreen(
     val active = campusForeground()
     val now = campusNow(active)
     val currentIdx = sectionOrder.indexOf(section).coerceAtLeast(0)
+    // Keep offsets and filters together when a section leaves composition.
+    // Only the selected section's content is mounted.
+    val sectionState = rememberSaveableStateHolder()
+    val homeScroll = rememberScrollState()
+    val noticeScroll = rememberScrollState()
+    val lifeScroll = rememberScrollState()
+    val calendarScroll = rememberScrollState()
+    val scroll = when (section) {
+        "notices" -> noticeScroll
+        "life" -> lifeScroll
+        "calendar" -> calendarScroll
+        else -> homeScroll
+    }
+    val scope = rememberCoroutineScope()
     var syncError by remember { mutableStateOf<String?>(null) }
     fun selectSection(next: String) {
         if (next != section) {
@@ -101,7 +117,15 @@ fun NativeCampusScreen(
             onSectionChange(next)
         }
     }
-    NPage("校园", "", actions = { CampusModePill(store, s, now.ms, onConnect) { syncError = it } }) {
+    fun openFromHome(next: String) {
+        if (next == "notices") {
+            // “全部通知” explicitly starts a fresh, unfiltered list.
+            sectionState.removeState("notices")
+            scope.launch { noticeScroll.scrollTo(0) }
+        }
+        selectSection(next)
+    }
+    NPageShell("校园", "", scroll = scroll, actions = { CampusModePill(store, s, now.ms, onConnect) { syncError = it } }) {
         NError(syncError)
         val c = LocalNativeColors.current
         val reduced = LocalLiquidGlassReducedMotion.current
@@ -169,19 +193,22 @@ fun NativeCampusScreen(
                 targetState = section,
                 orderOf = { sectionOrder.indexOf(it).coerceAtLeast(0) },
                 label = "campus-section-pager",
+                translationOnly = true,
             ) { targetSection ->
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-                    when (targetSection) {
-                        "home" -> CampusHome(
-                            s = s,
-                            now = now,
-                            showAllServices = showAllServices,
-                            onToggleAllServices = { showAllServices = !showAllServices },
-                            onSelectSection = ::selectSection,
-                        )
-                        "life" -> CampusLife(store, s, now, active, chargingCache, busCache)
-                        "calendar" -> CampusCalendar(now)
-                        else -> CampusNotices(s, now)
+                sectionState.SaveableStateProvider(targetSection) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+                        when (targetSection) {
+                            "home" -> CampusHome(
+                                s = s,
+                                now = now,
+                                showAllServices = showAllServices,
+                                onToggleAllServices = { showAllServices = !showAllServices },
+                                onSelectSection = ::openFromHome,
+                            )
+                            "life" -> CampusLife(store, s, now, active, chargingCache, busCache)
+                            "calendar" -> CampusCalendar(now)
+                            else -> CampusNotices(s, now, noticeScroll)
+                        }
                     }
                 }
             }
@@ -210,7 +237,7 @@ private fun CampusHome(
     CampusOverviewHeader(now, onSelectSection)
     CampusServices(s, showAllServices, onToggleAllServices, onSelectSection)
 
-    val notices = remember(s.notices) { s.notices.map(AcademicRecords::notice).take(3) }
+    val notices = remember(s.notices) { s.notices.take(3).map(AcademicRecords::notice) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
             Modifier.fillMaxWidth(),
@@ -466,16 +493,27 @@ private fun CampusFootnote(text: String) {
 }
 
 @Composable
-private fun CampusNotices(s: NativeState, now: AcademicMoment) {
+private fun CampusNotices(s: NativeState, now: AcademicMoment, scroll: ScrollState) {
     var query by rememberSaveable { mutableStateOf("") }
     var source by rememberSaveable { mutableStateOf("all") }
+    val scope = rememberCoroutineScope()
+    fun resetResults() {
+        if (scroll.value != 0 || scroll.isScrollInProgress) scope.launch { scroll.scrollTo(0) }
+    }
     val selectTick = nSelectionFeedback()
     val notices = remember(s.notices) { s.notices.map(AcademicRecords::notice) }
     val sources = remember(notices) { notices.map { it.source }.distinct() }
-    val shown = remember(notices, source, query) {
+    val activeSource = source.takeIf { it in sources } ?: "all"
+    LaunchedEffect(source, activeSource, sources.isNotEmpty()) {
+        if (sources.isNotEmpty() && activeSource != source) {
+            source = activeSource
+            scroll.scrollTo(0)
+        }
+    }
+    val shown = remember(notices, activeSource, query) {
         val q = query.trim()
         notices.filter {
-            (source == "all" || it.source == source) &&
+            (activeSource == "all" || it.source == activeSource) &&
                 (q.isEmpty() || it.title.contains(q, ignoreCase = true) || it.section.contains(q, ignoreCase = true))
         }
     }
@@ -494,7 +532,12 @@ private fun CampusNotices(s: NativeState, now: AcademicMoment) {
         list
     }
 
-    CampusNoticeSearch(query) { query = it }
+    CampusNoticeSearch(query) {
+        if (query != it) {
+            query = it
+            resetResults()
+        }
+    }
 
     if (sources.size > 1) {
         Row(
@@ -506,7 +549,7 @@ private fun CampusNotices(s: NativeState, now: AcademicMoment) {
         ) {
             (listOf("all") + sources).forEach { key ->
                 val c = LocalNativeColors.current
-                val selected = source == key
+                val selected = activeSource == key
                 val shape = Capsule()
                 Box(
                     Modifier
@@ -518,6 +561,7 @@ private fun CampusNotices(s: NativeState, now: AcademicMoment) {
                             if (source != key) {
                                 selectTick()
                                 source = key
+                                resetResults()
                             }
                         }
                         .padding(horizontal = 14.dp, vertical = 8.dp),

@@ -9,11 +9,11 @@
  * 让它自己量高度（手写 JS 算高度会在字体加载完时差几像素）。
  * 命中 prefers-reduced-motion 时全部退化为纯透明度过渡。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useShell, useStore } from "../lib/store";
 import { addDaysIso, dayStartMs, daysUntil, moment, monthDayCn, useNow, WEEKDAY_SHORT, weekdayCn } from "../lib/clock";
-import { JELLY_SOFT, OUT, PILL, SETTLE, STEP_IN, TAP } from "../lib/motion";
+import { JELLY_SOFT, OUT, PILL, SETTLE, SlidingPanel, TAP } from "../lib/motion";
 import { planApi, planErrorText, type Plan, type PlanSummary } from "../lib/plan-api";
 import { useHorizontalSwipe } from "../lib/useHorizontalSwipe";
 import { completeBurst } from "../lib/finish";
@@ -76,6 +76,7 @@ export function PlanScreen() {
 
   const preview = store.mode === "preview";
   const day = selected ?? today;
+  const activeDay = useRef<HTMLButtonElement>(null);
 
   /** silent：改完一条之后的静默刷新，不要闪骨架屏。 */
   const load = useCallback(async (silent = false) => {
@@ -106,6 +107,26 @@ export function PlanScreen() {
     const anchor = centerShift === 0 ? today : addDaysIso(today, centerShift);
     return Array.from({ length: 7 }, (_, i) => addDaysIso(anchor, i - 3));
   }, [day, today]);
+
+  // 滑动内容或点「今天」也会切日。只移动日期条，避免 scrollIntoView 带动整页。
+  useLayoutEffect(() => {
+    const button = activeDay.current;
+    const strip = button?.parentElement;
+    if (!button || !strip) return;
+    const reveal = () => {
+      const left = button.offsetLeft;
+      const right = left + button.offsetWidth;
+      const visible = left >= strip.scrollLeft && right <= strip.scrollLeft + strip.clientWidth;
+      // 再次切日时中止上一次尚未结束的滚动，避免把刚选中的日期带出视野。
+      strip.scrollTo({
+        left: visible ? strip.scrollLeft : left + (button.offsetWidth - strip.clientWidth) / 2,
+        behavior: reduced || visible ? "instant" : "smooth",
+      });
+    };
+    reveal();
+    window.addEventListener("resize", reveal);
+    return () => window.removeEventListener("resize", reveal);
+  }, [day, today, reduced]);
 
   const selectDay = useCallback(
     (nextIso: string | null) => {
@@ -226,13 +247,14 @@ export function PlanScreen() {
         点开「计划」第一眼就看到"今天前后七天"，而不是一块"请先登录"的墙。
       */}
       <motion.div className="plan-days" {...rise(0, { y: 6 })}>
-        <div className="chips chips--scroll plan-days__scroll" role="radiogroup" aria-label="选择日期">
+        <motion.div layoutScroll className="chips chips--scroll plan-days__scroll" role="radiogroup" aria-label="选择日期">
           {days.map((iso) => {
             const isToday = iso === today;
             const on = iso === day;
             return (
               <button
                 key={iso}
+                ref={on ? activeDay : undefined}
                 type="button"
                 role="radio"
                 aria-checked={on}
@@ -247,7 +269,7 @@ export function PlanScreen() {
               </button>
             );
           })}
-        </div>
+        </motion.div>
         <button
           type="button"
           className="link-btn plan-days__today"
@@ -311,15 +333,8 @@ export function PlanScreen() {
           {error && <Notice action={{ label: "重试", onClick: () => void load() }}>{error}</Notice>}
 
           <div {...daySwipe} className="swipe-surface">
-            <AnimatePresence mode="wait" initial={false} custom={dayDir}>
-              <motion.div
-                key={day}
-                custom={dayDir}
-                initial={reduced ? { opacity: 0 } : { opacity: 0, x: dayDir !== 0 ? dayDir * 18 : 0 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={reduced ? { opacity: 0 } : { opacity: 0, x: dayDir !== 0 ? dayDir * -14 : 0, transition: OUT }}
-                transition={reduced ? { duration: 0.12 } : STEP_IN}
-              >
+            <AnimatePresence mode="popLayout" initial={false} custom={dayDir}>
+              <SlidingPanel key={day} direction={dayDir}>
                 <Section
                   title={day === today ? "今天的安排" : `${monthDayCn(day)} ${weekdayCn(weekdayOf(day))}`}
                   note={loading ? undefined : `${rows.length} 项`}
@@ -359,7 +374,7 @@ export function PlanScreen() {
                     </ul>
                   )}
                 </Section>
-              </motion.div>
+              </SlidingPanel>
             </AnimatePresence>
           </div>
 

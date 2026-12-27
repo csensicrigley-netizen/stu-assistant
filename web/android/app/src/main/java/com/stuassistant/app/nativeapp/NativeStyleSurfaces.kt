@@ -33,7 +33,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -86,6 +85,9 @@ import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
 import com.stuassistant.app.glass.LocalLiquidGlassThemeProgress
 import com.stuassistant.app.glass.SliderDragValue
 import com.stuassistant.app.glass.TabDragMath
+import com.stuassistant.app.glass.LocalTabIndicatorPosition
+import com.stuassistant.app.glass.displayFrameSeconds
+import com.stuassistant.app.glass.monotonicSpringVelocity
 import com.stuassistant.app.glass.TabDragOrigin
 import com.stuassistant.app.glass.TabScrubSession
 import com.stuassistant.app.glass.liquidGlassThemeProgress
@@ -98,9 +100,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
-
-/** Live tab index hovered by the user's finger while dragging Modern tabs; null at rest. */
-internal val LocalNativeTabDragPreviewIndex = compositionLocalOf<Int?> { null }
 
 internal fun isModernStyle(style: String = NATIVE_DEFAULT_STYLE): Boolean =
     style == "modern"
@@ -195,7 +194,6 @@ internal fun NativeStyledTabs(
     var indicatorTarget by remember(count) { mutableFloatStateOf(selected.toFloat()) }
     var isDragging by remember(count) { mutableStateOf(false) }
     var pendingCommittedIndex by remember(count) { mutableStateOf<Int?>(null) }
-    var dragPreviewIndex by remember(count) { mutableStateOf<Int?>(null) }
     var indicatorJob by remember(count) { mutableStateOf<Job?>(null) }
     var liftJob by remember(count) { mutableStateOf<Job?>(null) }
 
@@ -223,7 +221,8 @@ internal fun NativeStyledTabs(
             if (reduced) {
                 indicatorAnim.snapTo(target)
             } else {
-                indicatorAnim.animateTo(target, NativeMotion.select(0.001f))
+                indicatorAnim.animateTo(target, releaseSettleSpec,
+                    initialVelocity = monotonicSpringVelocity(indicatorAnim.value, target, indicatorAnim.velocity, kotlin.math.sqrt(820f)))
             }
         }
     }
@@ -323,7 +322,6 @@ internal fun NativeStyledTabs(
                                         }
                                         indicatorTarget = targetFloat
                                         isDragging = false
-                                        dragPreviewIndex = null
                                         indicatorJob?.cancel()
                                         dragKernel.syncExternalValue(targetFloat, 0f)
                                         indicatorJob = animationScope.launch {
@@ -333,7 +331,9 @@ internal fun NativeStyledTabs(
                                                 indicatorAnim.animateTo(
                                                     targetValue = targetFloat,
                                                     animationSpec = releaseSettleSpec,
-                                                    initialVelocity = handoffVel,
+                                                    initialVelocity = monotonicSpringVelocity(
+                                                        indicatorAnim.value, targetFloat, handoffVel, kotlin.math.sqrt(820f),
+                                                    ),
                                                 )
                                             }
                                         }
@@ -433,11 +433,10 @@ internal fun NativeStyledTabs(
                                             dragKernel.beginDrag(
                                                 currentAnimatedValue = indicatorAnim.value,
                                                 initialTarget = dragPos,
-                                                immediateLock = startedOnSelected,
+                                                immediateLock = origin.canTrackImmediately(indicatorAnim.value),
                                                 currentAnimatedVelocity = indicatorAnim.velocity,
                                             )
                                             indicatorTarget = dragPos
-                                            dragPreviewIndex = dragPos.roundToInt().coerceIn(0, count - 1)
                                             isDragging = true
                                             change.consume()
 
@@ -464,9 +463,12 @@ internal fun NativeStyledTabs(
                                                         continue
                                                     }
                                                     var nextVal = indicatorAnim.value
+                                                    val firstInterval = if (prevFrameNanos == 0L) {
+                                                        displayFrameSeconds(view.display?.refreshRate ?: 0f)
+                                                    } else 0f
                                                     withFrameNanos { frameNanos ->
                                                         val dt = if (prevFrameNanos == 0L) {
-                                                            1f / 120f
+                                                            firstInterval
                                                         } else {
                                                             (frameNanos - prevFrameNanos) * 1e-9f
                                                         }
@@ -521,10 +523,6 @@ internal fun NativeStyledTabs(
                                     indicatorTarget = dragPos
                                     dragKernel.updateTarget(dragPos)
                                     dragWakeChannel.trySend(Unit)
-                                    val preview = dragPos.roundToInt().coerceIn(0, count - 1)
-                                    if (dragPreviewIndex != preview) {
-                                        dragPreviewIndex = preview
-                                    }
                                     if (scrubSession.onDragMoved(dragPos, change.uptimeMillis)) {
                                         performTabScrubHapticTick(view, latestHapticStrength, reduced)
                                     }
@@ -539,7 +537,6 @@ internal fun NativeStyledTabs(
                             if (!finished) {
                                 isDragging = false
                                 pendingCommittedIndex = null
-                                dragPreviewIndex = null
                                 if (lockedHorizontal) {
                                     val actual = latestSelected.toFloat()
                                     indicatorTarget = actual
@@ -597,7 +594,8 @@ internal fun NativeStyledTabs(
                         .background(indicatorColor, indicatorShape)
                         .border(0.75.dp, accentColor.copy(alpha = 0.28f), indicatorShape),
                 )
-                CompositionLocalProvider(LocalNativeTabDragPreviewIndex provides dragPreviewIndex) {
+                val position = remember(indicatorAnim) { { indicatorAnim.value } }
+                CompositionLocalProvider(LocalTabIndicatorPosition provides position) {
                     Row(
                         modifier = Modifier
                             .fillMaxSize()

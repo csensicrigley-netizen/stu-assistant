@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.FrameRateCategory
-import androidx.compose.ui.preferredFrameRate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
@@ -255,7 +253,7 @@ private fun NativeAnnouncementReminder(checked: Boolean, onToggle: () -> Unit) {
     val changing = kotlin.math.abs(selection - if (checked) 1f else 0f) > .001f ||
         kotlin.math.abs(pressure - if (pressed) 1f else 0f) > .001f
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        .preferredFrameRate(if (changing) FrameRateCategory.High else FrameRateCategory.Default)
+        .motionFrameRate(changing)
         .graphicsLayer { scaleX = if (reduced) 1f else 1f - .015f * pressure; scaleY = scaleX }
         .clip(RoundedRectangle(12.dp))
         .background(colors.brand.copy(alpha = .045f * pressure.coerceIn(0f, 1f)))

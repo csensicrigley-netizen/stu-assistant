@@ -32,6 +32,10 @@ import kotlin.math.sqrt
 private const val VALUE_SPRING_STIFFNESS = 1000f
 private val valueSpringOmega = sqrt(VALUE_SPRING_STIFFNESS)
 
+/** Seed only the first sample after the drag loop wakes, then use measured VSync intervals. */
+internal fun displayFrameSeconds(hz: Float): Float =
+    if (hz.isFinite() && hz in 20f..480f) 1f / hz else 1f / 60f
+
 /**
  * For a critically damped spring the error is (x + (v + omega*x)*t) * exp(-omega*t).
  * Keep incoming momentum toward the destination, up to the speed that reaches it
@@ -135,7 +139,7 @@ internal class ContinuousDragKernel(
         val dt = if (dtSeconds.isFinite() && dtSeconds > 0f) {
             dtSeconds.coerceIn(1e-4f, 0.05f)
         } else {
-            1f / 120f
+            displayFrameSeconds(0f)
         }
         val prev = currentValue
         val target = targetValue
@@ -200,6 +204,7 @@ class DampedDragAnimation(
     val onDrag: DampedDragAnimation.(size: IntSize, dragAmount: Offset) -> Unit,
     val lockHorizontalAxis: Boolean = true,
     private val preventSettleOvershoot: Boolean = false,
+    private val displayHz: () -> Float = { 0f },
 ) {
 
     private val valueAnimationSpec =
@@ -468,9 +473,10 @@ class DampedDragAnimation(
 
                 var nextValue = valueAnimation.value
                 var normVel = 0f
+                val firstInterval = if (prevFrameNanos == 0L) displayFrameSeconds(displayHz()) else 0f
                 withFrameNanos { frameTimeNanos ->
                     val dt = if (prevFrameNanos == 0L) {
-                        1f / 120f
+                        firstInterval
                     } else {
                         (frameTimeNanos - prevFrameNanos) * 1e-9f
                     }
