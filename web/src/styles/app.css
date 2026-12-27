@@ -7239,49 +7239,6 @@ html {
 .vpnbar__cta {
   flex: 0 0 auto;
 }
-/* 反馈群二维码 */
-.qrcard {
-  display: flex;
-  align-items: center;
-  gap: var(--s-4);
-  padding: var(--s-4);
-  border-radius: var(--r-xl);
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.qrcard__img {
-  flex: 0 0 auto;
-  width: 132px;
-  height: 132px;
-  border-radius: var(--r-md);
-  background: #fff;
-  padding: 6px;
-  object-fit: contain;
-}
-
-.qrcard__text {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.qrcard__text b {
-  font-size: var(--fs-14);
-}
-
-.qrcard__text small {
-  color: var(--ink-2);
-  line-height: 1.55;
-}
-
-@media (max-width: 380px) {
-  .qrcard {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
 /* 充电桩：设备暂无数据时的说明（2026-10-29 新增，别再拿 0/20 冒充真实读数） */
 .device__empty {
   margin: 6px 0 0;

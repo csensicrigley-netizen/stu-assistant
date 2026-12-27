@@ -365,16 +365,6 @@ export function MeScreen({ onSignOut }: { onSignOut: () => void }) {
 
       <UpdateSection />
 
-      <Section title="反馈群">
-        <div className="qrcard">
-          <img className="qrcard__img" src="./feedback-group.png" alt="反馈群二维码" loading="lazy" />
-          <div className="qrcard__text">
-            <b>扫码进反馈群</b>
-            <small>遇到问题、有新点子，或者想聊聊校园日常使用体验，随时欢迎进群交流。</small>
-          </div>
-        </div>
-      </Section>
-
       <Section title="隐私">
         <ul className="card card--list">
           <li className="privacy-row">

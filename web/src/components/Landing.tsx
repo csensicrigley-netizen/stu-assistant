@@ -64,14 +64,8 @@ function Download({ onStart, onPreview }: Actions) {
 
 export function Landing({ onStart, onPreview }: Actions) {
   useLandingChrome();
-  const qr = useRef<HTMLDialogElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
-  function showFeedback() {
-    if (open) menuButton.current?.focus();
-    setOpen(false);
-    qr.current?.showModal();
-  }
   function enter(action: () => void) {
     // Never carry the footer scroll offset into the form or preview.
     window.scrollTo({ top: 0, behavior: "instant" });
@@ -105,7 +99,6 @@ export function Landing({ onStart, onPreview }: Actions) {
             {links.map(([id, label]) => (
               <a key={id} href={"#" + id} onClick={() => setOpen(false)}>{label}</a>
             ))}
-            <button type="button" onClick={showFeedback}>反馈群</button>
           </div>
           <button className="ld-start" type="button" onClick={start}>
             开始使用 <Icon name="arrow-right" size={16} strokeWidth={2} />
@@ -137,7 +130,6 @@ export function Landing({ onStart, onPreview }: Actions) {
             <button type="button" className="ld-button ld-secondary" onClick={start}>打开网页版 <Icon name="arrow-right" size={18} /></button>
             {!IS_NATIVE && <a className="ld-button ld-primary" href={apkHref("/download/stu-assistant.apk")}>下载 Android 版</a>}
           </div>
-          <button type="button" className="ld-feedback" onClick={showFeedback}>加入校园反馈群 <Icon name="chevron-right" size={16} /></button>
         </section>
       </main>
       <footer className="ld-wrap ld-footer">
@@ -151,16 +143,6 @@ export function Landing({ onStart, onPreview }: Actions) {
         </div>
         <p>个人项目，与汕头大学官方无关。课程与通知以学校原文为准。<span>联合创始人　小爱 · 大象 · FKL</span></p>
       </footer>
-      <dialog className="ld-qr" ref={qr} aria-labelledby="ld-qr-title" onClick={e => {
-        if (e.target === e.currentTarget) qr.current?.close();
-      }}>
-        <div>
-          <button type="button" aria-label="关闭二维码弹窗" onClick={() => qr.current?.close()}><Icon name="close"/></button>
-          <h2 id="ld-qr-title">加入校园反馈群</h2>
-          <img src="./feedback-group.png" loading="lazy" width="240" height="240" alt="STU 助手反馈群二维码" />
-          <p>扫码进群，反馈课表、公交和充电桩信息，或聊聊你希望增加的功能。</p>
-        </div>
-      </dialog>
     </div>
   );
 }
