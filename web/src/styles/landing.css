@@ -121,3 +121,114 @@ html:has(.ld), html:has(.ld) body { color-scheme: light; background: #f2f1ed !im
   .ld .ld-chapter { padding-left: 20px; padding-right: 20px; }
   .ld .ld-end { padding-left: 20px; padding-right: 20px; }
 }
+
+/* Immersive product-launch pass. Keep the story continuous and let the
+   interface preview carry the visual weight instead of auxiliary labels. */
+.ld .ld-header {
+  position: absolute;
+  inset: 0 0 auto;
+  background: transparent;
+  border-bottom: 0;
+}
+.ld .ld-nav { height: 78px; }
+.ld .ld-header .ld-brand { color: #f7f6f2; }
+.ld .ld-header .ld-brand svg { filter: drop-shadow(0 4px 12px rgba(0,0,0,.24)); }
+.ld .ld-header .ld-links { color: rgba(246,247,250,.68); }
+.ld .ld-header .ld-links > *:hover { color: #fff; background: rgba(255,255,255,.11); }
+.ld .ld-header .ld-start {
+  color: #11141a;
+  background: #f7f7f4;
+  box-shadow: 0 14px 32px -20px rgba(0,0,0,.75), inset 0 1px 0 rgba(255,255,255,.9);
+}
+.ld .ld-menu-button { color: #fff; }
+.ld .ld-hero {
+  min-height: min(920px, 100svh);
+  padding-top: 138px;
+  border-radius: 0 0 58px 58px;
+  background:
+    radial-gradient(740px 560px at 78% 18%, rgba(86,140,255,.32), transparent 67%),
+    radial-gradient(620px 460px at 20% 100%, rgba(128,72,205,.2), transparent 70%),
+    linear-gradient(135deg, #080b11 0%, #101722 52%, #090c12 100%);
+  box-shadow: 0 45px 110px -72px rgba(13,23,45,.95), inset 0 1px 0 rgba(255,255,255,.1);
+}
+.ld .ld-hero::before {
+  width: 1040px;
+  height: 1040px;
+  right: -310px;
+  top: -410px;
+  background: radial-gradient(circle, rgba(101,158,255,.32) 0%, rgba(74,119,229,.1) 38%, transparent 69%);
+  filter: blur(3px);
+}
+.ld .ld-hero::after {
+  opacity: .75;
+  background:
+    linear-gradient(115deg, transparent 14%, rgba(255,255,255,.055) 45%, transparent 67%),
+    linear-gradient(rgba(255,255,255,.018) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.018) 1px, transparent 1px);
+  background-size: auto, 64px 64px, 64px 64px;
+  mask-image: linear-gradient(to bottom, rgba(0,0,0,.75), transparent 75%);
+}
+.ld .ld-intro { position: relative; z-index: 1; max-width: 560px; }
+.ld .ld-intro::before {
+  content: "汕大的一天";
+  position: absolute;
+  z-index: -1;
+  left: -8vw;
+  top: -110px;
+  color: rgba(255,255,255,.025);
+  font-size: clamp(110px, 17vw, 250px);
+  font-weight: 700;
+  line-height: .9;
+  letter-spacing: -.12em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.ld h1.ld-display {
+  font-size: clamp(64px, 7vw, 108px);
+  letter-spacing: -.105em;
+  white-space: nowrap;
+  text-shadow: 0 18px 48px rgba(0,0,0,.22);
+}
+.ld .ld-headline { font-size: clamp(28px, 3vw, 42px); }
+.ld .ld-summary { max-width: 420px; color: #b2bdce; font-size: 17px; }
+.ld .ld-stage { width: min(100%, 630px); }
+.ld .ld-stage::before,
+.ld .ld-stage::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  display: block;
+  pointer-events: none;
+  border: 1px solid rgba(166,198,255,.16);
+  border-radius: 50%;
+  transform: rotate(-13deg);
+}
+.ld .ld-stage::before { inset: -9% -7%; }
+.ld .ld-stage::after { inset: 4% -15%; border-color: rgba(166,198,255,.08); transform: rotate(19deg); }
+.ld .ld-device {
+  transform: rotateY(-4deg) rotateX(1deg) scale(1.06);
+  border-radius: 34px;
+  box-shadow: 0 56px 110px -46px rgba(0,0,0,.92), 0 1px 0 rgba(255,255,255,.16) inset;
+}
+.ld .ld-stage:hover .ld-device { transform: rotateY(-1deg) rotateX(0deg) translateY(-9px) scale(1.065); }
+.ld .ld-stage-caption { display: none; }
+
+@media (max-width: 900px) {
+  .ld .ld-hero { min-height: auto; padding-top: 122px; padding-bottom: 92px; }
+  .ld .ld-intro::before { left: 50%; translate: -50% 0; top: -84px; font-size: 19vw; }
+  .ld .ld-stage { margin-top: 12px; }
+}
+@media (max-width: 700px) {
+  .ld .ld-nav { height: 66px; }
+  .ld .ld-header .ld-links { background: rgba(12,16,24,.96); }
+  .ld .ld-hero { min-height: auto; padding-top: 112px; padding-bottom: 78px; border-radius: 0 0 32px 32px; }
+  .ld .ld-intro::before { top: -57px; font-size: 22vw; }
+  .ld h1.ld-display { font-size: clamp(60px, 17vw, 82px); }
+  .ld .ld-headline { font-size: clamp(23px, 6.3vw, 30px); }
+  .ld .ld-summary { font-size: 15px; }
+  .ld .ld-stage { width: min(100%, 372px); }
+  .ld .ld-stage::before { inset: -4% -3%; }
+  .ld .ld-stage::after { inset: 8% -10%; }
+  .ld .ld-device { transform: none; }
+  .ld .ld-stage:hover .ld-device { transform: translateY(-4px); }
+}

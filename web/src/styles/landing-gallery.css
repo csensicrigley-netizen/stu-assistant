@@ -79,3 +79,57 @@
   .ld .ld-privacy > div { grid-template-columns: 1fr; }
   .ld .ld-privacy > div > div { padding: 23px 20px; }
 }
+
+/* Fewer card islands, more of one continuous launch story. */
+.ld .ld-chapter {
+  min-height: min(820px, 86svh);
+  margin-top: 0;
+  border: 0;
+  border-top: 1px solid rgba(23,25,29,.08);
+  border-radius: 0;
+  padding-top: clamp(100px, 11vw, 156px);
+  padding-bottom: clamp(100px, 11vw, 156px);
+}
+.ld #features {
+  background: linear-gradient(180deg, #f7f6f2 0%, #fbfaf7 100%);
+}
+.ld #theming {
+  background:
+    radial-gradient(600px 460px at 75% 30%, rgba(255,255,255,.72), transparent 70%),
+    linear-gradient(135deg, #e7eef9 0%, #dce7f7 55%, #e9f0f9 100%);
+}
+.ld #privacy {
+  min-height: min(760px, 82svh);
+  background:
+    radial-gradient(680px 440px at 78% 12%, rgba(75,118,204,.2), transparent 70%),
+    linear-gradient(145deg, #101319 0%, #111720 100%);
+}
+.ld .ld-feature { margin-top: clamp(48px, 6vw, 74px); }
+.ld .ld-sample {
+  border-color: rgba(22,27,34,.08);
+  border-radius: 28px;
+  background: rgba(255,255,255,.72);
+  box-shadow: 0 36px 80px -54px rgba(22,30,43,.42), inset 0 1px 0 rgba(255,255,255,.94);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.ld .ld-canvas {
+  border-radius: 30px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 36px 86px -52px rgba(20,35,66,.58);
+}
+.ld .ld-privacy > div {
+  border-radius: 24px;
+  background: rgba(255,255,255,.1);
+  box-shadow: 0 28px 70px -54px rgba(0,0,0,.82);
+}
+.ld .ld-privacy > div > div { background: rgba(27,33,43,.78); }
+.ld .ld-end {
+  min-height: min(600px, 65svh);
+  border-top: 1px solid rgba(23,25,29,.08);
+  background: #fbfaf7;
+}
+@media (max-width: 700px) {
+  .ld .ld-chapter { min-height: 0; padding-top: 84px; padding-bottom: 84px; }
+  .ld #privacy { min-height: 0; }
+  .ld .ld-end { min-height: 0; padding-top: 74px; padding-bottom: 74px; }
+}
