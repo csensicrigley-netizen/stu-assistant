@@ -108,6 +108,7 @@ export function Landing({ onStart, onPreview }: Actions) {
       <main>
         <section className="ld-hero ld-wrap" aria-labelledby="ld-title">
           <div className="ld-intro">
+            <div className="ld-eyebrow"><span aria-hidden="true" />为汕大学生设计</div>
             <h1 className="ld-display" id="ld-title">STU 助手</h1>
             <p className="ld-headline">汕大的一天，一目了然。</p>
             <p className="ld-summary">下一节课在哪，哪份作业今晚交，<br />校门口的公交还有几站到。</p>

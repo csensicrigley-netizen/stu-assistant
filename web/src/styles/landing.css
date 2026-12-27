@@ -212,3 +212,238 @@ html:has(.ld), html:has(.ld) body { background: #101114 !important; }
   .ld .ld-platform { justify-content: center; margin-top: 5px; }
   .ld .ld-stage { margin: 0 auto 22px; --ld-width: min(310px, 80vw); }
 }
+
+/* 2026 visual pass. A calmer editorial rhythm gives the product preview room
+   without leaving the page feeling empty. Keep this block last so the hero and
+   chapter rules stay easy to tune together. */
+.ld {
+  --ld-night: #0f1012;
+  --ld-paper: #f4f3f0;
+  --ld-text: #b7b8bb;
+  --ld-muted: #85878c;
+  --ld-blue: #9abaff;
+  --ld-line: rgb(255 255 255 / 10%);
+  background:
+    radial-gradient(780px 500px at 75% 14%, rgb(74 93 129 / 11%), transparent 68%),
+    linear-gradient(180deg, #0f1012 0%, #111215 42%, #0d0e10 100%);
+}
+.ld .ld-header {
+  background: rgb(15 16 18 / 76%);
+  border-bottom-color: rgb(255 255 255 / 7%);
+}
+.ld .ld-nav { height: 60px; gap: 30px; }
+.ld .ld-brand { font-size: 17px; letter-spacing: -.04em; }
+.ld .ld-start { padding-inline: 16px; font-size: 13px; }
+.ld .ld-hero {
+  grid-template-columns: minmax(0, 1fr) minmax(360px, .9fr);
+  min-height: min(690px, calc(100svh - var(--ld-bar)));
+  padding-block: 52px 44px;
+  gap: clamp(28px, 5vw, 80px);
+}
+.ld .ld-intro { max-width: 500px; }
+.ld .ld-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 20px;
+  color: #9da0a6;
+  font-size: 13px;
+  letter-spacing: .04em;
+}
+.ld .ld-eyebrow span {
+  width: 22px;
+  height: 1px;
+  background: #a9c5ff;
+  opacity: .8;
+}
+.ld h1.ld-display {
+  margin-bottom: 12px;
+  font-size: clamp(56px, 6vw, 82px);
+  line-height: 1.08;
+  letter-spacing: -.065em;
+}
+.ld .ld-headline {
+  color: #dedfe2;
+  font-size: clamp(23px, 2.25vw, 31px);
+  font-weight: 560;
+  letter-spacing: -.045em;
+}
+.ld .ld-summary {
+  max-width: 400px;
+  margin-top: 16px;
+  color: #9c9fa6;
+  font-size: 17px;
+  line-height: 1.72;
+}
+.ld .ld-actions { margin-top: 27px; gap: 10px; }
+.ld .ld-button { min-height: 48px; padding-inline: 19px; font-size: 14px; }
+.ld .ld-primary { background: #f3f2ef; color: #17181a; }
+.ld .ld-secondary { background: #1a1c20; color: #e7e7e8; }
+.ld .ld-platform { margin-top: 10px; font-size: 12px; }
+.ld .ld-explore { bottom: 8px; }
+
+.ld .ld-stage {
+  width: min(100%, 430px);
+  margin: 0 auto;
+}
+.ld .ld-stage::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 430px;
+  height: 430px;
+  max-width: 100%;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(69 95 143 / 18%), transparent 68%);
+  filter: blur(2px);
+  pointer-events: none;
+}
+.ld .ld-device {
+  --ld-width: clamp(278px, 30svh, 318px);
+  width: min(var(--ld-width), 100%);
+  padding: 5px;
+  border: 1px solid rgb(255 255 255 / 13%);
+  border-radius: 35px;
+  background: linear-gradient(145deg, #252930, #17191d 58%, #20232a);
+  box-shadow: 0 34px 70px -42px #000, inset 0 1px 0 rgb(255 255 255 / 10%);
+}
+.ld .ld-screen { border-radius: 30px; }
+.ld .ld-stage-caption { top: calc(100% + 13px); color: #777a81; }
+
+.ld .ld-chapter {
+  padding-block: clamp(78px, 9vw, 118px);
+  border-top-color: rgb(255 255 255 / 8%);
+}
+.ld .ld-chapter h2 {
+  font-size: clamp(42px, 4.8vw, 64px);
+  line-height: 1.08;
+  letter-spacing: -.06em;
+}
+.ld .ld-feature {
+  grid-template-columns: minmax(250px, .72fr) minmax(0, 1.28fr);
+  gap: clamp(42px, 7vw, 92px);
+  margin-top: 42px;
+}
+.ld .ld-feature-info h3 { margin-top: 29px; font-size: clamp(25px, 2.6vw, 35px); }
+.ld .ld-feature-info p, .ld .ld-appearance-info p { font-size: 16px; line-height: 1.72; }
+.ld .ld-sample {
+  min-height: 320px;
+  padding: clamp(20px, 2.4vw, 30px);
+  border-radius: 24px;
+  background: linear-gradient(145deg, #191b20, #101114 78%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 7%), 0 24px 60px -44px #000;
+}
+.ld .ld-appearance { gap: clamp(42px, 7vw, 92px); }
+.ld .ld-canvas { min-height: 320px; border-radius: 24px; }
+.ld .ld-privacy > div { margin-top: 38px; border-radius: 20px; }
+.ld .ld-privacy > div > div { padding: 24px; }
+.ld .ld-end { padding-block: clamp(76px, 9vw, 116px); }
+.ld .ld-end h2 { font-size: clamp(34px, 3.4vw, 48px); }
+
+@media (max-width: 800px) {
+  .ld .ld-hero {
+    grid-template-columns: 1fr;
+    gap: 26px;
+    padding-block: 44px 24px;
+  }
+  .ld .ld-eyebrow { justify-content: center; margin-bottom: 16px; }
+  .ld h1.ld-display { font-size: clamp(50px, 13.5vw, 68px); }
+  .ld .ld-headline { font-size: clamp(21px, 5.4vw, 27px); }
+  .ld .ld-summary { font-size: 15px; }
+  .ld .ld-stage { margin-bottom: 17px; }
+  .ld .ld-stage::before { width: 360px; height: 360px; }
+  .ld .ld-chapter { padding-block: 64px; }
+  .ld .ld-chapter h2 { font-size: clamp(38px, 10.8vw, 52px); }
+  .ld .ld-feature, .ld .ld-appearance { grid-template-columns: 1fr; gap: 27px; margin-top: 30px; }
+  .ld .ld-feature-info h3 { margin-top: 23px; font-size: 28px; }
+  .ld .ld-sample { min-height: 0; }
+  .ld .ld-canvas { min-height: 280px; }
+  .ld .ld-end { padding-block: 72px; }
+}
+
+/* Light editorial canvas. The content preview stays dark, while the page
+   surface follows Apple's paper-and-ink rhythm for easier scanning. */
+html:has(.ld), html:has(.ld) body {
+  color-scheme: light;
+  background: #f5f5f2 !important;
+}
+.ld {
+  --ld-night: #f5f5f2;
+  --ld-paper: #17181a;
+  --ld-text: #5f6267;
+  --ld-muted: #777a7f;
+  --ld-blue: #3168c7;
+  --ld-line: rgb(25 27 30 / 12%);
+  --ld-panel: #fff;
+  color: var(--ld-paper);
+  background:
+    radial-gradient(720px 520px at 76% 6%, rgb(212 224 246 / 35%), transparent 68%),
+    linear-gradient(180deg, #f7f7f4 0%, #f4f4f1 54%, #f7f7f5 100%);
+}
+.ld ::selection { color: #fff; background: #356bc7; }
+.ld .ld-header {
+  background: rgb(247 247 244 / 82%);
+  border-bottom-color: rgb(25 27 30 / 9%);
+}
+html:not([data-lite]) .ld .ld-header {
+  background: rgb(247 247 244 / 82%);
+}
+.ld .ld-brand { color: #17181a; }
+.ld .ld-links { color: #62656a; }
+.ld .ld-start { color: #fff; }
+.ld .ld-start::before { background: #17181a; }
+.ld .ld-hero { border-bottom-color: rgb(25 27 30 / 8%); }
+.ld .ld-eyebrow { color: #74777b; }
+.ld .ld-eyebrow span { background: #3168c7; }
+.ld h1.ld-display { color: #111214; }
+.ld .ld-headline { color: #25272a; }
+.ld .ld-summary { color: #65686d; }
+.ld .ld-primary { background: #17181a; color: #fff; box-shadow: 0 8px 18px -14px #111; }
+.ld .ld-secondary { background: #e9e9e6; color: #292b2e; box-shadow: inset 0 0 0 1px rgb(25 27 30 / 12%); }
+.ld .ld-platform { color: #777a7f; }
+.ld .ld-platform button { color: #3168c7; }
+.ld .ld-explore { color: #777a7f; }
+.ld .ld-stage-caption { color: #85878a; }
+.ld .ld-device {
+  color: #f4f5f7;
+  --ld-line: rgb(255 255 255 / 10%);
+}
+.ld .ld-device-label { color: #f4f5f7; }
+.ld .ld-device-row { color: #f4f5f7; }
+.ld .ld-chapter { border-top-color: rgb(25 27 30 / 12%); }
+.ld .ld-chapter h2, .ld .ld-feature-info h3, .ld .ld-privacy h3 { color: #151619; }
+.ld .ld-feature-info p, .ld .ld-appearance-info p { color: #63666b; }
+.ld .ld-choices button, .ld .ld-palette button { color: #777a80; }
+.ld .ld-choices button[aria-checked=true] { color: #151619; }
+.ld .ld-choice-bg { background: #dce7fb; box-shadow: inset 0 1px 0 #fff; }
+.ld .ld-sample {
+  background: #fff;
+  border-color: rgb(25 27 30 / 12%);
+  box-shadow: 0 22px 55px -45px rgb(20 22 25 / 50%), inset 0 1px 0 #fff;
+}
+.ld .ld-detail { border-bottom-color: rgb(25 27 30 / 10%); color: #66696e; }
+.ld .ld-detail b { color: #1b1d20; }
+.ld .ld-detail small, .ld .ld-note { color: #85878b; }
+.ld .ld-detail > span, .ld .ld-detail time { color: #3168c7; }
+.ld .ld-appearance-info p { color: #63666b; }
+.ld .ld-canvas { box-shadow: 0 22px 55px -45px rgb(20 22 25 / 55%), inset 0 1px 0 #fff; }
+.ld .ld-privacy > div { background: rgb(25 27 30 / 12%); border-color: rgb(25 27 30 / 12%); }
+.ld .ld-privacy > div > div { background: #fff; }
+.ld .ld-privacy p { color: #63666b; }
+.ld .ld-privacy > p:last-child { color: #777a7f; }
+.ld .ld-end { border-top: 1px solid rgb(25 27 30 / 12%); }
+.ld .ld-end h2 { color: #151619; }
+.ld .ld-end p { color: #63666b; }
+.ld .ld-footer { color: #777a7f; border-top-color: rgb(25 27 30 / 12%); }
+.ld .ld-footer .ld-brand { color: #17181a; }
+@media (max-width: 800px) {
+  .ld .ld-links { background: #f7f7f4; box-shadow: 0 18px 25px -20px rgb(0 0 0 / 25%); }
+}
+@media (hover:hover) and (pointer:fine) {
+  .ld :is(.ld-links, .ld-footer, .ld-platform) > :is(a,button):hover, .ld .ld-explore:hover { color: #151619; }
+  .ld .ld-primary:hover { background: #2a2c30; }
+  .ld .ld-secondary:hover { background: #dededb; }
+}
