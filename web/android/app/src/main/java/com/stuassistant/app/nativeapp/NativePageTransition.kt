@@ -992,6 +992,11 @@ internal fun NativePageTransition(
                                                 }
                                                 .clearAndSetSemantics {}
                                                 .blockExitingPointers()
+                                        } else if (folding) {
+                                            // Fold transforms run in draw space. Don't dispatch a tap on
+                                            // the old face to an off-screen control on the new one.
+                                            // The dock is a sibling and remains available for reversal.
+                                            Modifier.blockExitingPointers()
                                         } else {
                                             Modifier
                                         },

@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
 import androidx.core.view.WindowCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.kyant.backdrop.backdrops.*
@@ -611,7 +612,7 @@ class NativeActivity:ComponentActivity() {
                             .then(if (richMotion) Modifier.entryAperture { aperture.value } else Modifier)
                             .background(colors.bg).blockInactiveLayer(!showingTour)) {
                             PreviewEntryDemo {
-                                tourPrefs?.edit()?.putBoolean("viewed", true)?.apply()
+                                tourPrefs?.edit { putBoolean("viewed", true) }
                                 tour = false
                             }
                         }
