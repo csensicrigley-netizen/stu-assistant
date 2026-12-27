@@ -1,454 +1,166 @@
-import { useEffect, useState, type CSSProperties } from "react";
-import {
-  AnimatePresence,
-  motion,
-  useReducedMotion,
-  type Transition,
-} from "motion/react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { IS_NATIVE } from "../lib/api";
-import {
-  JELLY_SOFT,
-  OUT,
-  PILL,
-  PRESS,
-  SPRING,
-  TAP,
-  stagger,
-} from "../lib/motion";
 import { APP_VERSION_NAME, apkHref } from "../lib/version";
 import { Icon } from "./Icon";
 import { LandingGallery } from "./LandingGallery";
-import { LandingHeroWindow, type HeroMode } from "./LandingHeroWindow";
+import { LandingHeroWindow } from "./LandingHeroWindow";
 import { Logo } from "./Logo";
 
-const HERO_MODES: ReadonlyArray<{
-  mode: HeroMode;
-  label: string;
-  dotColor: string;
-}> = [
-  { mode: "today", label: "今日课堂", dotColor: "#ec4899" },
-  { mode: "week", label: "一周光谱", dotColor: "#14b8a6" },
-  { mode: "campus", label: "校园生活", dotColor: "#f59e0b" },
+const SITE_COLOR = "#050609";
+const links = [
+  ["features", "功能"],
+  ["theming", "外观"],
+  ["privacy", "隐私"],
+  ["download", "下载"],
 ];
 
-function heroEntrance(index: number, y: number, reduceMotion: boolean) {
-  if (reduceMotion) {
-    return {
-      initial: false as const,
-      animate: { opacity: 1, y: 0, scale: 1 },
+function useLandingChrome() {
+  useLayoutEffect(() => {
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) return;
+    // useTheme may change the user's palette while the landing page is open.
+    let saved = meta.content;
+    const observer = new MutationObserver(() => {
+      if (meta.content === SITE_COLOR) return;
+      saved = meta.content;
+      meta.content = SITE_COLOR;
+    });
+    meta.content = SITE_COLOR;
+    observer.observe(meta, { attributes: true, attributeFilter: ["content"] });
+    return () => {
+      observer.disconnect();
+      if (meta.content === SITE_COLOR) meta.content = saved;
     };
-  }
-  const delay = stagger(index);
-  const transition: Transition = {
-    ...JELLY_SOFT,
-    delay,
-    restDelta: 0.005,
-    opacity: { duration: 0.22, ease: [0.22, 1, 0.36, 1], delay },
-  };
-  return {
-    initial: { opacity: 0, y, scale: 0.99 },
-    animate: { opacity: 1, y: 0, scale: 1 },
-    transition,
-  };
+  }, []);
 }
 
-export function Landing({
-  onStart,
-  onPreview,
-}: {
-  onStart: () => void;
-  onPreview?: () => void;
-}) {
-  const [heroMode, setHeroMode] = useState<HeroMode>("today");
-  const [announceVisible, setAnnounceVisible] = useState(true);
-  const [qrOpen, setQrOpen] = useState(false);
+type Actions = { onStart: () => void; onPreview?: () => void };
 
-  const motionReduced = useReducedMotion();
-  const [mediaReduced, setMediaReduced] = useState(
-    () =>
-      typeof window !== "undefined" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+function Download({ onStart, onPreview }: Actions) {
+  return (
+    <div className="ld-actions">
+      {IS_NATIVE ? (
+        <button type="button" className="ld-button ld-primary" onClick={onStart}>开始使用</button>
+      ) : (
+        <a className="ld-button ld-primary" href={apkHref("/download/stu-assistant.apk")}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M12 3v12m-5-5 5 5 5-5M4 15v3a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-3"/>
+          </svg>
+          下载 Android 版
+        </a>
+      )}
+      {onPreview && (
+        <button type="button" className="ld-button ld-secondary" onClick={onPreview}>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9.6" stroke="currentColor" strokeWidth="1.65"/>
+            <path d="M9.8 8.9q0-1.1 1-.55l5 3q.88.65 0 1.3l-5 3q-1 .55-1-.55Z" fill="currentColor"/>
+          </svg>
+          免登录体验
+        </button>
+      )}
+    </div>
   );
+}
 
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const onChange = () => setMediaReduced(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  const reduceMotion = Boolean(motionReduced) || mediaReduced;
-
-  const apkUrl = apkHref("/download/stu-assistant.apk");
-
-  /* Match the landing canvas while mounted, then restore the app theme on unmount. */
-  useEffect(() => {
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (!meta) return;
-    let prev = meta.getAttribute("content");
-    if (prev !== "#06070a") {
-      meta.setAttribute("content", "#06070a");
+export function Landing({ onStart, onPreview }: Actions) {
+  useLandingChrome();
+  const qr = useRef<HTMLDialogElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  function showFeedback() {
+    if (open) menuButton.current?.focus();
+    setOpen(false);
+    qr.current?.showModal();
+  }
+  function enter(action: () => void) {
+    // Never carry the footer scroll offset into the form or preview.
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (links.some(([id]) => location.hash === "#" + id) || location.hash === "#top") {
+      history.replaceState(history.state, "", location.pathname + location.search);
     }
-    const obs = new MutationObserver(() => {
-      const cur = meta.getAttribute("content");
-      if (cur !== "#06070a") {
-        if (cur !== null) prev = cur;
-        meta.setAttribute("content", "#06070a");
-      }
-    });
-    obs.observe(meta, { attributes: true, attributeFilter: ["content"] });
-    return () => {
-      obs.disconnect();
-      if (prev !== null && prev !== "#06070a") {
-        meta.setAttribute("content", prev);
-      }
-    };
-  }, []);
-
-  /* Dismiss QR modal on Escape */
-  useEffect(() => {
-    if (!qrOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setQrOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [qrOpen]);
-
-  const ctaHover = reduceMotion ? undefined : { y: -1.5, transition: SPRING };
-  const ctaTap = reduceMotion ? undefined : { ...PRESS, transition: TAP };
+    action();
+  }
+  const start = () => enter(onStart);
+  const preview = onPreview && (() => enter(onPreview));
 
   return (
     <div className="ld" id="top">
-      <header>
-        <motion.nav
-          className="ld-nav"
-          aria-label="主要导航"
-          {...heroEntrance(0, 6, reduceMotion)}
-        >
-          <a className="ld-nav__brand" href="#top">
-            <Logo size={26} tone="light" className="ld-nav__logo" />
-            <span className="ld-nav__wordmark">STU 助手</span>
+      <header className="ld-header" onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          setOpen(false);
+          menuButton.current?.focus();
+        }
+      }} onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}>
+        <nav className="ld-wrap ld-nav" aria-label="官网导航">
+          <a className="ld-brand" href="#top" onClick={() => setOpen(false)}>
+            <Logo size={32} tone="light" />STU 助手
           </a>
-
-          <div className="ld-nav__pills" role="group" aria-label="切换窗口预览视图">
-            {HERO_MODES.map((item) => {
-              const active = heroMode === item.mode;
-              return (
-                <button
-                  key={item.mode}
-                  type="button"
-                  className={`ld-nav__pill${active ? " is-active" : ""}`}
-                  aria-pressed={active}
-                  onClick={() => setHeroMode(item.mode)}
-                >
-                  {active && (
-                    <motion.span
-                      className="ld-nav__pill-bg"
-                      layoutId="ld-nav-mode-pill"
-                      transition={PILL}
-                      aria-hidden="true"
-                    />
-                  )}
-                  <motion.span
-                    className="ld-nav__dot"
-                    style={{ "--dot-color": item.dotColor } as CSSProperties}
-                    initial={false}
-                    animate={
-                      reduceMotion ? undefined : { scale: active ? 1.16 : 1 }
-                    }
-                    transition={SPRING}
-                    aria-hidden="true"
-                  />
-                  <span className="ld-nav__pill-label">{item.label}</span>
-                </button>
-              );
-            })}
+          <button className="ld-menu-button" type="button" ref={menuButton} aria-controls="ld-links"
+            aria-expanded={open} aria-label={open ? "收起导航" : "展开导航"} onClick={() => setOpen(!open)}>
+            <Icon name={open ? "close" : "more"} size={23} />
+          </button>
+          <div className="ld-links" id="ld-links" data-open={open}>
+            {links.map(([id, label]) => (
+              <a key={id} href={"#" + id} onClick={() => setOpen(false)}>{label}</a>
+            ))}
+            <button type="button" onClick={showFeedback}>反馈群</button>
           </div>
-
-          <div className="ld-nav__links">
-            <a className="ld-nav__link ld-nav__link--hideSm" href="#theming">
-              外观
-            </a>
-            <a className="ld-nav__link" href="#features">
-              功能
-            </a>
-            <a className="ld-nav__link" href="#privacy">
-              隐私
-            </a>
-            <button
-              type="button"
-              className="ld-nav__link"
-              onClick={() => setQrOpen(true)}
-            >
-              反馈群
-            </button>
-          </div>
-        </motion.nav>
+          <button className="ld-start" type="button" onClick={start}>
+            开始使用 <Icon name="arrow-right" size={16} strokeWidth={2} />
+          </button>
+        </nav>
       </header>
-
-      <main className="ld-main">
-        <section className="ld-hero" aria-labelledby="ld-hero-display">
-          <AnimatePresence initial={!reduceMotion}>
-            {announceVisible && (
-              <motion.div
-                key="ld-announce"
-                className="ld-announce"
-                role="region"
-                aria-label="版本更新公告"
-                {...heroEntrance(1, 8, reduceMotion)}
-                exit={{ opacity: 0, y: -8, scale: 0.96, transition: OUT }}
-                whileHover={
-                  reduceMotion ? undefined : { y: -1, transition: SPRING }
-                }
-              >
-                <span className="ld-announce__icon" aria-hidden="true">
-                  <Icon name="spark" size={16} />
-                </span>
-                <span className="ld-announce__text">
-                  <strong>STU 助手 v{APP_VERSION_NAME} 已发布</strong> — 安卓端纯本地直连学校，网页端零密码落盘
-                </span>
-                <motion.button
-                  type="button"
-                  className="ld-announce__dismiss"
-                  whileTap={reduceMotion ? undefined : PRESS}
-                  transition={TAP}
-                  onClick={() => setAnnounceVisible(false)}
-                  aria-label="关闭版本公告"
-                >
-                  <Icon name="close" size={14} />
-                </motion.button>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          <motion.div
-            className="ld-hero__stage"
-            {...heroEntrance(2, 10, reduceMotion)}
-          >
-            <LandingHeroWindow activeMode={heroMode} onSelectMode={setHeroMode} />
-          </motion.div>
-
-          <motion.h1
-            id="ld-hero-display"
-            className="ld-display"
-            {...heroEntrance(3, 10, reduceMotion)}
-          >
-            STU 助手
-          </motion.h1>
-
-          <motion.h2
-            className="ld-hero__headline"
-            {...heroEntrance(4, 10, reduceMotion)}
-          >
-            下一节课在哪，作业几点截止。
-          </motion.h2>
-
-          <motion.p
-            className="ld-hero__sub"
-            {...heroEntrance(5, 8, reduceMotion)}
-          >
-            教务课表、MySTU 作业、实时校车与充电桩收在一处，按教务处官方作息算准每一节课。
-          </motion.p>
-
-          <motion.div
-            className="ld-hero__actions"
-            {...heroEntrance(6, 8, reduceMotion)}
-          >
-            <motion.button
-              type="button"
-              className="ld-btn ld-btn--primary"
-              whileHover={ctaHover}
-              whileTap={ctaTap}
-              transition={SPRING}
-              onClick={onStart}
-            >
-              开始使用
-            </motion.button>
-
-            {!IS_NATIVE && (
-              <motion.a
-                className="ld-btn ld-btn--outline"
-                href={apkUrl}
-                whileHover={ctaHover}
-                whileTap={ctaTap}
-                transition={SPRING}
-              >
-                <span>下载 Android 客户端</span>
-                <span className="ld-btn__badge">v{APP_VERSION_NAME}</span>
-              </motion.a>
-            )}
-
-            {onPreview && (
-              <motion.button
-                type="button"
-                className="ld-btn ld-btn--outline"
-                whileHover={ctaHover}
-                whileTap={ctaTap}
-                transition={SPRING}
-                onClick={onPreview}
-              >
-                <span>先看看示例</span>
-                <span className="ld-btn__badge">免登录</span>
-              </motion.button>
-            )}
-          </motion.div>
-
-          <motion.div
-            className="ld-hero__trust"
-            {...heroEntrance(7, 6, reduceMotion)}
-          >
-            <span className="ld-hero__trustItem">
-              <Icon name="shield" size={15} />
-              <span>安卓端纯本地直连学校 · 网页版密码不落盘</span>
-            </span>
-            <span className="ld-hero__trustItem">
-              <Icon name="check" size={15} />
-              <span>只读不代办：不签到、不交作业、不缴费</span>
-            </span>
-          </motion.div>
-        </section>
-
-        <LandingGallery
-          onStart={onStart}
-          onPreview={onPreview}
-          onOpenQr={() => setQrOpen(true)}
-          apkUrl={apkUrl}
-          versionName={APP_VERSION_NAME}
-          isNative={IS_NATIVE}
-        />
-      </main>
-
-      <footer className="ld-footer">
-        <div className="ld-footer__inner">
-          <div className="ld-footer__bar">
-            <div className="ld-footer__brand">
-              <Logo size={22} tone="light" className="ld-nav__logo" />
-              <span>STU 助手</span>
-              <span className="ld-footer__version">v{APP_VERSION_NAME}</span>
-            </div>
-
-            <div className="ld-footer__links">
-              <a
-                className="ld-footer__link"
-                href="https://jwc.stu.edu.cn/info/1080/1939.htm"
-                target="_blank"
-                rel="noreferrer noopener"
-              >
-                <span>课堂作息时间表</span>
-                <Icon name="external" size={14} />
-              </a>
-              <a
-                className="ld-footer__link"
-                href="https://jwc.stu.edu.cn/info/1080/3307.htm"
-                target="_blank"
-                rel="noreferrer noopener"
-              >
-                <span>2026–2027 教学校历</span>
-                <Icon name="external" size={14} />
-              </a>
-              <a
-                className="ld-footer__link"
-                href="https://github.com/0error0warning/stu-mcp"
-                target="_blank"
-                rel="noreferrer noopener"
-              >
-                <span>stu-mcp (MIT)</span>
-                <Icon name="external" size={14} />
-              </a>
-              <button
-                type="button"
-                className="ld-footer__link"
-                onClick={() => setQrOpen(true)}
-              >
-                <span>加入反馈群</span>
-              </button>
+      <main>
+        <section className="ld-hero ld-wrap" aria-labelledby="ld-title">
+          <div className="ld-intro">
+            <h1 className="ld-display" id="ld-title">STU 助手</h1>
+            <p className="ld-headline">汕大的一天，一目了然。</p>
+            <p className="ld-summary">下一节课在哪，哪份作业今晚交，<br />校门口的公交还有几站到。</p>
+            <Download onStart={start} onPreview={preview} />
+            <div className="ld-platform">
+              <span>v{APP_VERSION_NAME}</span>
+              <span>Android 免注册</span>
+              <button type="button" onClick={start}>打开网页版 <Icon name="external" size={14} /></button>
             </div>
           </div>
-
-          <p className="ld-footer__note">
-            个人项目，与汕头大学官方无关 · 学校通知与教务原文始终优先 · 联合创始人 小爱 · 大象 · FKL
-          </p>
+          <LandingHeroWindow />
+          <a className="ld-explore" href="#features">探索功能 <Icon name="chevron-down" size={18} /></a>
+        </section>
+        <LandingGallery />
+        <section id="download" className="ld-wrap ld-end" aria-labelledby="ld-download-title">
+          <Logo size={82} tone="light" />
+          <h2 id="ld-download-title">看看今天的课表。</h2>
+          <p>Android 手机可直接安装，iPhone、iPad 和电脑可用网页版。</p>
+          <div className="ld-actions">
+            <button type="button" className="ld-button ld-secondary" onClick={start}>打开网页版 <Icon name="arrow-right" size={18} /></button>
+            {!IS_NATIVE && <a className="ld-button ld-primary" href={apkHref("/download/stu-assistant.apk")}>下载 Android 版</a>}
+          </div>
+          <button type="button" className="ld-feedback" onClick={showFeedback}>加入校园反馈群 <Icon name="chevron-right" size={16} /></button>
+        </section>
+      </main>
+      <footer className="ld-wrap ld-footer">
+        <div>
+          <a className="ld-brand" href="#top"><Logo size={25} tone="light" /> STU 助手</a>
+          <span>v{APP_VERSION_NAME}</span>
+          <a href="https://jwc.stu.edu.cn/info/1080/1939.htm" target="_blank" rel="noopener noreferrer">课堂作息时间表</a>
+          <a href="https://jwc.stu.edu.cn/info/1080/3307.htm" target="_blank" rel="noopener noreferrer">2026–2027 教学校历</a>
+          <a href="https://github.com/csensicrigley-netizen/stu-assistant" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/0error0warning/stu-mcp" target="_blank" rel="noopener noreferrer">stu-mcp (MIT)</a>
         </div>
+        <p>个人项目，与汕头大学官方无关。课程与通知以学校原文为准。<span>联合创始人　小爱 · 大象 · FKL</span></p>
       </footer>
-
-      <AnimatePresence>
-        {qrOpen && (
-          <motion.div
-            key="ld-qr-modal"
-            className="ld-modal"
-            role="presentation"
-            initial={reduceMotion ? { opacity: 1 } : { opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0, transition: OUT }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            onClick={() => setQrOpen(false)}
-          >
-            <motion.div
-              className="ld-modal__dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="ld-qr-title"
-              initial={
-                reduceMotion
-                  ? { opacity: 1, scale: 1, y: 0 }
-                  : { opacity: 0, scale: 0.94, y: 14 }
-              }
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={
-                reduceMotion
-                  ? { opacity: 0, transition: OUT }
-                  : { opacity: 0, scale: 0.96, y: 8, transition: OUT }
-              }
-              transition={SPRING}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="ld-modal__head">
-                <h2 id="ld-qr-title" className="ld-modal__title">
-                  加入校园反馈群
-                </h2>
-                <motion.button
-                  type="button"
-                  className="ld-modal__close"
-                  whileTap={reduceMotion ? undefined : PRESS}
-                  transition={TAP}
-                  onClick={() => setQrOpen(false)}
-                  aria-label="关闭二维码弹窗"
-                >
-                  <Icon name="close" size={18} />
-                </motion.button>
-              </div>
-
-              <div className="ld-modal__qrFrame">
-                <img
-                  className="ld-modal__qr"
-                  src="./feedback-group.png"
-                  alt="STU 事项助手反馈群二维码"
-                />
-              </div>
-
-              <p className="ld-modal__caption">
-                扫码加入反馈群，交流课表适配、桑浦山校车时刻或新功能建议。
-              </p>
-
-              <div className="ld-modal__actions">
-                <motion.button
-                  type="button"
-                  className="ld-btn ld-btn--outline"
-                  whileHover={ctaHover}
-                  whileTap={ctaTap}
-                  transition={SPRING}
-                  onClick={() => setQrOpen(false)}
-                >
-                  关闭
-                </motion.button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <dialog className="ld-qr" ref={qr} aria-labelledby="ld-qr-title" onClick={e => {
+        if (e.target === e.currentTarget) qr.current?.close();
+      }}>
+        <div>
+          <button type="button" aria-label="关闭二维码弹窗" onClick={() => qr.current?.close()}><Icon name="close"/></button>
+          <h2 id="ld-qr-title">加入校园反馈群</h2>
+          <img src="./feedback-group.png" loading="lazy" width="240" height="240" alt="STU 助手反馈群二维码" />
+          <p>扫码进群，反馈课表、公交和充电桩信息，或聊聊你希望增加的功能。</p>
+        </div>
+      </dialog>
     </div>
   );
 }
