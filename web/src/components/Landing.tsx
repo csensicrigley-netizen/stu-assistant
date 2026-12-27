@@ -6,7 +6,7 @@ import { LandingGallery } from "./LandingGallery";
 import { LandingHeroWindow } from "./LandingHeroWindow";
 import { Logo } from "./Logo";
 
-const SITE_COLOR = "#050609";
+const SITE_COLOR = "#f2f1ed";
 const links = [
   ["features", "功能"],
   ["theming", "外观"],
