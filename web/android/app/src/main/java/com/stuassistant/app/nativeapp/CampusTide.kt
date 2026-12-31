@@ -162,14 +162,18 @@ private class CampusTideScene(
     }
     private val orbRadius = when (phase) {
         0 -> 11f
-        1 -> 8.5f
+        1 -> 9.5f
         2 -> 14f
         else -> 8f
     }
+    // Keep the feathered edge inside the art column at every time of day.
+    private val haloRadius = min(orbRadius * 3.8f, orbCenter.y)
     private val halo = Brush.radialGradient(
-        colors = listOf(tones.warm.copy(alpha = 0.30f), tones.warm.copy(alpha = 0f)),
+        0f to tones.warm.copy(alpha = .68f),
+        .43f to tones.warm.copy(alpha = .24f),
+        1f to tones.warm.copy(alpha = 0f),
         center = orbCenter,
-        radius = orbRadius * 2.7f,
+        radius = haloRadius,
     )
 
     /** 弯月：从圆盘中减去一个偏右上的圆。 */
@@ -181,6 +185,24 @@ private class CampusTideScene(
         op(disc, bite, PathOperation.Difference)
     }
 
+    private val clouds = Path().apply {
+        moveTo(9f, 48f)
+        cubicTo(23f, 46f, 29f, 45f, 42f, 46f)
+        cubicTo(45f, 41f, 54f, 40f, 59f, 46f)
+        lineTo(85f, 47f)
+        cubicTo(68f, 48f, 32f, 50f, 9f, 48f)
+        close()
+        moveTo(124f, 33f)
+        cubicTo(136f, 32f, 141f, 33f, 144f, 30f)
+        cubicTo(151f, 24f, 154f, 29f, 164f, 30f)
+        lineTo(164f, 34f)
+        close()
+    }
+    private val cloudLight = fade(tones.mist, 94f)
+    private val reflectionGlow = Brush.radialGradient(
+        colors = listOf(tones.warm.copy(alpha = .45f), tones.warm.copy(alpha = 0f)),
+        center = Offset(orbCenter.x, 92f), radius = 18f,
+    )
     private val farRidge = Path().apply {
         moveTo(left, TIDE_SHORE)
         lineTo(left, 77f)
@@ -271,10 +293,11 @@ private class CampusTideScene(
     }
 
     private fun DrawScope.sky() {
-        drawCircle(halo, radius = orbRadius * 2.7f, center = orbCenter)
+        drawCircle(halo, radius = haloRadius, center = orbCenter)
         val moon = crescent
         if (moon == null) {
             drawCircle(tones.orb, radius = orbRadius, center = orbCenter)
+            drawPath(clouds, cloudLight, alpha = .78f)
         } else {
             drawPath(moon, tones.orb)
             star(52f, 17f, 1.0f)
@@ -283,7 +306,7 @@ private class CampusTideScene(
             star(141f, 16f, 0.65f)
             star(153f, 32f, 0.9f)
         }
-        drawPath(birds, tones.bird, style = birdStroke)
+        if (moon == null) drawPath(birds, tones.bird, style = birdStroke)
     }
 
     private fun DrawScope.star(x: Float, y: Float, radius: Float) {
@@ -300,6 +323,9 @@ private class CampusTideScene(
     private fun DrawScope.water() {
         drawRect(waterBrush, Offset(left, TIDE_SHORE), Size(TIDE_W - left, TIDE_H - TIDE_SHORE))
 
+        drawRect(reflectionGlow, Offset(orbCenter.x - 18f, TIDE_SHORE), Size(36f, TIDE_H - TIDE_SHORE))
+        reflection(orbCenter.x - 2f, 92f, orbRadius * .95f, Color.White, .70f)
+        reflection(orbCenter.x + 3f, 97f, orbRadius * .55f, Color.White, .53f)
         // 日月倒影：宽窄交替的横条。
         reflection(orbCenter.x, 90f, orbRadius * 1.7f, tones.orb, 0.46f)
         reflection(orbCenter.x + 1.5f, 94.5f, orbRadius * 1.1f, tones.orb, 0.36f)

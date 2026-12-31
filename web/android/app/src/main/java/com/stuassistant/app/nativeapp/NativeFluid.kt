@@ -180,18 +180,25 @@ internal fun Modifier.campusLiquidSelector(index: Int, count: Int): Modifier {
     return drawWithCache {
         val w = size.width / count
         val h = (size.height - 8.dp.toPx()).coerceAtLeast(1f)
-        val r = min(h / 2, w * .38f)
+        val inset = min(4.dp.toPx(), w * .16f)
+        val r = min(h / 2, (w - 2 * inset) / 2)
         val track = Path()
-        val fill = Brush.verticalGradient(listOf(
-            lerp(c.surface, c.brand, .08f + .1f * night),
-            lerp(c.surface, c.brand, .16f + .13f * night),
-        ))
-        val edge = Stroke(.9.dp.toPx())
+        val fill = Brush.verticalGradient(
+            0f to lerp(c.surface, c.brand, .035f + .18f * night),
+            .50f to lerp(c.surface, c.brand, .115f + .10f * night),
+            1f to lerp(c.surface, c.brand, .21f + .08f * night),
+        )
+        val rim = Brush.verticalGradient(
+            listOf(Color.White.copy(.90f - .57f * night), c.brand.copy(.12f), c.brand.copy(.26f)),
+        )
+        val edge = Stroke(1.dp.toPx())
         onDrawBehind {
-            val a = front.value
-            val b = tail.value.coerceIn(a - 1.35f, a + 1.35f)
-            val left = min(a,b).coerceAtLeast(0f) * w + 4.dp.toPx()
-            val right = (maxOf(a,b) + 1f).coerceAtMost(count.toFloat()) * w - 4.dp.toPx()
+            // A filter change can remove tabs while a previous spring is still in flight.
+            val last = (count - 1).toFloat()
+            val a = front.value.coerceIn(0f, last)
+            val b = tail.value.coerceIn(0f, last).coerceIn(a - 1.35f, a + 1.35f)
+            val left = min(a,b) * w + inset
+            val right = (maxOf(a,b) + 1f) * w - inset
             val mid = (left + right) * .5f
             val top = (size.height - h) * .5f
             val bot = top + h
@@ -209,7 +216,7 @@ internal fun Modifier.campusLiquidSelector(index: Int, count: Int): Modifier {
             track.cubicTo(left, top+r-k, left+r-k, top, left+r, top)
             track.close()
             drawPath(track, fill)
-            drawPath(track, c.brand.copy(alpha = .21f), style = edge)
+            drawPath(track, rim, style = edge)
         }
     }
 }

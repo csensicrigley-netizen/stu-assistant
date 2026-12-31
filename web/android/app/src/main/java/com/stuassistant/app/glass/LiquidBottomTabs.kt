@@ -38,11 +38,13 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -60,14 +62,11 @@ import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastFirstOrNull
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.RuntimeShader
-import com.kyant.backdrop.asComposeShader
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
-import com.kyant.backdrop.isRuntimeShaderSupported
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import com.kyant.shapes.Capsule
@@ -140,29 +139,6 @@ fun LiquidBottomTabs(
     val latestEnableDwellCommit by rememberUpdatedState(enableDwellCommit)
 
     val capsuleShape = remember { Capsule() }
-    val highlightShader = remember {
-        if (isRuntimeShaderSupported()) {
-            RuntimeShader(
-                """
-uniform float2 size;
-layout(color) uniform half4 color;
-uniform float radius;
-uniform float2 position;
-
-half4 main(float2 coord) {
-    float dist = distance(coord, position);
-    float intensity = smoothstep(radius, radius * 0.5, dist);
-    return color * intensity;
-}"""
-            )
-        } else {
-            null
-        }
-    }
-    val highlightBrush = remember(highlightShader) {
-        highlightShader?.let { ShaderBrush(it.asComposeShader()) }
-    }
-
     BoxWithConstraints(
         modifier,
         contentAlignment = Alignment.CenterStart
@@ -264,41 +240,50 @@ half4 main(float2 coord) {
                 }
         }
 
-        val highlightDrawModifier = Modifier.drawWithContent {
-            val progress = dampedDragAnimation.pressProgress
-            if (progress > 0f) {
-                if (highlightShader != null && highlightBrush != null) {
-                    drawRect(
-                        Color.White.copy(0.08f * progress),
-                        blendMode = BlendMode.Plus
-                    )
-                    val centerX = if (isLtr) {
-                        paddingPx + (dampedDragAnimation.value + 0.5f) * tabWidth
-                    } else {
-                        size.width - paddingPx - (dampedDragAnimation.value + 0.5f) * tabWidth
+        // Follow the same sampled position as the glyph row, including on pre-33
+        // devices. A single cached spot avoids compiling a shader on first use.
+        val highlightDrawModifier = Modifier.drawWithCache {
+            val radius = size.minDimension.coerceAtLeast(1f) * 1.45f
+            val spot = Brush.radialGradient(
+                0f to Color.White.copy(alpha = .36f - darkProgress * .18f),
+                .50f to Color.White.copy(alpha = .12f - darkProgress * .055f),
+                1f to Color.White.copy(alpha = 0f),
+                center = Offset.Zero, radius = radius,
+            )
+            onDrawBehind {
+                val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
+                if (progress > 0f) {
+                    val offset = paddingPx + (dampedDragAnimation.value + .5f) * tabWidth
+                    val x = if (isLtr) offset else size.width - offset
+                    translate(x.coerceIn(0f, size.width), size.height * .34f) {
+                        drawCircle(spot, radius, Offset.Zero, alpha = progress)
                     }
-                    highlightShader.apply {
-                        setFloatUniform("size", size.width, size.height)
-                        setColorUniform("color", Color.White.copy(0.15f * progress))
-                        setFloatUniform("radius", size.minDimension * 1.5f)
-                        setFloatUniform(
-                            "position",
-                            centerX.fastCoerceIn(0f, size.width),
-                            (size.height / 2f).fastCoerceIn(0f, size.height)
-                        )
-                    }
-                    drawRect(
-                        highlightBrush,
-                        blendMode = BlendMode.Plus
-                    )
-                } else {
-                    drawRect(
-                        Color.White.copy(0.25f * progress),
-                        blendMode = BlendMode.Plus
-                    )
                 }
             }
-            drawContent()
+        }
+
+        // The backdrop clips the light to its own continuous capsule. Keep all
+        // tint and reflection below the single, unfiltered icon and label row.
+        val lensFinish = Modifier.drawWithCache {
+            val outline = capsuleShape.createOutline(size, layoutDirection, this)
+            val edge = Stroke(2.dp.toPx())
+            val bright = lerp(Color.White, accentColor, .15f * darkProgress)
+            val gloss = Brush.verticalGradient(
+                0f to bright.copy(alpha = .54f - .39f * darkProgress),
+                .34f to bright.copy(alpha = .05f),
+                .78f to accentColor.copy(alpha = .04f),
+                1f to accentColor.copy(alpha = .14f),
+            )
+            val rim = Brush.linearGradient(
+                0f to bright.copy(alpha = .97f - .52f * darkProgress),
+                .32f to bright.copy(alpha = .23f),
+                .62f to accentColor.copy(alpha = .12f),
+                1f to bright.copy(alpha = .80f - .53f * darkProgress),
+            )
+            onDrawBehind {
+                drawOutline(outline, gloss)
+                drawOutline(outline, rim, style = edge)
+            }
         }
 
         val safeTopTouch = topTouchPadding.coerceAtLeast(0.dp)
@@ -663,11 +648,11 @@ half4 main(float2 coord) {
                                 scaleY = dampedDragAnimation.scaleY / stretch
                             },
                             onDrawSurface = {
-                                val progress = dampedDragAnimation.pressProgress
-                                drawRect(lerp(Color.Black, Color.White, darkProgress).copy(alpha = .055f))
-                                drawRect(accentColor.copy(alpha = .085f + .045f * progress))
+                                val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
+                                drawRect(accentColor.copy(alpha = .14f + .048f * progress))
                             }
                         )
+                        .then(lensFinish)
                         .height(56f.dp)
                         .fillMaxWidth(1f / safeTabsCount)
                 )

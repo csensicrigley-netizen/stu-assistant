@@ -67,6 +67,50 @@ private fun Modifier.lessonWaterline(fraction: Float?, tint: Color, reduced: Boo
     }
 }
 
+// The sky fades across the entire card so it never has a rectangular seam
+// against the art column, even when the clock gets wider at large font scales.
+internal fun Modifier.campusSky(surface: Color, accent: Color, phase: Int, night: Float) = drawWithCache {
+    val sky = when (phase) {
+        0 -> Color(0xFFFFB08A)
+        1 -> Color(0xFF71C9F3)
+        2 -> Color(0xFFFF9360)
+        else -> Color(0xFF8185ED)
+    }
+    val dawn = phase == 0 || phase == 2
+    val start = lerp(surface, accent, .035f + night * .045f)
+    val horizon = lerp(surface, accent, .20f + night * .03f)
+    val base = Brush.linearGradient(
+        0f to start, .42f to lerp(start, horizon, .30f), 1f to horizon,
+        start = Offset.Zero, end = Offset(size.width, size.height),
+    )
+    val mist = Brush.radialGradient(
+        0f to sky.copy(alpha = (if (dawn) .35f else .31f) - night * .11f),
+        .56f to sky.copy(alpha = .12f - night * .04f),
+        1f to sky.copy(alpha = 0f),
+        center = Offset(size.width * .90f, size.height * .42f),
+        radius = (size.width * .59f).coerceIn(1f, 260.dp.toPx()),
+    )
+    onDrawBehind {
+        drawRect(base)
+        drawRect(mist)
+    }
+}
+
+private fun Modifier.campusFrost(surface: Color, accent: Color, night: Float) = drawWithCache {
+    val white = lerp(Color.White, accent, .25f * night)
+    val foot = Brush.linearGradient(
+        listOf(surface.copy(alpha = .88f), surface.copy(alpha = .56f), surface.copy(alpha = .74f)),
+    )
+    val edge = Brush.horizontalGradient(
+        listOf(white.copy(alpha = .12f), white.copy(alpha = .82f - night * .58f), white.copy(alpha = .14f)),
+    )
+    val lip = 1.dp.toPx()
+    onDrawBehind {
+        drawRect(foot)
+        drawLine(edge, Offset(0f, lip / 2), Offset(size.width, lip / 2), lip)
+    }
+}
+
 private data class CourseFocus(
     val lesson: AcademicBlock?,
     val later: AcademicNextClass?,
@@ -121,7 +165,8 @@ internal fun CampusTodayHero(
                 { onOpen(openable, if (lesson == null) later?.date else null) }, shape = shape,
             ) else Modifier.semantics(mergeDescendants = true) {})
             .clip(shape)
-            .background(Brush.linearGradient(listOf(top, lerp(top, horizon, .38f), horizon)))
+            .then(if (glass) Modifier.campusSky(c.surface, accent, phase, night)
+            else Modifier.background(Brush.linearGradient(listOf(top, lerp(top, horizon, .38f), horizon))))
             .lightTrace(openable?.key ?: upcomingExam?.exam?.id, shape)
             .then(if (glass) Modifier.campusGlassFinish(shape, c.surface, accent, night,
                 elevated = true, tinted = true, edgeOnly = true)
@@ -129,9 +174,12 @@ internal fun CampusTodayHero(
     ) {
         val fontScale = LocalDensity.current.fontScale
         // Width available per unit of text size: narrow screens and large type both shrink it.
+        val seatWidth = maxWidth * .35f
         val textRoom = maxWidth / fontScale
         val compact = textRoom < 300.dp
         val tight = textRoom < 180.dp
+        val footer = if (glass) Modifier.campusFrost(c.surface, accent, night)
+            else Modifier.background(c.surface.copy(alpha = .68f))
         AnimatedContent(
             targetState = target,
             modifier = Modifier.fillMaxWidth(),
@@ -174,29 +222,38 @@ internal fun CampusTodayHero(
             val side = if (compact || (exam?.days == 0 && !examLive)) "" else dateLabel.ifEmpty { periods }
             Column(Modifier.fillMaxWidth()) {
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 19.dp, end = 18.dp, top = 17.dp),
+                    Modifier.fillMaxWidth().padding(start = 17.dp, end = 18.dp, top = if (compact) 15.dp else 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     val liveColor = when {
                         exam != null -> currentNativeSemanticTones().amber
                         focus.live -> currentNativeSemanticTones().leaf
                         else -> c.brand
                     }
-                    Box(Modifier.size(14.dp).background(liveColor.copy(alpha = .14f), CircleShape),
-                        contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(7.dp).background(liveColor, CircleShape))
-                    }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        NText(
-                            if (tight) caption.replace(" · ", "\n") else caption,
-                            13, bold = true, color = c.ink, tabularNums = true,
-                        )
-                        if (compact && dateLabel.isNotEmpty() && exam?.days != 0) {
-                            NText(dateLabel, 12, muted = true, bold = true)
+                    val badge = if (compact || !glass) Modifier else Modifier
+                        .background(liveColor.copy(alpha = .085f + night * .04f), CircleShape)
+                        .border(1.dp, liveColor.copy(alpha = .12f + night * .04f), CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                    Row(Modifier.weight(1f, fill = false).then(badge),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Box(Modifier.size(12.dp).background(liveColor.copy(alpha = .16f), CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            Box(Modifier.size(6.dp).background(liveColor, CircleShape))
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            NText(
+                                if (tight) caption.replace(" · ", "\n") else caption,
+                                13, bold = true, color = lerp(c.ink, liveColor, .56f), tabularNums = true,
+                            )
+                            if (compact && dateLabel.isNotEmpty() && exam?.days != 0) {
+                                NText(dateLabel, 12, muted = true, bold = true)
+                            }
                         }
                     }
-                    if (side.isNotEmpty()) NText(side, 12, muted = true, bold = true)
+                    if (side.isNotEmpty()) NText(side, 12, bold = true, color = lerp(c.ink, c.muted, .68f),
+                        modifier = Modifier.padding(start = 6.dp))
                 }
                 NText(
                     exam?.exam?.title ?: block?.course?.title ?: if (closed) "今天停课" else "接下来两周没有排课",
@@ -213,7 +270,7 @@ internal fun CampusTodayHero(
                     if (block != null || exam != null) {
                         val largeType = fontScale > 1.35f
                         Column(
-                            Modifier.padding(start = 18.dp, top = 6.dp, bottom = if (compact) 11.dp else 15.dp)
+                            Modifier.padding(start = 18.dp, top = 6.dp, bottom = if (compact) 11.dp else 20.dp)
                                 .widthIn(max = (150 * fontScale.coerceIn(1f, 1.4f)).dp),
                             verticalArrangement = Arrangement.spacedBy(1.dp),
                         ) {
@@ -227,24 +284,27 @@ internal fun CampusTodayHero(
                             NText(end?.let { "至 $it" } ?: "开始考试", 15, muted = true, bold = true, tabularNums = true)
                         }
                     }
-                    CampusTide(Modifier.weight(1f).height(if (compact) 88.dp else 100.dp), c.brand, dark, phase)
+                    CampusTide(Modifier.weight(1f).height(if (compact) 88.dp else 110.dp), c.brand, dark, phase)
                 }
                 if (exam != null) {
                     Row(
-                        Modifier.fillMaxWidth().background(c.surface.copy(alpha = .68f))
+                        Modifier.fillMaxWidth().then(footer)
                             .padding(horizontal = 18.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         NativeIcon("pin", c.brand, size = 16.dp)
                         NText(exam.exam.location.ifBlank { "考场待定" }, 14, bold = true, modifier = Modifier.weight(1f))
-                        if (exam.exam.seat.isNotBlank()) NText("座位 ${exam.exam.seat}", 13, muted = true)
+                        if (exam.exam.seat.isNotBlank()) {
+                            NText("座位 ${exam.exam.seat}", 13, muted = true,
+                                modifier = Modifier.widthIn(max = seatWidth))
+                        }
                         NativeIcon("chevron-right", c.muted, size = 15.dp)
                     }
                 }
                 if (block != null) {
                     Column(
-                        Modifier.fillMaxWidth().background(c.surface.copy(alpha = .68f))
+                        Modifier.fillMaxWidth().then(footer)
                             .padding(horizontal = 18.dp, vertical = if (compact) 11.dp else 13.dp),
                         verticalArrangement = Arrangement.spacedBy(9.dp),
                     ) {

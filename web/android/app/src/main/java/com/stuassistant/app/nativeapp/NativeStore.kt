@@ -2332,6 +2332,12 @@ class NativeStore internal constructor(
     fun importLegacy(values: JSONObject) {
         synchronized(lock) {
             if (legacyMigrationDone() || closed) return
+            if (values.length() == 0) {
+                // Fresh installs have no legacy settings. The constructor already loaded
+                // the local vault. Avoid re-opening it and blocking first draw on a commit.
+                prefs.edit().putInt("legacyMigrationVersion", 1).apply()
+                return
+            }
             val editor = prefs.edit()
             legacyValue(values, "stu.theme").takeIf { it in setOf("system", "light", "dark") }?.let { editor.putString("theme", it) }
             legacyValue(values, "stu.palette").takeIf { it in NATIVE_PALETTE_KEYS }?.let { editor.putString("palette", it) }

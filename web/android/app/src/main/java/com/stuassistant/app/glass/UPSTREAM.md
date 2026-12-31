@@ -65,3 +65,5 @@ The host owns haptic playback. Native selection only emits a single tick when th
 The announcement action opts into a caller-supplied continuous shape in `LiquidButton` (default remains Capsule), matching the dialog’s 36 dp contour at a 20 dp inset with a 16 dp action contour. Material and press physics are shared.
 
 The announcement's centered dialog opts into `LiquidDialogSurface.frosted` for reading: 28 dp blur, 90% light / 94% dark surface opacity, reduced brightness and saturation. It retains upstream lens and highlight behavior. Existing sheets keep their default material; announcement actions use an opaque brand tint to prevent underlying text showing through their label.
+
+The dock uses a cached radial press light on all Android versions and a translucent, bevelled selection under the glyph row. The local press highlight no longer needs a custom runtime shader. Kyant's backdrop refraction, clipping and drag physics still drive the moving lens.

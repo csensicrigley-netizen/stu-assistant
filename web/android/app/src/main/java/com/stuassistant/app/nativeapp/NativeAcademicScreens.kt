@@ -561,10 +561,16 @@ fun NativeTodayScreen(
         if (needLater && later == null) TodayOutline.upcomingExam(s.exams, now) else null
     }
     val waiting = !s.sample && doc == null
-    val tasks = remember(s.tasks, s.done, now.ms) {
-        s.tasks.map(AcademicRecords::task)
-            .filter { it.id !in s.done && AcademicRecords.bucket(it, now.ms) in listOf("overdue", "today", "soon") }
-            .sortedBy { it.dueMs ?: 0 }
+    val parsedTasks = remember(s.tasks) {
+        s.tasks.map(AcademicRecords::task).sortedBy { it.dueMs ?: 0 }
+    }
+    val tasks = remember(parsedTasks, s.done, now.ms) {
+        parsedTasks.filter {
+            it.id !in s.done && when (AcademicRecords.bucket(it, now.ms)) {
+                "overdue", "today", "soon" -> true
+                else -> false
+            }
+        }
     }
     val notices = remember(s.notices) {
         s.notices.map(AcademicRecords::notice).sortedByDescending { it.publishedMs ?: 0 }.take(4)

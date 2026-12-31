@@ -77,7 +77,18 @@ class NativeActivity:ComponentActivity() {
             autoStartInitRefresh=false,
         )
         feedback=NativeFeedback(this)
-        LauncherThemeSync.syncSplashThemeImmediate(this,store.state.value.theme)
+        // Apply the saved appearance before the decor's first draw, including recreation.
+        val appearance = store.state.value
+        val night = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        val launchDark = appearance.theme == "dark" ||
+            (appearance.theme == "system" && night == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(
+            nativeColors(launchDark, appearance.palette).bg.toArgb(),
+        ))
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !launchDark
+            isAppearanceLightNavigationBars = !launchDark
+        }
         setContent {
             val reduced = remember(resumeEpoch) {
                 Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
@@ -111,22 +122,27 @@ class NativeActivity:ComponentActivity() {
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             warmRecovery?.cancel()
             trimInactiveTabs = true
+            if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                scheduleMemoryRecovery()
+            }
+        }
+    }
+    private fun scheduleMemoryRecovery() {
+        warmRecovery?.cancel()
+        warmRecovery = work.launch {
+            // Coalesce repeated warnings. Check once even if the user never leaves this screen.
+            delay(1800L)
+            val manager = getSystemService(android.app.ActivityManager::class.java) ?: return@launch
+            val info = android.app.ActivityManager.MemoryInfo()
+            manager.getMemoryInfo(info)
+            if (!info.lowMemory) trimInactiveTabs = false
         }
     }
     override fun onResume() {
         super.onResume()
         resumeEpoch++
         if (ready) refresh("auto")
-        if (trimInactiveTabs) {
-            warmRecovery = work.launch {
-                // Give the visible screen priority on return. Query once, never poll.
-                delay(1800L)
-                val manager = getSystemService(android.app.ActivityManager::class.java) ?: return@launch
-                val info = android.app.ActivityManager.MemoryInfo()
-                manager.getMemoryInfo(info)
-                if (!info.lowMemory) trimInactiveTabs = false
-            }
-        }
+        if (trimInactiveTabs) scheduleMemoryRecovery()
     }
     override fun onPause() {warmRecovery?.cancel();feedback.cancel();super.onPause()}
     override fun onStop() {
@@ -170,7 +186,7 @@ class NativeActivity:ComponentActivity() {
     // Issue #35: keep the target table separate from the animated one so the window,
     // status bar and system insets keep using the final colour instead of every frame.
     val targetColors=remember(dark,s.palette) {nativeColors(dark,s.palette)}
-    val launchState=remember {SundialLaunchState(playLaunchReveal)}
+    val launchState=remember {SundialLaunchState(playLaunchReveal && !(ready && reduced))}
     val context=androidx.compose.ui.platform.LocalContext.current
     val activity=context as ComponentActivity
     LaunchedEffect(dark) {
@@ -306,9 +322,9 @@ class NativeActivity:ComponentActivity() {
         LocalLiquidGlassThemeProgress provides themeProgress,
         LocalNativeRichMotion provides richMotion,
     ) {
-        Box(Modifier.fillMaxSize().background(if(launchState.active) launchStageColor(dark) else colors.bg)
+        Box(Modifier.fillMaxSize().background(colors.bg)
             .themeMirror(dark, richMotion && !ime && !launchState.active, targetColors.brand)) {
-            Box(Modifier.fillMaxSize().background(colors.bg).launchIrisRevealEffect(launchState,dark=dark)) {
+            Box(Modifier.fillMaxSize()) {
                 val orbPrimary = colors.brand.copy(alpha = 0.095f + 0.045f * themeProgress)
                 val orbWarm = lerp(colors.brand, Color(0xFFFFB672), 0.78f).copy(alpha = 0.065f)
                 val orbBreeze = lerp(colors.brand, Color(0xFF38A89D), 0.48f).copy(alpha = 0.055f)
@@ -555,7 +571,7 @@ class NativeActivity:ComponentActivity() {
                     NativeUpdatePrompt(
                         store = store,
                         backdrop = combined,
-                        allowDisplay = !needsWelcome && !connect && !ime && !calendarOpen &&
+                        allowDisplay = !launchState.active && !needsWelcome && !connect && !ime && !calendarOpen &&
                             !barSuppressor.suppressed && !onMeTab,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -565,7 +581,7 @@ class NativeActivity:ComponentActivity() {
                     )
                 }
                 if (!BuildConfig.LOCAL_PREVIEW) {
-                    NativeHomeAnnouncement(store,ready&&!needsWelcome&&!connect&&route=="today"&&!ime&&!calendarOpen,sheets.entries.isEmpty())
+                    NativeHomeAnnouncement(store,ready&&!launchState.active&&!needsWelcome&&!connect&&route=="today"&&!ime&&!calendarOpen,sheets.entries.isEmpty())
                 }
                 // Keep calendar composer BEFORE NativeSheetHost so system sheets/dialogs always
                 // stay above it in z-order and BackHandler priority.

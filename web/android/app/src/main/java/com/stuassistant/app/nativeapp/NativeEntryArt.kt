@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.kyant.shapes.RoundedRectangle
 import com.stuassistant.app.glass.LocalLiquidGlassDarkTheme
 import com.stuassistant.app.glass.LocalLiquidGlassReducedMotion
+import com.stuassistant.app.glass.liquidGlassThemeProgress
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -73,9 +74,11 @@ internal fun EntryFusion(modifier: Modifier = Modifier) {
 
 /** Logo particles use the existing iris clock; no second frame loop or bitmap readback. */
 @Composable
-internal fun EntryDust(progress: Float, dark: Boolean) {
-    if (progress <= 0f || progress >= 1f) return
+internal fun EntryDust(phase: () -> Float, dark: Boolean, opacity: () -> Float) {
     Canvas(Modifier.size(244.dp)) {
+        val progress = phase()
+        if (progress <= 0f || progress >= 1f) return@Canvas
+        val intensity = .56f * opacity()
         val ink = if (dark) Color(0xFFE8F0FF) else Color(0xFF384F6E)
         repeat(30) { i ->
             val u = ((progress - (i % 6) * .036f) / .82f).coerceIn(0f, 1f)
@@ -83,7 +86,7 @@ internal fun EntryDust(progress: Float, dark: Boolean) {
             val span = size.minDimension * (.10f + .021f * (i % 5) + (.13f + (i % 4) * .033f) * (2f - u) * u)
             val p = center + Offset(cos(angle + .26f * u) * span, sin(angle + .26f * u) * span - u * 13.dp.toPx())
             val fade = sin(PI.toFloat() * u).coerceIn(0f, 1f)
-            drawCircle(ink.copy(alpha = .56f * fade), (.85f + .51f * (i % 4)).dp.toPx() * (1f - u * .75f), p)
+            drawCircle(ink.copy(alpha = intensity * fade), (.85f + .51f * (i % 4)).dp.toPx() * (1f - u * .75f), p)
         }
     }
 }
@@ -94,11 +97,14 @@ internal fun EntryWelcomeArt(expanded: Boolean = false) {
     val dark = LocalLiquidGlassDarkTheme.current == true
     val phase = remember { campusLightPhase(AcademicClock.moment().minutes) }
     val shape = RoundedRectangle(30.dp)
-    BoxWithConstraints(
-        Modifier.fillMaxWidth().clip(shape).background(
-            Brush.linearGradient(listOf(colors.surface.copy(.86f), lerp(colors.surface, colors.brand, .15f))),
-        ),
-    ) {
+    val night = liquidGlassThemeProgress()
+    val cover = if (isModernStyle(LocalNativeStyle.current)) {
+        Modifier.background(Brush.linearGradient(listOf(colors.surface.copy(.86f), lerp(colors.surface, colors.brand, .15f))))
+    } else {
+        Modifier.campusSky(colors.surface, colors.brand, phase, night)
+            .campusGlassFinish(shape, colors.surface, colors.brand, night, elevated = true, tinted = true, edgeOnly = true)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().clip(shape).then(cover)) {
         val typeWidth = (maxWidth.value - 38f) / LocalDensity.current.fontScale
         val stacked = typeWidth < 290f
         val narrow = typeWidth < 170f
@@ -142,11 +148,16 @@ internal fun EntryRoute(label: String, icon: String, onClick: () -> Unit) {
 internal fun EntryAction(label: String, primary: Boolean = false, onClick: () -> Unit) {
     val c = LocalNativeColors.current
     val shape = RoundedRectangle(24.dp)
+    val finish = if (primary && !isModernStyle(LocalNativeStyle.current)) {
+        Modifier.clip(shape).campusGlassFinish(shape, c.brand, c.onBrand, liquidGlassThemeProgress(),
+            elevated = true, tinted = true, edgeOnly = true)
+    } else Modifier
     Box(
         Modifier.fillMaxWidth()
             .nativeCardAction(onClick, haptic = NativeButtonHaptic.Navigation, shape = shape)
             .then(if (primary) Modifier.lightTrace(label, shape) else Modifier)
             .background(if (primary) c.brand else Color.Transparent, shape)
+            .then(finish)
             .heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center,
     ) {

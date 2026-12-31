@@ -15,7 +15,9 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
  */
 class LauncherEntryActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen().setOnExitAnimationListener { provider -> provider.remove() }
+        // This activity only forwards the intent. Never show its empty post-splash window
+        // between the system artwork and NativeActivity's first frame.
+        installSplashScreen().setKeepOnScreenCondition { true }
         super.onCreate(savedInstanceState)
         val forward = Intent(this, NativeActivity::class.java).apply {
             action = intent?.action ?: Intent.ACTION_MAIN

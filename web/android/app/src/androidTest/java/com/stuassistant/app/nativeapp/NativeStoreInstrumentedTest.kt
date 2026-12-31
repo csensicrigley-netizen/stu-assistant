@@ -266,6 +266,19 @@ class NativeStoreInstrumentedTest {
     }
 
     @Test
+    fun freshInstallSkipsEmptyLegacyImportAndKeepsTheInitialState() {
+        val store = NativeStore(context, server().base, true, autoStartInitRefresh = false).also { stores += it }
+        val initial = store.state.value
+        assertFalse(store.legacyMigrationDone())
+        store.importLegacy(JSONObject())
+        assertTrue(store.legacyMigrationDone())
+        assertTrue(initial === store.state.value)
+        assertFalse(store.state.value.onboarded)
+        store.importLegacy(JSONObject().put("stu.theme", "dark"))
+        assertEquals(initial.theme, store.state.value.theme)
+    }
+
+    @Test
     fun legacyWebViewImportMigratesSettingsDoneAndEncryptedSchoolWithoutToken() = runBlocking {
         val server = server()
         val store = store(server)
